@@ -1,0 +1,41 @@
+# Flow past a z-extruded cylinder (2-D "circle" embedded in the 3-D grid):
+# the analytic level set uses inv_axes2[z] = 0, so the cross-section is a
+# circle for every z — the classic cylinder-in-crossflow benchmark.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.10, 0.10, 0.02]      # thin slab, cylinder spans all of z
+  cells: [64, 64, 8]
+
+surfaces:
+  - type: circle                # circle -> cylinder along z
+    center: [0.03, 0.05, 0.0]
+    radius: 0.012
+    T: 300.0
+    alpha: 1.0
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e20
+  v0: [600.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [600.0, 0.0, 0.0], n_in: 1.0e20}
+  x+: {type: outlet}
+  y-: {type: wall_specular}
+  y+: {type: wall_specular}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 1500
+  dt: 2.0e-8
+  ppc: 25
+  sample_every: 5
+  diag_every: 250
+  output_every: 1500
+  seed: 20261102
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/cylinder3d

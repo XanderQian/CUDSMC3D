@@ -1,0 +1,426 @@
+// solver.hpp — top-level orchestration (host, C++23).
+//
+// Solver<CollisionModel, Exchanger> wires together: grid construction from
+// the Cartesian rank topology, one-shot GPU arena (80 % of free VRAM for
+// particles + all scratch), and the per-step pipeline
+//   emit -> move -> mark -> per-axis NCCL/MPI exchange -> append -> compact
+//   -> radix sort by cell -> collide -> sample -> diagnostics / HDF5+XDMF
+//
+// Ping-pong: the particle array alternates between p_[0] and p_[1];
+// compact() and sort_by_cell() write into the idle buffer and swap, so no
+// device-to-device copy-back ever happens.
+//
+// Everything is stream-ordered on the solver stream; the only device->host
+// reads are 6 migration counters per step and the diagnostic/output payloads.
+#pragma once
+
+#include <cuda_runtime.h>
+#include <mpi.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <format>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/types.hpp"
+#include "core/arena.hpp"
+#include "core/concepts.hpp"
+#include "gas/species.hpp"
+#include "mesh/structured_grid.hpp"
+#include "particle/particle.hpp"
+#include "bc/boundary.hpp"
+#include "device/device_ops.cuh"
+#include "parallel/mpi_env.hpp"
+#include "parallel/exchange.hpp"
+#include "io/config.hpp"
+#include "io/hdf5_writer.hpp"
+
+namespace dsmc {
+
+/// Mixture Maxwellian efflux through a unit-area face [particles/(m^2 s)]:
+/// sum over species of (frac_s * n_in) * flux(m_s, T, u_n).
+inline Real inlet_flux_mixture(const SpeciesTable& gas, Real n_in, Real T,
+                               Real u_n) {
+    Real phi = 0;
+    for (std::uint8_t s = 0; s < gas.n; ++s) {
+        const Real w = (s == 0) ? gas.cdf[0]
+                                : gas.cdf[s] - gas.cdf[s - 1];
+        phi += w * inlet_flux(n_in, T, gas.sp[s].mass, u_n);
+    }
+    return phi;
+}
+
+template <class Coll, AxisExchanger Ex>
+class Solver {
+public:
+    Solver(const Config& cfg, MpiEnv& mpi, MPI_Comm cart,
+           const std::array<int,3>& dims,
+           const std::array<int,3>& coords,
+           Ex& exch, cudaStream_t stream)
+        : cfg_(cfg), mpi_(mpi), cart_(cart), ex_(exch), s_(stream) {
+        build_grid(dims, coords);
+        allocate();
+        init_particles();
+    }
+    Solver(const Solver&) = delete;
+    Solver& operator=(const Solver&) = delete;
+    ~Solver() = default;
+
+    // ------------------------------------------------------------------ run
+    void run() {
+        using Ops = DeviceOps<Coll>;
+        const auto& c = cfg_;
+
+        for (step_ = 1; step_ <= c.steps; ++step_) {
+            auto lap = [&, this](int ph) {
+                cudaStreamSynchronize(s_);
+                const auto now = clk::now();
+                phase_ms_[ph] += std::chrono::duration<double, std::milli>(
+                    now - lap_t_).count();
+                lap_t_ = now;
+            };
+            lap_t_ = clk::now();
+            emit_inlets();                    lap(0);
+            Ops::move(cur_, n_, c.dt, g_, bc_params_, kinds_,
+                      c.gas, c.surf, c.seed, step_, s_);  lap(1);
+            migrate();                        lap(2);
+            Ops::sort_by_cell(cur_, alt_, n_, g_, sc_, s_);
+            std::swap(cur_, alt_);            lap(3);
+            Ops::collide(cur_, sc_, g_, c.gas, fn_, c.dt,
+                         c.seed, step_, s_);  lap(4);
+
+            if (step_ % c.sample_every == 0) {
+                Ops::sample(cur_, sc_, g_.n_cells, s_);
+                ++nsamp_;
+            }
+            lap(5);
+            if (step_ % c.diag_every == 0)    diagnostics();
+            if (step_ % c.output_every == 0)  write_output();
+        }
+        // final output if the cadence missed the last step
+        if (c.steps % c.output_every != 0) write_output();
+    }
+
+private:
+    // -------------------------------------------------------------- setup --
+    void build_grid(const std::array<int,3>& dims,
+                    const std::array<int,3>& coords) {
+        const auto& c = cfg_;
+        for (std::size_t d = 0; d < 3; ++d) {
+            g_.glo[d] = c.lo[d];  g_.ghi[d] = c.hi[d];
+            g_.dx[d]  = (c.hi[d] - c.lo[d]) / c.cells[d];
+            g_.inv_dx[d] = 1.0 / g_.dx[d];
+            // block distribution: first rem ranks take one extra cell
+            const Index base = c.cells[d] / dims[d];
+            const Index rem  = c.cells[d] % dims[d];
+            g_.n_local[d]  = base + (coords[d] < static_cast<Index>(rem) ? 1 : 0);
+            g_.i0[d]       = coords[d] * base +
+                             std::min<Index>(coords[d], rem);
+            g_.n_global[d] = c.cells[d];
+            g_.lo[d] = c.lo[d] + g_.i0[d] * g_.dx[d];
+            g_.hi[d] = g_.lo[d] + g_.n_local[d] * g_.dx[d];
+        }
+        g_.n_cells  = g_.n_local[0] * g_.n_local[1] * g_.n_local[2];
+        g_.cell_vol = g_.dx[0] * g_.dx[1] * g_.dx[2];
+
+        // faces: physical vs internal vs periodic-edge
+        for (std::size_t d = 0; d < 3; ++d) {
+            const bool per = c.bc_kind[2*d] == BCKind::Periodic &&
+                             c.bc_kind[2*d+1] == BCKind::Periodic;
+            const bool edge_lo = coords[d] == 0;
+            const bool edge_hi = coords[d] == static_cast<Index>(dims[d]) - 1;
+            int lo = MPI_PROC_NULL, hi = MPI_PROC_NULL;
+            mpi_.cart_neighbors(cart_, static_cast<int>(d), lo, hi);
+            nb_[d][0] = lo; nb_[d][1] = hi;
+            for (int side = 0; side < 2; ++side) {
+                const std::size_t f = 2 * d + side;
+                const bool edge = side == 0 ? edge_lo : edge_hi;
+                g_.phys_face[f] = edge && !per;
+                g_.wrap_face[f] = edge && per;   // used at pack time
+            }
+        }
+        // output slab description
+        for (std::size_t d = 0; d < 3; ++d) {
+            gdims_[d] = g_.n_global[d];
+            goff_[d]  = g_.i0[d];
+            ldims_[d] = g_.n_local[d];
+        }
+        for (std::size_t f = 0; f < 6; ++f) {
+            kinds_[f]         = c.bc_kind[f];
+            bc_params_.T[f]   = c.bc[f].T;
+            bc_params_.vel[f] = c.bc[f].vel;
+            bc_params_.n_in[f]= c.bc[f].n_in;
+            bc_params_.alpha[f]= c.bc[f].alpha;
+        }
+    }
+
+    // memory: one arena = 80 % of free VRAM minus mesh share.  Every buffer
+    // below is carved once; nothing allocates at run time.
+    void allocate() {
+        std::size_t free_b = 0, tot_b = 0;
+        cudaMemGetInfo(&free_b, &tot_b);
+
+        const std::size_t cell_bytes =
+            g_.n_cells * (sizeof(CellAccum) + sizeof(Index) * 2
+                          + sizeof(Real) * kFieldCount);
+        std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
+        budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
+
+        // bytes per particle slot: cur + alt + sbuf_lo + sbuf_hi +
+        // rlo + rhi = 6xParticle + send_idx 6x4B + cell_id/perm 4x4B
+        const std::size_t per_slot =
+            6 * sizeof(Particle) + 10 * sizeof(Index);
+        cap_ = static_cast<Index>(budget / per_slot);
+        if (cfg_.max_particles > 0)
+            cap_ = std::min(cap_, cfg_.max_particles);
+        // uniform capacity across ranks so a recv never overflows
+        {
+            Index gm = cap_;
+            MPI_Allreduce(&cap_, &gm, 1, MPI_INT32_T, MPI_MIN,
+                          MPI_COMM_WORLD);
+            cap_ = gm;
+        }
+        // cub temp: query the exact bytes for this capacity with a null
+        // scratch (sizing calls perform no work and never dereference)
+        DeviceScratch nullsc{};
+        const std::size_t cub_bytes =
+            DeviceOps<Coll>::cub_temp_bytes(cap_, g_.n_cells, nullsc, s_);
+
+        arena_ = std::make_unique<Arena>(
+            per_slot * static_cast<std::size_t>(cap_) + cell_bytes
+            + cub_bytes + (1 << 20));
+
+        p_[0]       = arena_->carve<Particle>(cap_);
+        p_[1]       = arena_->carve<Particle>(cap_);
+        cur_ = p_[0];  alt_ = p_[1];
+        sc_.sbuf_lo = arena_->carve<Particle>(cap_);
+        sc_.sbuf_hi = arena_->carve<Particle>(cap_);
+        rlo_        = arena_->carve<Particle>(cap_);
+        rhi_        = arena_->carve<Particle>(cap_);
+        sc_.cell_id   = arena_->carve<Index>(cap_);
+        sc_.cell_id_s = arena_->carve<Index>(cap_);
+        sc_.perm      = arena_->carve<Index>(cap_);
+        sc_.perm_s    = arena_->carve<Index>(cap_);
+        sc_.send_idx  = arena_->carve<Index>(6 * cap_);
+        sc_.send_cnt  = arena_->carve<Index>(6);
+        sc_.emit_cnt  = arena_->carve<Index>(6);
+        sc_.emit_off  = arena_->carve<Index>(6);
+        sc_.cell_off  = arena_->carve<Index>(g_.n_cells + 1);
+        sc_.cell_cnt  = arena_->carve<Index>(g_.n_cells);
+        sc_.accum     = arena_->carve<CellAccum>(g_.n_cells);
+        sc_.d_diag    = arena_->carve<double>(8);
+        fields_dev_   = arena_->carve<Real>(kFieldCount * g_.n_cells);
+        sc_.cub_temp_bytes = cub_bytes;
+        sc_.cub_temp = arena_->carve_bytes(cub_bytes + 256);
+
+        ex_.attach_recv(rlo_, rhi_, cap_);
+        cudaMemsetAsync(sc_.accum, 0, g_.n_cells * sizeof(CellAccum), s_);
+
+        if (mpi_.is_root())
+            std::fprintf(stderr,
+                "[dsmc] capacity = %d particles/rank (%.0f MiB free VRAM, "
+                "%zu B/slot, cub temp %.1f MiB)\n",
+                cap_, free_b / 1048576.0, per_slot,
+                sc_.cub_temp_bytes / 1048576.0);
+    }
+
+    void init_particles() {
+        // fn may be auto-derived so that ppc and n0 are consistent
+        fn_ = (cfg_.fn > 0) ? cfg_.fn
+                            : cfg_.n0 * g_.cell_vol / cfg_.ppc;
+        n_ = g_.n_cells * cfg_.ppc;
+        if (n_ > cap_) {
+            if (mpi_.is_root())
+                std::fprintf(stderr,
+                    "[dsmc] WARNING: %d particles > capacity %d, clamping\n",
+                    n_, cap_);
+            n_ = cap_;
+        }
+        DeviceOps<Coll>::init(cur_, n_, cfg_.ppc, g_, cfg_.gas, cfg_.t0,
+                              cfg_.v0, cfg_.surf, cfg_.seed, s_);
+        cudaStreamSynchronize(s_);
+    }
+
+    // ------------------------------------------------------------ pipeline --
+    void emit_inlets() {
+        using Ops = DeviceOps<Coll>;
+        const auto& gas = cfg_.gas;
+        Index cnt[6] = {}, off[6] = {};
+        Index total = 0;
+        for (std::size_t f = 0; f < 6; ++f) {
+            if (!g_.phys_face[f] || kinds_[f] != BCKind::Inlet) continue;
+            const int ax = static_cast<int>(face_axis(f));
+            const VReal u_n = (f & 1) ? -bc_params_.vel[f][ax]
+                                      :  bc_params_.vel[f][ax];
+            const Real rate = inlet_flux_mixture(
+                gas, bc_params_.n_in[f], bc_params_.T[f], u_n);
+            const Real expect = rate * g_.face_area(f) * cfg_.dt / fn_
+                                + emit_frac_[f];
+            Index k = static_cast<Index>(expect);
+            emit_frac_[f] = expect - k;
+            if (total + k > cap_ - n_)
+                k = std::max<Index>(cap_ - n_ - total, 0);
+            cnt[f] = k; off[f] = total; total += k;
+        }
+        if (!total) return;
+        cudaMemcpyAsync(sc_.emit_cnt, cnt, 6 * sizeof(Index),
+                        cudaMemcpyHostToDevice, s_);
+        cudaMemcpyAsync(sc_.emit_off, off, 6 * sizeof(Index),
+                        cudaMemcpyHostToDevice, s_);
+        Ops::emit(cur_, n_, total, sc_.emit_cnt, sc_.emit_off, g_,
+                  bc_params_, gas, cfg_.surf, cfg_.dt, cfg_.seed, step_, s_);
+        n_ += total;
+    }
+
+    void migrate() {
+        using Ops = DeviceOps<Coll>;
+        for (std::size_t d = 0; d < 3; ++d) {
+            // sequential per-axis pass: particles sent in axis d-1 are
+            // flagged and skipped here — a corner-crosser hops via two
+            // ranks instead of being duplicated to both neighbours.
+            Ops::mark_axis(cur_, n_, g_, static_cast<int>(d), cap_, sc_, s_);
+            Index cnt[2];
+            cudaMemcpyAsync(cnt, sc_.send_cnt + 2 * d, 2 * sizeof(Index),
+                            cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            const Index nlo = cnt[0], nhi = cnt[1];
+
+            Ops::pack_migrants(cur_, sc_.send_idx + (2*d)   * cap_,
+                               sc_.sbuf_lo, nlo, g_, static_cast<int>(d), 0, s_);
+            Ops::pack_migrants(cur_, sc_.send_idx + (2*d+1) * cap_,
+                               sc_.sbuf_hi, nhi, g_, static_cast<int>(d), 1, s_);
+            cudaStreamSynchronize(s_);
+            migrated_ += static_cast<Index>(nlo + nhi);
+
+            AxisResult r;
+            if (nb_[d][0] == mpi_.rank() && nb_[d][1] == mpi_.rank()) {
+                // undecomposed periodic axis: fold locally, no exchange
+                r.lo = sc_.sbuf_lo; r.n_lo = nlo;
+                r.hi = sc_.sbuf_hi; r.n_hi = nhi;
+            } else {
+                r = ex_.exchange_axis(static_cast<int>(d),
+                                      sc_.sbuf_lo, nlo, sc_.sbuf_hi, nhi);
+                ex_.sync();
+            }
+            if (n_ + r.n_lo + r.n_hi > cap_) {
+                overflow_ += (n_ + r.n_lo + r.n_hi) - cap_;
+                r.n_lo = r.n_hi = 0;      // drop (reported in diagnostics)
+            }
+            Ops::append_raw(cur_, n_, r.lo, r.n_lo, r.hi, r.n_hi, s_);
+            n_ += r.n_lo + r.n_hi;
+        }
+        n_ = Ops::compact(cur_, alt_, n_, sc_, s_);
+        std::swap(cur_, alt_);
+    }
+
+    void diagnostics() {
+        double h[7];
+        DeviceOps<Coll>::diagnostics(cur_, n_, sc_, h, s_);
+        cudaStreamSynchronize(s_);
+        double gsum[7];
+        MPI_Allreduce(h, gsum, 7, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        const Real m = cfg_.gas.mass_avg, fn = fn_;
+        const Real KE = gsum[4] * m * fn;
+        const Real ER = gsum[5] * fn, EV = gsum[6] * fn;
+        if (mpi_.is_root()) {
+            const double inv = 1.0 / cfg_.diag_every;
+            std::fprintf(stderr,
+                "[dsmc] step %4d | N=%.4e  mom=(%.3e %.3e %.3e)  "
+                "E=%.4e J  migrated=%lld  dropped=%d\n"
+                "[dsmc]   ms/step: emit=%.1f move=%.1f mig=%.1f "
+                "sort=%.1f coll=%.1f samp=%.1f\n",
+                step_, gsum[0] * fn,
+                gsum[1] * m * fn, gsum[2] * m * fn, gsum[3] * m * fn,
+                KE + ER + EV,
+                static_cast<long long>(
+                    mpi_.allreduce_sum(static_cast<Count>(migrated_))),
+                overflow_,
+                phase_ms_[0]*inv, phase_ms_[1]*inv, phase_ms_[2]*inv,
+                phase_ms_[3]*inv, phase_ms_[4]*inv, phase_ms_[5]*inv);
+        }
+        overflow_ = 0; migrated_ = 0;
+        phase_ms_.fill(0.0);
+    }
+
+    void write_output() {
+        using Ops = DeviceOps<Coll>;
+        if (nsamp_ == 0) nsamp_ = 1;
+        Ops::macro(sc_.accum, fields_dev_, g_.n_cells, fn_, g_.cell_vol,
+                   cfg_.gas, nsamp_, s_);
+        nsamp_ = 0;
+        cudaStreamSynchronize(s_);
+
+        // fields -> host (kFieldCount per cell)
+        const Index nc = g_.n_cells;
+        hbuf_.resize(kFieldCount * static_cast<std::size_t>(nc));
+        cudaMemcpy(hbuf_.data(), fields_dev_,
+                   kFieldCount * nc * sizeof(Real), cudaMemcpyDeviceToHost);
+
+        // de-interleave into per-field contiguous slabs (ranges view over
+        // the interleaved buffer: F[k*nc+c] = hbuf_[kFieldCount*c + slot[k]])
+        static const char* names[5] = {"number_density", "temperature_tr",
+                                       "temperature_rot", "temperature_vib",
+                                       "collisions"};
+        constexpr int slot[5] = {0, 1, 5, 6, 7};
+        std::vector<FieldOut> fields;
+        for (int k = 0; k < 5; ++k) {
+            hfields_[k].resize(nc);
+            for (Index c = 0; c < nc; ++c)
+                hfields_[k][c] = hbuf_[kFieldCount * c + slot[k]];
+            fields.push_back({names[k], hfields_[k].data()});
+        }
+        hvel_.resize(3 * static_cast<std::size_t>(nc));
+        for (Index c = 0; c < nc; ++c)
+            for (int j = 0; j < 3; ++j)
+                hvel_[3 * c + j] = hbuf_[kFieldCount * c + 2 + j];
+
+        write_step(MPI_COMM_WORLD, cfg_.output_prefix, step_,
+                   step_ * cfg_.dt,
+                   gdims_, goff_, ldims_, g_.glo, g_.dx,
+                   fields, hvel_.data());
+    }
+
+    // ------------------------------------------------------------------ data
+    const Config& cfg_;
+    MpiEnv&       mpi_;
+    MPI_Comm      cart_;
+    Ex&           ex_;
+    cudaStream_t  s_ = nullptr;
+
+    Grid        g_{};
+    std::array<std::array<int,2>,3> nb_{};
+    std::array<BCKind,6>   kinds_{};
+    BCParams    bc_params_{};
+    Real        emit_frac_[6] = {};
+
+    std::unique_ptr<Arena> arena_;
+    Particle*   p_[2] = {nullptr, nullptr};
+    Particle*   cur_ = nullptr;     ///< live particle array
+    Particle*   alt_ = nullptr;     ///< idle buffer (compact/sort target)
+    Particle*   rlo_ = nullptr;     // recv buffers owned by the exchanger
+    Particle*   rhi_ = nullptr;
+    Real*       fields_dev_ = nullptr;
+    DeviceScratch sc_{};
+
+    Index cap_ = 0, n_ = 0;
+    Real  fn_  = 0;
+    Index nsamp_ = 0;
+    int   step_ = 0;
+    Index overflow_ = 0;
+    Index migrated_ = 0;
+    using clk = std::chrono::steady_clock;
+    std::array<double, 6> phase_ms_{};
+    clk::time_point lap_t_{};
+
+    std::vector<Real> hbuf_, hvel_;
+    std::array<std::vector<Real>,5> hfields_;
+    std::array<Index,3> gdims_{}, goff_{}, ldims_{};
+};
+
+} // namespace dsmc

@@ -1,0 +1,923 @@
+// device/kernels.cu — all CUDA kernels + DeviceOps definitions.
+//
+// CUDA 12.8 device code is limited to C++20; every DeviceOps template is
+// explicitly instantiated at the bottom for the collision models used by
+// main.cpp's dispatch.
+//
+// Data movement kernels are hand-written only where they do physics
+// (init/emit/move/mark/pack/collide/sample/macro).  Pure data rearrangement
+// is delegated to cub with a fixed arena-carved temp:
+//   DeviceRadixSort::SortPairs   (cell_id -> perm)   ~ O(N), 4+4B records
+//   DeviceSelect::If             dead-particle compaction
+//   DeviceScan::ExclusiveSum     cell histogram -> CSR offsets
+//   DeviceReduce::Reduce         7-component global diagnostics
+//
+// RNG: PCG32 — per-use site seeded (seed, seq, offset) so results are
+// reproducible; init is a handful of ALU ops (curand_init was a measured
+// bottleneck in the previous version of this solver).
+
+#include <cuda_runtime.h>
+#include <cub/cub.cuh>
+#include <cmath>
+#include <cstdint>
+
+#include "core/types.hpp"
+#include "gas/species.hpp"
+#include "gas/collision.hpp"
+#include "mesh/structured_grid.hpp"
+#include "particle/particle.hpp"
+#include "bc/boundary.hpp"
+#include "device/device_ops.cuh"
+
+namespace dsmc {
+
+namespace { // ----------------------------------------------------- helpers --
+
+/// PCG-XSH-RR 32-bit RNG.  Cheap, deterministic, seedable per use-site.
+struct Pcg {
+    std::uint64_t st, inc;
+    __device__ void seed(std::uint64_t s, std::uint64_t seq,
+                         std::uint64_t offset) {
+        // Strong mix of (s, seq, offset) through splitmix64 rounds.  The old
+        // scheme folded seq/offset together as (seq ^ offset): any two pairs
+        // with equal XOR produce the SAME stream, so e.g. emitted particle i
+        // cloned the velocity of init particle i^offset every step — a
+        // coherent, self-reinforcing density defect at the inlet.
+        std::uint64_t z = s + 0x9E3779B97F4A7C15ULL * (seq + 1)
+                          + 0xD1B54A32D192ED03ULL * (offset + 1);
+        z   = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z   = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        st  = z ^ (z >> 31);
+        inc = ((st ^ (st >> 32)) << 1u) | 1u;
+        next();
+    }
+    __device__ std::uint32_t next() {
+        const std::uint64_t old = st;
+        st = old * 6364136223846793005ULL + inc;
+        const std::uint32_t x =
+            static_cast<std::uint32_t>(((old >> 18u) ^ old) >> 27u);
+        const std::uint32_t r = static_cast<std::uint32_t>(old >> 59u);
+        return (x >> r) | (x << ((32u - r) & 31u));
+    }
+    __device__ float uniform() { return static_cast<float>(next()) * 0x1.0p-32f; }
+};
+
+/// Standard normal via Box–Muller.
+__device__ inline float gauss(Pcg& rng) {
+    const float r  = sqrtf(-2.f * logf(fmaxf(rng.uniform(), 1e-30f)));
+    const float th = 6.2831853f * rng.uniform();
+    return r * cosf(th);
+}
+
+/// Diffuse-wall / half-flux normal speed: sigma*sqrt(-2 ln r) (Rayleigh).
+__device__ inline float half_flux_speed(Pcg& rng, float sigma) {
+    return sigma * sqrtf(-2.f * logf(fmaxf(rng.uniform(), 1e-30f)));
+}
+
+/// Flux-weighted half-Gaussian with drift (inlet normal speed), v > 0.
+__device__ inline float flux_normal_sample(Pcg& rng, float u_n, float sigma) {
+    const float M = fabsf(u_n) + 3.f * sigma + 1e-30f;
+    for (int k = 0; k < 64; ++k) {
+        const float v = u_n + sigma * gauss(rng);
+        if (v <= 0.f) continue;
+        if (v >= M || rng.uniform() < v / M) return v;
+    }
+    return fmaxf(u_n, sigma);   // tail fallback
+}
+
+inline dim3 blocks(Index n, int tpb = 256) {
+    return dim3((static_cast<unsigned>(n) + tpb - 1) / tpb);
+}
+
+} // anonymous namespace
+
+/// Periodic image shifts along one axis: {-L,0,+L} when the axis is global
+/// periodic, else {0}.  Returns the number of shifts written.
+__device__ int image_shifts(const Grid& g, int ax, float* sh) {
+    if (g.wrap_face[2*ax] && g.wrap_face[2*ax+1]) {
+        const float L = static_cast<float>(g.ghi[ax] - g.glo[ax]);
+        sh[0] = -L; sh[1] = 0.f; sh[2] = L;
+        return 3;
+    }
+    sh[0] = 0.f;
+    return 1;
+}
+
+/// True when `x` lies inside any body (all periodic images considered).
+/// Used by init/emit to cull invalid samples.
+__device__ bool inside_any_body(const SurfTable& surf, const Grid& g,
+                                const float x[3]) {
+    float xs[3], ys[3], zs[3];
+    const int nx = image_shifts(g, 0, xs);
+    const int ny = image_shifts(g, 1, ys);
+    const int nz = image_shifts(g, 2, zs);
+    for (std::uint8_t b = 0; b < surf.n; ++b)
+        for (int ix = 0; ix < nx; ++ix)
+        for (int iy = 0; iy < ny; ++iy)
+        for (int iz = 0; iz < nz; ++iz) {
+            const float xc[3] = {x[0]-xs[ix], x[1]-ys[iy], x[2]-zs[iz]};
+            if (surf::level_set(surf.body[b], xc) < 0.f) return true;
+        }
+    return false;
+}
+
+// ------------------------------------------------------------ init kernel --
+
+__global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
+                       SpeciesTable gas, float kT,
+                       float tx, float ty, float tz,
+                       SurfTable surf, std::uint64_t seed) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Pcg rng; rng.seed(seed, i, 0);
+
+    Index cc[3];
+    g.cell_coords(i / ppc, cc);
+
+    Particle q{};
+    const std::uint8_t sp_i = gas.draw(rng.uniform());
+    q.species = sp_i;
+    const SpeciesParams& sp = gas.sp[sp_i];
+    const float sigma = sqrtf(kT / static_cast<float>(sp.mass));
+
+    for (int d = 0; d < 3; ++d)
+        q.x[d] = static_cast<VReal>(g.lo[d] + (cc[d] + rng.uniform()) * g.dx[d]);
+    q.v[0] = gauss(rng) * sigma + tx;
+    q.v[1] = gauss(rng) * sigma + ty;
+    q.v[2] = gauss(rng) * sigma + tz;
+    q.e_rot = (sp.zeta_rot > 0)
+              ? static_cast<VReal>(-kT * logf(fmaxf(rng.uniform(), 1e-30f)))
+              : VReal(0);
+    q.e_vib = (sp.zeta_vib > 0)
+              ? static_cast<VReal>(-kT * logf(fmaxf(rng.uniform(), 1e-30f)))
+              : VReal(0);
+    const float xf[3] = {static_cast<float>(q.x[0]),
+                         static_cast<float>(q.x[1]),
+                         static_cast<float>(q.x[2])};
+    q.flag = inside_any_body(surf, g, xf) ? flag_dead() : 0;
+    p[i] = q;
+}
+
+// ------------------------------------------------------------ emit kernel --
+
+__global__ void k_emit(Particle* p, Index tail, Index n_emit,
+                       const Index* emit_cnt, const Index* emit_off,
+                       Grid g, BCParams bc, SpeciesTable gas,
+                       SurfTable surf, float dt,
+                       std::uint64_t seed, Index step) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_emit) return;
+    Pcg rng; rng.seed(seed, i, 0x9E37 + static_cast<std::uint64_t>(step));
+
+    // locate which face this emitted id belongs to (linear scan over 6 faces)
+    Index f = -1;
+    for (Index k = 0; k < 6; ++k)
+        if (i >= emit_off[k] && i < emit_off[k] + emit_cnt[k]) { f = k; break; }
+    if (f < 0) return;
+
+    const int ax  = static_cast<int>(face_axis(f));
+    const int sgn = face_side(f);            // +1 hi face, -1 lo face
+
+    Particle q{};
+    q.species  = gas.draw(rng.uniform());
+    const SpeciesParams& sp = gas.sp[q.species];
+    const float T   = static_cast<float>(bc.T[f]);
+    const float sig = sqrtf(static_cast<float>(kBoltzmann) * T /
+                            static_cast<float>(sp.mass));
+    const float u_n = static_cast<float>(sgn < 0 ? bc.vel[f][ax]
+                                                : -bc.vel[f][ax]);
+
+    for (int d = 0; d < 3; ++d) {
+        if (d == ax) continue;
+        q.x[d] = static_cast<VReal>(g.lo[d] + rng.uniform() * (g.hi[d] - g.lo[d]));
+    }
+    // a hair inside the domain so locate() resolves the boundary cell
+    const float eps = 1e-6f * static_cast<float>(g.dx[ax]);
+    q.x[ax] = static_cast<VReal>(sgn < 0 ? g.lo[ax] + eps : g.hi[ax] - eps);
+
+    for (int d = 0; d < 3; ++d)
+        q.v[d] = static_cast<VReal>(gauss(rng) * sig + bc.vel[f][d]);
+    q.v[ax] = -sgn * flux_normal_sample(rng, u_n, sig);   // inward = -sgn
+    // Insertion timing: the particle crosses the face at a uniform-random
+    // sub-time within this step, so it starts *outside* the face by
+    // v_n*u*dt and the normal move leg carries it in.  Its end-of-step
+    // position lands uniformly in [0, v*dt] from the face — an emitted
+    // slab that tiles the near-boundary strip with no gap.  (Emitting AT
+    // the face leaves the strip [0, v*dt) permanently unpopulated at
+    // sample time: the x=0 cells then read ~0.6 n0 with a wake of
+    // position-velocity-sorted oscillations downstream.)
+    q.x[ax] = static_cast<VReal>(static_cast<float>(q.x[ax]) -
+                                 static_cast<float>(q.v[ax]) * dt *
+                                 rng.uniform());
+    q.e_rot = (sp.zeta_rot > 0)
+              ? static_cast<VReal>(-kBoltzmann * T *
+                                   logf(fmaxf(rng.uniform(), 1e-30f)))
+              : VReal(0);
+    q.e_vib = (sp.zeta_vib > 0)
+              ? static_cast<VReal>(-kBoltzmann * T *
+                                   logf(fmaxf(rng.uniform(), 1e-30f)))
+              : VReal(0);
+    const float xf[3] = {static_cast<float>(q.x[0]),
+                         static_cast<float>(q.x[1]),
+                         static_cast<float>(q.x[2])};
+    q.flag = inside_any_body(surf, g, xf) ? flag_dead() : 0;
+    p[tail + i] = q;
+}
+
+// ------------------------------------------------------------ move kernel --
+
+__device__ void interact_face(Particle& q, std::size_t f, BCKind kind,
+                              const Grid& g, const BCParams& bc,
+                              float sig_w, Pcg& rng) {
+    const int ax  = static_cast<int>(face_axis(f));
+    const int sgn = face_side(f);
+    const float plane  = static_cast<float>(sgn < 0 ? g.lo[ax] : g.hi[ax]);
+    // mirror position across the face plane: x_new = 2*plane - x
+    const float x_refl = 2.f * plane - static_cast<float>(q.x[ax]);
+
+    switch (kind) {
+    case BCKind::WallSpecular:
+        q.x[ax] = static_cast<VReal>(x_refl);
+        q.v[ax] = -q.v[ax];
+        break;
+    case BCKind::WallDiffuse:
+    case BCKind::WallMixed: {
+        bool diffuse = kind == BCKind::WallDiffuse;
+        if (kind == BCKind::WallMixed)
+            diffuse = rng.uniform() < static_cast<float>(bc.alpha[f]);
+        q.x[ax] = static_cast<VReal>(x_refl);
+        if (diffuse) {
+            for (int d = 0; d < 3; ++d) {
+                if (d == ax) continue;
+                q.v[d] = gauss(rng) * sig_w + static_cast<float>(bc.vel[f][d]);
+            }
+            q.v[ax] = -sgn * half_flux_speed(rng, sig_w)
+                      + static_cast<float>(bc.vel[f][ax]);
+        } else {
+            q.v[ax] = -q.v[ax];
+        }
+        break;
+    }
+    case BCKind::Inlet:                     // escape through inlet face
+    case BCKind::Outlet:
+        q.flag |= flag_dead();
+        break;
+    case BCKind::Periodic: {   // only when the axis is NOT decomposed
+        const float L   = static_cast<float>(g.ghi[ax] - g.glo[ax]);
+        const float rel = static_cast<float>(q.x[ax]) -
+                          static_cast<float>(g.glo[ax]);
+        q.x[ax] = static_cast<VReal>(static_cast<float>(g.glo[ax]) +
+                                     rel - L * floorf(rel / L));
+        break;
+    }
+    default: break;                         // Internal: handled by migration
+    }
+}
+
+/// Maxwellian half-flux response at an arbitrary surface normal.
+/// diffuse (fraction alpha): resample from a wall-T Maxwellian biased into
+/// the +n hemisphere; specular (fraction 1-alpha): mirror reflection.
+__device__ void surface_response(Particle& q, const float n[3],
+                                 const AnalyticBody& b, float sig_w,
+                                 Pcg& rng) {
+    const float rvx = q.v[0] - b.vel[0],
+                rvy = q.v[1] - b.vel[1],
+                rvz = q.v[2] - b.vel[2];
+    if (rng.uniform() < b.alpha) {
+        // diffuse: tangent components ~ N(0, sigma_w), normal ~ half-flux
+        float t1[3], t2[3];
+        const float ax = fabsf(n[0]), ay = fabsf(n[1]), az = fabsf(n[2]);
+        float ref[3] = {0.f, 0.f, 1.f};
+        if (ax > ay && ax > az)      { ref[0] = 1.f; ref[2] = 0.f; }
+        else if (ay > az)            { ref[1] = 1.f; ref[2] = 0.f; }
+        t1[0] = n[1]*ref[2]-n[2]*ref[1]; t1[1] = n[2]*ref[0]-n[0]*ref[2];
+        t1[2] = n[0]*ref[1]-n[1]*ref[0];
+        const float tl = 1.f/sqrtf(t1[0]*t1[0]+t1[1]*t1[1]+t1[2]*t1[2]+1e-30f);
+        t1[0]*=tl; t1[1]*=tl; t1[2]*=tl;
+        t2[0] = n[1]*t1[2]-n[2]*t1[1]; t2[1] = n[2]*t1[0]-n[0]*t1[2];
+        t2[2] = n[0]*t1[1]-n[1]*t1[0];
+        const float vn = half_flux_speed(rng, sig_w);
+        const float g1 = gauss(rng)*sig_w, g2 = gauss(rng)*sig_w;
+        for (int d = 0; d < 3; ++d)
+            q.v[d] = static_cast<VReal>(b.vel[d] + vn*n[d] + g1*t1[d] +
+                                        g2*t2[d]);
+    } else {
+        // specular: v' = v - 2 (v.n) n  (n outward from the body surface)
+        const float vn = rvx*n[0] + rvy*n[1] + rvz*n[2];
+        for (int d = 0; d < 3; ++d)
+            q.v[d] = static_cast<VReal>(static_cast<float>(q.v[d]) -
+                                        2.f*vn*n[d]);
+    }
+}
+
+__global__ void k_move(Particle* p, Index n, float dt, Grid g,
+                       BCParams bc, std::array<BCKind,6> kinds,
+                       SpeciesTable gas, SurfTable surf,
+                       std::uint64_t seed, Index step) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Particle q = p[i];
+    if (q.flag) return;
+    Pcg rng; bool seeded = false;      // seed lazily: only walls need RNG
+
+    float x[3] = {static_cast<float>(q.x[0]), static_cast<float>(q.x[1]),
+                  static_cast<float>(q.x[2])};
+    float v[3] = {static_cast<float>(q.v[0]), static_cast<float>(q.v[1]),
+                  static_cast<float>(q.v[2])};
+
+    // geometry tolerance scaled to the cell size (positions are metres,
+    // single precision): ~1e-6 of the smallest cell edge
+    const float geom_tol = 1e-6f *
+        fminf(static_cast<float>(g.dx[0]),
+              fminf(static_cast<float>(g.dx[1]),
+                    static_cast<float>(g.dx[2])));
+
+    // per-axis image shifts for periodic body images
+    float xs[3], ys[3], zs[3];
+    const int nx = image_shifts(g, 0, xs);
+    const int ny = image_shifts(g, 1, ys);
+    const int nz = image_shifts(g, 2, zs);
+
+    // start-position fix-up: inside a body -> project to the surface; on the
+    // surface (within tol) moving inward -> reflect immediately.  Both cases
+    // are t=0 contacts that ray_entry's root_tol would otherwise miss.
+    for (std::uint8_t b = 0; b < surf.n; ++b) {
+        for (int ix = 0; ix < nx; ++ix)
+        for (int iy = 0; iy < ny; ++iy)
+        for (int iz = 0; iz < nz; ++iz) {
+            const float xc[3] = {x[0]-xs[ix], x[1]-ys[iy], x[2]-zs[iz]};
+            const float lv = surf::level_set(surf.body[b], xc);
+            if (lv >= geom_tol) continue;             // cleanly outside
+            if (lv < -geom_tol) {                     // inside: push out
+                float sp[3];
+                surf::project_to_surface(surf.body[b], xc, sp);
+                x[0]=sp[0]+xs[ix]; x[1]=sp[1]+ys[iy]; x[2]=sp[2]+zs[iz];
+            }
+            float nrm[3]; surf::normal(surf.body[b], xc, nrm);
+            const float rv = (v[0]-surf.body[b].vel[0])*nrm[0] +
+                             (v[1]-surf.body[b].vel[1])*nrm[1] +
+                             (v[2]-surf.body[b].vel[2])*nrm[2];
+            if (rv < 0.f) {                    // moving inward -> bounce now
+                if (!seeded) { rng.seed(seed, i,
+                    0xBEEF + static_cast<std::uint64_t>(step));
+                    seeded = true; }
+                const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
+                    surf.body[b].T / static_cast<float>(
+                        gas.sp[q.species].mass));
+                surface_response(q, nrm, surf.body[b], sig_w, rng);
+                v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
+                v[2]=static_cast<float>(q.v[2]);
+            }
+        }
+    }
+
+    // bounded multi-bounce walk: faces and bodies compete by hit param.
+    // Each iteration consumes seg*t_hit; whatever remains flies free.
+    int exclude = -1;
+    float t_rem = dt;
+    for (int iter = 0; iter < 8 && t_rem > 0.f; ++iter) {
+        const float seg[3] = {v[0]*t_rem, v[1]*t_rem, v[2]*t_rem};
+
+        float    t_hit  = 2.f;
+        int      h_face = -1;          // face id 0..5 when hit is a face
+        int      h_body = -1;          // body index when hit is a body
+        float    h_shift[3] = {0.f, 0.f, 0.f};
+
+        // ---- physical faces: plane crossing inside the segment ----------
+        for (std::size_t f = 0; f < 6; ++f) {
+            if (!g.phys_face[f]) continue;
+            const int ax  = static_cast<int>(face_axis(f));
+            if (seg[ax] == 0.f) continue;
+            // Inlet/outlet faces are one-way: only outward crossings absorb
+            // the particle.  Inward crossings occur for particles emitted
+            // just outside an inlet face (phase-spread insertion) — the
+            // plane must be transparent to them.
+            if ((kinds[f] == BCKind::Inlet || kinds[f] == BCKind::Outlet) &&
+                seg[ax] * face_side(f) < 0.f) continue;
+            const float plane = static_cast<float>(
+                face_side(f) < 0 ? g.lo[ax] : g.hi[ax]);
+            const float t = (plane - x[ax]) / seg[ax];
+            if (t > 0.f && t < t_hit && t <= 1.f) {
+                t_hit = t; h_face = static_cast<int>(f); h_body = -1;
+            }
+        }
+
+        // ---- analytic bodies over all periodic images -------------------
+        if (seg[0] != 0.f || seg[1] != 0.f || seg[2] != 0.f) {
+            const float segn2 = seg[0]*seg[0]+seg[1]*seg[1]+seg[2]*seg[2];
+            const float root_tol =
+                fmaxf(1e-12f, geom_tol / sqrtf(segn2 + 1e-30f));
+            for (std::uint8_t b = 0; b < surf.n; ++b) {
+                if (static_cast<int>(b) == exclude) continue;
+                const AnalyticBody& body = surf.body[b];
+                for (int ix = 0; ix < nx; ++ix)
+                for (int iy = 0; iy < ny; ++iy)
+                for (int iz = 0; iz < nz; ++iz) {
+                    const float xc[3] = {x[0]-xs[ix], x[1]-ys[iy],
+                                         x[2]-zs[iz]};
+                    // cheap reject: centre further than reach + radius
+                    const float m[3] = {xc[0]-body.center[0],
+                                        xc[1]-body.center[1],
+                                        xc[2]-body.center[2]};
+                    const float reach = sqrtf(segn2) + 2.f*body.max_axis;
+                    if (m[0]*m[0]+m[1]*m[1]+m[2]*m[2] > reach*reach) continue;
+                    const float t =
+                        surf::ray_entry(body, xc, seg, root_tol);
+                    if (t < t_hit) {
+                        t_hit = t; h_body = b; h_face = -1;
+                        h_shift[0]=xs[ix]; h_shift[1]=ys[iy];
+                        h_shift[2]=zs[iz];
+                    }
+                }
+            }
+        }
+
+        if (t_hit > 1.f) break;                      // free flight finishes
+
+        x[0] += seg[0]*t_hit; x[1] += seg[1]*t_hit; x[2] += seg[2]*t_hit;
+        t_rem *= 1.f - t_hit;
+
+        if (h_face >= 0) {
+            const std::size_t f = static_cast<std::size_t>(h_face);
+            const int ax = static_cast<int>(face_axis(f));
+            const BCKind kind = kinds[f];
+            if (kind == BCKind::Inlet || kind == BCKind::Outlet) {
+                q.flag |= flag_dead();               // escaped
+                break;
+            }
+            // wall: clamp onto the plane then reflect/resample v
+            const float plane = static_cast<float>(
+                face_side(f) < 0 ? g.lo[ax] : g.hi[ax]);
+            x[ax] = plane;
+            if (!seeded) { rng.seed(seed, i, 0xBEEF +
+                static_cast<std::uint64_t>(step)); seeded = true; }
+            q.x[0]=static_cast<VReal>(x[0]); q.x[1]=static_cast<VReal>(x[1]);
+            q.x[2]=static_cast<VReal>(x[2]);
+            q.v[0]=static_cast<VReal>(v[0]); q.v[1]=static_cast<VReal>(v[1]);
+            q.v[2]=static_cast<VReal>(v[2]);
+            const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
+                static_cast<float>(bc.T[f]) /
+                static_cast<float>(gas.sp[q.species].mass));
+            interact_face(q, f, kind, g, bc, sig_w, rng);
+            x[ax] = static_cast<float>(q.x[ax]);     // 2*plane - x applied
+            v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
+            v[2]=static_cast<float>(q.v[2]);
+            exclude = -1;             // wall contact re-arms all bodies
+        } else {
+            // body contact: normal at the contact point, then wall model
+            const float xc[3] = {x[0]-h_shift[0], x[1]-h_shift[1],
+                                 x[2]-h_shift[2]};
+            float nrm[3];
+            surf::normal(surf.body[h_body], xc, nrm);
+            if (!seeded) { rng.seed(seed, i, 0xBEEF +
+                static_cast<std::uint64_t>(step)); seeded = true; }
+            const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
+                surf.body[h_body].T /
+                static_cast<float>(gas.sp[q.species].mass));
+            surface_response(q, nrm, surf.body[h_body], sig_w, rng);
+            v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
+            v[2]=static_cast<float>(q.v[2]);
+            exclude = h_body;
+            // nudge off the surface so the next segment cannot re-hit
+            x[0] += nrm[0]*geom_tol; x[1] += nrm[1]*geom_tol;
+            x[2] += nrm[2]*geom_tol;
+        }
+    }
+    // leftover flight after the last contact (or the whole step when the
+    // segment was free): x += v * t_rem
+    if (!(q.flag & flag_dead()))
+        for (int d = 0; d < 3; ++d) x[d] += v[d] * t_rem;
+    for (int d = 0; d < 3; ++d) {
+        q.x[d] = static_cast<VReal>(x[d]);
+        q.v[d] = static_cast<VReal>(v[d]);
+    }
+    p[i] = q;
+}
+
+// ------------------------------------------------- migration kernels -------
+
+/// Mark migrants along ONE axis: atomic counters build the lo/hi index
+/// lists.  Particles flagged by an earlier axis pass are skipped — this is
+/// what makes corner crossings hop axis-by-axis instead of duplicating.
+__global__ void k_mark(Particle* p, Index n, Grid g, int axis, Index cap,
+                       Index* send_idx, Index* send_cnt) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Particle q = p[i];
+    if (q.flag) return;
+    const float x = static_cast<float>(q.x[axis]);
+    int side = -1;
+    if      (x <  static_cast<float>(g.lo[axis])) side = 0;
+    else if (x >= static_cast<float>(g.hi[axis])) side = 1;
+    if (side < 0) return;
+    const int f = 2 * axis + side;
+    if (g.phys_face[f]) {
+        // Live particle outside a physical face: it escaped the domain
+        // (the move leg catches clean crossings; anything left here is a
+        // float-rounding or corner-hop edge case).  Mark it dead so the
+        // compaction drops it — otherwise locate() fails at sort time and
+        // the particle is clamped into the LAST cell forever.
+        p[i].flag = q.flag | flag_dead();
+        return;
+    }
+    const Index slot = atomicAdd(&send_cnt[f], 1);
+    send_idx[static_cast<std::size_t>(f) * cap + slot] = i;
+    p[i].flag = q.flag | flag_sent(axis, side);
+}
+
+__global__ void k_pack(const Particle* p, const Index* idx, Particle* buf,
+                       Index n, Grid g, int axis, int side) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Particle q = p[idx[i]];
+    q.flag = 0;                         // arrives at the destination clean
+    const int f = 2 * axis + side;
+    if (g.wrap_face[f]) {
+        const float L   = static_cast<float>(g.ghi[axis] - g.glo[axis]);
+        const float rel = static_cast<float>(q.x[axis]) -
+                          static_cast<float>(g.glo[axis]);
+        q.x[axis] = static_cast<VReal>(static_cast<float>(g.glo[axis]) +
+                                       rel - L * floorf(rel / L));
+    }
+    buf[i] = q;
+}
+
+__global__ void k_append(Particle* p, Index tail,
+                         const Particle* src, Index n) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    p[tail + i] = src[i];
+}
+
+// ------------------------------------------------------ sort by cell -------
+
+__global__ void k_cell_id(const Particle* p, Index n, Grid g,
+                          Index* cell_id) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Index c = g.locate(p[i].x);
+    if (c < 0) c = g.n_cells - 1;           // defensive clamp (last cell)
+    cell_id[i] = c;
+}
+
+__global__ void k_seq(Index* perm, Index n) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) perm[i] = i;
+}
+
+__global__ void k_gather(const Particle* p, const Index* perm, Particle* out,
+                         Index n) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = p[perm[i]];
+}
+
+__global__ void k_hist(const Index* cell_id_sorted, Index n, Index* cnt) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    atomicAdd(&cnt[cell_id_sorted[i]], 1);
+}
+
+// ------------------------------------------------------------ collide ------
+
+struct KeepAlive {
+    __device__ bool operator()(const Particle& q) const { return q.flag == 0; }
+};
+
+template <class Coll>
+__global__ void k_collide(Particle* p, const Index* cell_off, Index n_cells,
+                          CellAccum* accum, SpeciesTable gas, float fn,
+                          float dt, float inv_vol, float sigcr_floor,
+                          std::uint64_t seed, Index step) {
+    const Index cell = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cell >= n_cells) return;
+
+    const Index beg = cell_off[cell];
+    const Index N   = cell_off[cell + 1] - beg;
+    if (N < 2) return;
+
+    Pcg rng; rng.seed(seed, cell, 0xC011 + static_cast<std::uint64_t>(step));
+
+    float emax = static_cast<float>(accum[cell].sigcrmax);
+    if (emax <= 0.f) emax = sigcr_floor;
+
+    const float nsel_f = 0.5f * N * N * fn * emax * dt * inv_vol;
+    Index nsel = static_cast<Index>(nsel_f);
+    if (rng.uniform() < nsel_f - nsel) ++nsel;              // stochastic round
+
+    Index ncoll = 0;
+    for (Index t = 0; t < nsel; ++t) {
+        const Index i = beg + static_cast<Index>(rng.uniform() * N);
+        Index j = beg + static_cast<Index>(rng.uniform() * N);
+        if (i == j) continue;
+        Particle& a = p[i];
+        Particle& b = p[j];
+
+        // pair collision parameters (unlike-particle mixing)
+        const SpeciesParams spp = (a.species == b.species)
+            ? gas.sp[a.species] : pair_params(gas.sp[a.species],
+                                             gas.sp[b.species]);
+        const float mr   = static_cast<float>(spp.mass) * 0.5f;
+        const float c2kT = 2.f * static_cast<float>(kBoltzmann) *
+                           static_cast<float>(spp.t_ref) / mr;
+        const float sref = static_cast<float>(spp.sigma_ref());
+        const float lg   = 1.f / tgammaf(2.5f - static_cast<float>(spp.omega));
+
+        const float dxv = a.v[0] - b.v[0];
+        const float dyv = a.v[1] - b.v[1];
+        const float dzv = a.v[2] - b.v[2];
+        const float cr2 = dxv*dxv + dyv*dyv + dzv*dzv;
+        const float cr  = sqrtf(cr2);
+
+        // sigma_T*c_r for this pair; clamp so a denormal cr2 can never
+        // push sigcr to inf (inf would poison the running emax and turn
+        // every later acceptance ratio into NaN)
+        const float sigcr = fminf(sref * lg * powf(c2kT / (cr2 + 1e-30f),
+                                             static_cast<float>(spp.omega) - 0.5f) * cr,
+                                  3.0e38f);
+        if (sigcr > emax) emax = sigcr;
+        if (rng.uniform() > sigcr / emax) continue;
+
+        // --- accepted: LB internal exchange then scatter ---------------
+        float e_tr = 0.5f * mr * cr2;
+        Coll::internal::exchange(a, b, gas, rng, e_tr,
+                                 static_cast<float>(spp.omega));
+        e_tr = fmaxf(e_tr, 0.f);
+
+        const float crp  = sqrtf(2.f * e_tr / mr);   // post-coll |c_r|
+        float3 w = (cr > 0.f) ? make_float3(dxv / cr, dyv / cr, dzv / cr)
+                            : make_float3(1.f, 0.f, 0.f);
+        const float3 u = Coll::scatter::dir(w, spp, rng);
+
+        const float vcx = 0.5f * (a.v[0] + b.v[0]);
+        const float vcy = 0.5f * (a.v[1] + b.v[1]);
+        const float vcz = 0.5f * (a.v[2] + b.v[2]);
+        a.v[0] = vcx + 0.5f * crp * u.x;
+        a.v[1] = vcy + 0.5f * crp * u.y;
+        a.v[2] = vcz + 0.5f * crp * u.z;
+        b.v[0] = vcx - 0.5f * crp * u.x;
+        b.v[1] = vcy - 0.5f * crp * u.y;
+        b.v[2] = vcz - 0.5f * crp * u.z;
+        ++ncoll;
+    }
+
+    if (emax > static_cast<float>(accum[cell].sigcrmax))
+        accum[cell].sigcrmax = emax;               // single thread owns cell
+    accum[cell].ncoll += ncoll;
+}
+
+// ------------------------------------------------------------- sampling ----
+
+/// One thread per cell reduces its CSR range in registers — the sorted
+/// layout makes per-particle global atomics unnecessary.
+__global__ void k_sample(const Particle* p, const Index* cell_off,
+                         Index n_cells, CellAccum* accum) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    const Index beg = cell_off[c], end = cell_off[c + 1];
+
+    double n = 0, sx = 0, sy = 0, sz = 0, s2 = 0, er = 0, ev = 0;
+    for (Index i = beg; i < end; ++i) {
+        const Particle& q = p[i];
+        n  += 1.0;
+        sx += q.v[0]; sy += q.v[1]; sz += q.v[2];
+        s2 += static_cast<double>(q.v.norm2());
+        er += q.e_rot; ev += q.e_vib;
+    }
+    if (n <= 0) return;
+    CellAccum& a = accum[c];
+    a.n += n;
+    a.vsum[0] += sx; a.vsum[1] += sy; a.vsum[2] += sz;
+    a.v2sum += s2; a.esum_rot += er; a.esum_vib += ev;
+}
+
+__global__ void k_macro(CellAccum* accum, Real* fields, Index n_cells,
+                        float fn, float vol, float mass, float zr, float zv,
+                        Index nsamp) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    CellAccum& a = accum[c];
+    const Real nb = a.n / static_cast<Real>(nsamp);   // mean sim-particle count
+    Real* F = fields + static_cast<std::size_t>(c) * kFieldCount;
+    if (nb < 1e-9) { for (int k = 0; k < kFieldCount; ++k) F[k] = 0; }
+    else {
+        const Real dens = nb * fn / vol;
+        const Real ux = a.vsum[0] / a.n, uy = a.vsum[1] / a.n,
+                   uz = a.vsum[2] / a.n;
+        const Real u2 = ux * ux + uy * uy + uz * uz;
+        const Real Tt = mass * (a.v2sum / a.n - u2) / (3.0 * kBoltzmann);
+        const Real Tr = (zr > 0) ? 2.0 * (a.esum_rot / a.n) / (zr * kBoltzmann)
+                                 : 0.0;
+        const Real Tv = (zv > 0) ? 2.0 * (a.esum_vib / a.n) / (zv * kBoltzmann)
+                                 : 0.0;
+        F[0] = dens; F[1] = Tt; F[2] = ux; F[3] = uy; F[4] = uz;
+        F[5] = Tr;   F[6] = Tv; F[7] = a.ncoll;
+    }
+    // reset sample window (keep sigcrmax — a running estimate)
+    a.n = 0; a.vsum[0] = a.vsum[1] = a.vsum[2] = 0;
+    a.v2sum = 0; a.esum_rot = 0; a.esum_vib = 0; a.ncoll = 0;
+}
+
+// --------------------------------------------------------- diagnostics -----
+
+/// 7-component accumulator reduced on device by cub::DeviceReduce.
+struct DiagAcc { double v[7]; };
+struct ToDiag {
+    __device__ DiagAcc operator()(const Particle& q) const {
+        DiagAcc a{};
+        if (!q.flag) {
+            a.v[0] = 1.0;
+            a.v[1] = q.v[0]; a.v[2] = q.v[1]; a.v[3] = q.v[2];
+            a.v[4] = 0.5 * static_cast<double>(q.v.norm2());
+            a.v[5] = q.e_rot; a.v[6] = q.e_vib;
+        }
+        return a;
+    }
+};
+struct DiagPlus {
+    __device__ DiagAcc operator()(const DiagAcc& a, const DiagAcc& b) const {
+        DiagAcc r;
+        for (int k = 0; k < 7; ++k) r.v[k] = a.v[k] + b.v[k];
+        return r;
+    }
+};
+
+// ============================================================ DeviceOps =====
+
+template <class Coll>
+void DeviceOps<Coll>::init(Particle* p, Index n, Index ppc,
+                           const Grid& g, const SpeciesTable& gas,
+                           Real T0, const Vec<VReal,3>& vd,
+                           const SurfTable& surf,
+                           std::uint64_t seed, cudaStream_t s) {
+    k_init<<<blocks(n), 256, 0, s>>>(p, n, ppc, g, gas,
+        static_cast<float>(kBoltzmann * T0),
+        vd[0], vd[1], vd[2], surf, seed);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::emit(Particle* p, Index tail, Index n_emit,
+                           const Index* emit_cnt, const Index* emit_off,
+                           const Grid& g, const BCParams& bc,
+                           const SpeciesTable& gas, const SurfTable& surf,
+                           Real dt, std::uint64_t seed, Index step,
+                           cudaStream_t s) {
+    if (n_emit > 0)
+        k_emit<<<blocks(n_emit), 256, 0, s>>>(p, tail, n_emit,
+            emit_cnt, emit_off, g, bc, gas, surf,
+            static_cast<float>(dt), seed, step);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::move(Particle* p, Index n, Real dt,
+                           const Grid& g, const BCParams& bc,
+                           const std::array<BCKind,6>& kinds,
+                           const SpeciesTable& gas, const SurfTable& surf,
+                           std::uint64_t seed, Index step, cudaStream_t s) {
+    k_move<<<blocks(n), 256, 0, s>>>(p, n, static_cast<float>(dt), g, bc,
+                                   kinds, gas, surf, seed, step);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::mark_axis(Particle* p, Index n, const Grid& g,
+                                int axis, Index cap, DeviceScratch& sc,
+                                cudaStream_t s) {
+    cudaMemsetAsync(sc.send_cnt + 2 * axis, 0, 2 * sizeof(Index), s);
+    k_mark<<<blocks(n), 256, 0, s>>>(p, n, g, axis, cap, sc.send_idx,
+                                   sc.send_cnt);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::pack_migrants(const Particle* p, const Index* idx,
+                                    Particle* buf, Index n, const Grid& g,
+                                    int axis, int side, cudaStream_t s) {
+    if (n > 0)
+        k_pack<<<blocks(n), 256, 0, s>>>(p, idx, buf, n, g, axis, side);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::append_raw(Particle* p, Index n,
+                                 const Particle* rlo, Index nlo,
+                                 const Particle* rhi, Index nhi,
+                                 cudaStream_t s) {
+    if (nlo) k_append<<<blocks(nlo), 256, 0, s>>>(p, n, rlo, nlo);
+    if (nhi) k_append<<<blocks(nhi), 256, 0, s>>>(p, n + nlo, rhi, nhi);
+}
+
+template <class Coll>
+Index DeviceOps<Coll>::compact(const Particle* cur, Particle* alt, Index n,
+                               DeviceScratch& sc, cudaStream_t s) {
+    cub::DeviceSelect::If(sc.cub_temp, sc.cub_temp_bytes,
+                          cur, alt, sc.send_cnt /*d_count*/, n,
+                          KeepAlive{}, s);
+    Index n_new = 0;
+    cudaMemcpyAsync(&n_new, sc.send_cnt, sizeof(Index),
+                    cudaMemcpyDeviceToHost, s);
+    cudaStreamSynchronize(s);
+    return n_new;
+}
+
+template <class Coll>
+void DeviceOps<Coll>::sort_by_cell(const Particle* cur, Particle* alt,
+                                   Index n, const Grid& g,
+                                   DeviceScratch& sc, cudaStream_t s) {
+    k_cell_id<<<blocks(n), 256, 0, s>>>(cur, n, g, sc.cell_id);
+    k_seq<<<blocks(n), 256, 0, s>>>(sc.perm, n);
+    cub::DeviceRadixSort::SortPairs(sc.cub_temp, sc.cub_temp_bytes,
+                                    sc.cell_id, sc.cell_id_s,
+                                    sc.perm, sc.perm_s,
+                                    n, 0, 32, s);
+    k_gather<<<blocks(n), 256, 0, s>>>(cur, sc.perm_s, alt, n);
+    cudaMemsetAsync(sc.cell_cnt, 0, g.n_cells * sizeof(Index), s);
+    k_hist<<<blocks(n), 256, 0, s>>>(sc.cell_id_s, n, sc.cell_cnt);
+    cub::DeviceScan::ExclusiveSum(sc.cub_temp, sc.cub_temp_bytes,
+                                  sc.cell_cnt, sc.cell_off, g.n_cells, s);
+    cudaMemcpyAsync(sc.cell_off + g.n_cells, &n, sizeof(Index),
+                    cudaMemcpyHostToDevice, s);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::collide(Particle* p, const DeviceScratch& sc,
+                              const Grid& g, const SpeciesTable& gas,
+                              Real fn, Real dt, std::uint64_t seed,
+                              Index step, cudaStream_t s) {
+    // floor estimate of sigma_T*c_r at reference T (uses species 0 until
+    // the running max warms up — a lower bound suffices for NTC correctness)
+    const auto& sp = gas.sp[0];
+    const float mr = static_cast<float>(sp.mass) * 0.5f;
+    const float cr_typ = sqrtf(3.f * static_cast<float>(kBoltzmann) *
+                             static_cast<float>(sp.t_ref) / mr);
+    const float c2kT = 2.f * static_cast<float>(kBoltzmann) *
+                       static_cast<float>(sp.t_ref) / mr;
+    const float floor_val = static_cast<float>(sp.sigma_ref()) *
+        powf(c2kT / (cr_typ * cr_typ), static_cast<float>(sp.omega) - 0.5f) *
+        cr_typ;
+    k_collide<Coll><<<blocks(g.n_cells), 256, 0, s>>>(
+        p, sc.cell_off, g.n_cells, sc.accum, gas, static_cast<float>(fn),
+        static_cast<float>(dt), static_cast<float>(1.0 / g.cell_vol),
+        floor_val, seed, step);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::sample(const Particle* p_sorted,
+                             const DeviceScratch& sc, Index n_cells,
+                             cudaStream_t s) {
+    k_sample<<<blocks(n_cells), 256, 0, s>>>(p_sorted, sc.cell_off,
+                                           n_cells, sc.accum);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::macro(CellAccum* accum, Real* fields,
+                            Index n_cells, Real fn, Real vol,
+                            const SpeciesTable& gas, Index nsamp,
+                            cudaStream_t s) {
+    k_macro<<<blocks(n_cells), 256, 0, s>>>(accum, fields, n_cells,
+        static_cast<float>(fn), static_cast<float>(vol),
+        static_cast<float>(gas.mass_avg),
+        static_cast<float>(gas.zeta_rot_avg),
+        static_cast<float>(gas.zeta_vib_avg), nsamp);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::diagnostics(const Particle* p, Index n,
+                                  DeviceScratch& sc, double* out7,
+                                  cudaStream_t s) {
+    auto it = cub::TransformInputIterator<DiagAcc, ToDiag,
+                                          const Particle*>(p, ToDiag{});
+    cub::DeviceReduce::Reduce(sc.cub_temp, sc.cub_temp_bytes,
+                              it, reinterpret_cast<DiagAcc*>(sc.d_diag),
+                              n, DiagPlus{}, DiagAcc{}, s);
+    cudaMemcpyAsync(out7, sc.d_diag, 7 * sizeof(double),
+                    cudaMemcpyDeviceToHost, s);
+    cudaStreamSynchronize(s);
+}
+
+template <class Coll>
+std::size_t DeviceOps<Coll>::cub_temp_bytes(Index cap, Index n_cells,
+                                            const DeviceScratch& sc,
+                                            cudaStream_t s) {
+    std::size_t t = 0, best = 0;
+    cub::DeviceRadixSort::SortPairs(nullptr, t,
+        sc.cell_id, sc.cell_id_s, sc.perm, sc.perm_s, cap, 0, 32, s);
+    best = t;
+    cub::DeviceSelect::If(nullptr, t,
+        static_cast<const Particle*>(sc.sbuf_lo), sc.sbuf_hi,
+        sc.send_cnt, cap, KeepAlive{}, s);
+    if (t > best) best = t;
+    cub::DeviceScan::ExclusiveSum(nullptr, t,
+        sc.cell_cnt, sc.cell_off, n_cells, s);
+    if (t > best) best = t;
+    auto it = cub::TransformInputIterator<DiagAcc, ToDiag,
+                        const Particle*>(sc.sbuf_lo, ToDiag{});
+    cub::DeviceReduce::Reduce(nullptr, t, it,
+        reinterpret_cast<DiagAcc*>(sc.d_diag), cap, DiagPlus{}, DiagAcc{}, s);
+    if (t > best) best = t;
+    return best;
+}
+
+// ------------------------------------------------ explicit instantiation ---
+template struct DeviceOps<collision::VhsMono>;
+template struct DeviceOps<collision::VhsLb>;
+template struct DeviceOps<collision::VssLb>;
+
+} // namespace dsmc

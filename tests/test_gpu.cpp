@@ -1,0 +1,536 @@
+// tests/test_gpu.cpp — kernel-level tests, run on one GPU (no MPI needed).
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <vector>
+
+#include "core/types.hpp"
+#include "gas/species.hpp"
+#include "gas/collision.hpp"
+#include "mesh/structured_grid.hpp"
+#include "particle/particle.hpp"
+#include "bc/boundary.hpp"
+#include "device/device_ops.cuh"
+
+using namespace dsmc;
+using Catch::Matchers::WithinAbs;
+using Catch::Matchers::WithinRel;
+
+using Ops = DeviceOps<collision::VssLb>;
+
+namespace {
+
+#define CK(x) REQUIRE((x) == cudaSuccess)
+
+/// 4x4x4 unit-cube grid, single rank covering the whole domain.
+Grid unit_grid() {
+    Grid g{};
+    for (int d = 0; d < 3; ++d) {
+        g.glo[d] = 0; g.ghi[d] = 1;
+        g.lo[d]  = 0; g.hi[d]  = 1;
+        g.dx[d]  = 0.25; g.inv_dx[d] = 4.0;
+        g.n_local[d] = 4; g.n_global[d] = 4; g.i0[d] = 0;
+    }
+    g.n_cells = 64;
+    g.cell_vol = 0.25 * 0.25 * 0.25;
+    return g;
+}
+
+SpeciesTable n2_table() {
+    SpeciesTable g{};
+    g.sp[0] = preset::N2;
+    g.cdf[0] = 1.0; g.n = 1;
+    g.mass_avg = preset::N2.mass;
+    g.zeta_rot_avg = preset::N2.zeta_rot;
+    g.zeta_vib_avg = preset::N2.zeta_vib;
+    return g;
+}
+
+struct DevParticles {
+    Particle* p = nullptr; Index cap = 0;
+    explicit DevParticles(Index c) : cap(c) {
+        CK(cudaMalloc(&p, cap * sizeof(Particle)));
+    }
+    ~DevParticles() { cudaFree(p); }
+    DevParticles(const DevParticles&) = delete;
+    DevParticles& operator=(const DevParticles&) = delete;
+    std::vector<Particle> get(Index n) const {
+        std::vector<Particle> h(n);
+        CK(cudaMemcpy(h.data(), p, n * sizeof(Particle),
+                      cudaMemcpyDeviceToHost));
+        return h;
+    }
+    void put(const std::vector<Particle>& h) {
+        CK(cudaMemcpy(p, h.data(), h.size() * sizeof(Particle),
+                      cudaMemcpyHostToDevice));
+    }
+};
+
+/// Fully-allocated DeviceScratch (incl. queried cub temp) for tests.
+struct DevScratch {
+    DeviceScratch sc{};
+    std::vector<void*> mem;
+    ~DevScratch() { for (void* p : mem) cudaFree(p); }
+    DevScratch(const DevScratch&) = delete;
+    DevScratch& operator=(const DevScratch&) = delete;
+
+    template <class T> T* alloc(std::size_t n) {
+        T* p = nullptr;
+        CK(cudaMalloc(&p, std::max<std::size_t>(n, 1) * sizeof(T)));
+        mem.push_back(p);
+        return p;
+    }
+    DevScratch(Index cap, Index n_cells) {
+        sc.cell_id   = alloc<Index>(cap);
+        sc.cell_id_s = alloc<Index>(cap);
+        sc.perm      = alloc<Index>(cap);
+        sc.perm_s    = alloc<Index>(cap);
+        sc.cell_off  = alloc<Index>(n_cells + 1);
+        sc.cell_cnt  = alloc<Index>(n_cells);
+        sc.send_idx  = alloc<Index>(6 * cap);
+        sc.send_cnt  = alloc<Index>(8);
+        sc.sbuf_lo   = alloc<Particle>(cap);
+        sc.sbuf_hi   = alloc<Particle>(cap);
+        sc.accum     = alloc<CellAccum>(n_cells);
+        sc.d_diag    = alloc<double>(8);
+        CK(cudaMemset(sc.accum, 0, n_cells * sizeof(CellAccum)));
+        sc.cub_temp_bytes = Ops::cub_temp_bytes(cap, n_cells, sc, 0);
+        sc.cub_temp = alloc<std::byte>(sc.cub_temp_bytes + 256);
+    }
+};
+
+BCParams bc_300() {
+    BCParams b{};
+    for (int f = 0; f < 6; ++f) { b.T[f] = 300.0; b.alpha[f] = 1.0; }
+    return b;
+}
+
+} // namespace
+
+TEST_CASE("init: positions inside box, Maxwellian stats", "[gpu]") {
+    const auto g = unit_grid();
+    const Index n = g.n_cells * 20;
+    DevParticles P(n);
+    Vec<VReal,3> drift{10.f, 0.f, 0.f};
+    const auto gas = n2_table();
+    Ops::init(P.p, n, 20, g, gas, 300.0, drift, SurfTable{}, 42, 0);
+    CK(cudaDeviceSynchronize());
+    auto h = P.get(n);
+
+    double sx = 0, sx2 = 0;
+    for (const auto& q : h) {
+        REQUIRE(q.flag == 0);
+        REQUIRE(q.species == 0);
+        for (int d = 0; d < 3; ++d) {
+            REQUIRE(q.x[d] >= 0.f);
+            REQUIRE(q.x[d] < 1.f);
+        }
+        REQUIRE(q.e_rot >= 0.f);
+        REQUIRE(q.e_vib >= 0.f);
+        sx += q.v[0]; sx2 += double(q.v[0]) * q.v[0];
+    }
+    const double sig2 = kBoltzmann * 300.0 / gas.sp[0].mass;
+    const double mean = sx / n, var = sx2 / n - mean * mean;
+    REQUIRE(std::abs(mean - 10.0) < 3.0 * std::sqrt(sig2 / n) * 3);
+    REQUIRE(std::abs(var / sig2 - 1.0) < 0.10);
+}
+
+TEST_CASE("move: specular wall reflects position and velocity", "[gpu]") {
+    auto g = unit_grid();
+    g.phys_face[2] = 1;                                  // y- physical wall
+    std::array<BCKind,6> kinds{};
+    kinds[2] = BCKind::WallSpecular;
+    auto bc = bc_300();
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.01f, 0.f};
+    h[0].v = {0.f, -300.f, 0.f};
+    h[0].flag = 0;
+    P.put(h);
+
+    Ops::move(P.p, 1, 1e-4, g, bc, kinds, n2_table(), SurfTable{}, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE(h[0].flag == 0);
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.02, 1e-6));       // mirrored inside
+    REQUIRE_THAT(h[0].v[1], WithinAbs(300.0, 1e-4));      // normal flipped
+    REQUIRE_THAT(h[0].v[0], WithinAbs(0.0, 1e-4));
+}
+
+TEST_CASE("move: outlet kills; interior stays", "[gpu]") {
+    auto g = unit_grid();
+    g.phys_face[1] = 1;
+    std::array<BCKind,6> kinds{};
+    kinds[1] = BCKind::Outlet;
+    auto bc = bc_300();
+
+    DevParticles P(4);
+    std::vector<Particle> h(2);
+    h[0].x = {0.99f, 0.5f, 0.f}; h[0].v = { 400.f, 0.f, 0.f}; h[0].flag = 0;
+    h[1].x = {0.50f, 0.5f, 0.f}; h[1].v = { 100.f, 0.f, 0.f}; h[1].flag = 0;
+    P.put(h);
+
+    Ops::move(P.p, 2, 1e-3, g, bc, kinds, n2_table(), SurfTable{}, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(2);
+    REQUIRE(h[0].flag == flag_dead());                    // escaped through x+
+    REQUIRE(h[1].flag == 0);
+    REQUIRE_THAT(h[1].x[0], WithinAbs(0.6, 1e-6));
+}
+
+TEST_CASE("mark+pack: index lists, flags, periodic wrap", "[gpu]") {
+    auto g = unit_grid();
+    g.wrap_face[0] = 1;                                   // x- is periodic edge
+    g.wrap_face[1] = 1;
+
+    DevParticles P(8);
+    DevScratch S(8, g.n_cells);
+
+    std::vector<Particle> h(4);
+    h[0].x = {-0.10f, 0.5f, 0.f}; h[0].flag = 0;          // out lo-x
+    h[1].x = { 1.05f, 0.5f, 0.f}; h[1].flag = 0;          // out hi-x
+    h[2].x = { 0.50f, 0.5f, 0.f}; h[2].flag = 0;          // inside
+    h[3].x = {-0.20f, 0.5f, 0.f}; h[3].flag = 0;          // out lo-x
+    P.put(h);
+
+    Ops::mark_axis(P.p, 4, g, 0, 8, S.sc, 0);
+    Index cnt[2];
+    CK(cudaMemcpy(cnt, S.sc.send_cnt, 2 * sizeof(Index),
+                  cudaMemcpyDeviceToHost));
+    REQUIRE(cnt[0] == 2);
+    REQUIRE(cnt[1] == 1);
+
+    // pack lo with wrap -> x becomes 1-0.1 = 0.9 (mod domain length)
+    Ops::pack_migrants(P.p, S.sc.send_idx, S.sc.sbuf_lo, cnt[0], g, 0, 0, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<Particle> sb(2);
+    CK(cudaMemcpy(sb.data(), S.sc.sbuf_lo, 2 * sizeof(Particle),
+                  cudaMemcpyDeviceToHost));
+    std::vector<float> xs{sb[0].x[0], sb[1].x[0]};
+    std::sort(xs.begin(), xs.end());
+    REQUIRE_THAT(xs[0], WithinAbs(0.8, 1e-5));            // -0.2 wrapped
+    REQUIRE_THAT(xs[1], WithinAbs(0.9, 1e-5));            // -0.1 wrapped
+    REQUIRE(sb[0].flag == 0);
+
+    h = P.get(4);
+    REQUIRE((h[0].flag & flag_sent(0,0)) != 0);
+    REQUIRE(h[2].flag == 0);
+}
+
+TEST_CASE("append + compact via cub::DeviceSelect", "[gpu]") {
+    DevParticles P(8), ALT(8);
+    DevScratch S(8, 64);
+
+    std::vector<Particle> h(3);
+    for (int i = 0; i < 3; ++i) { h[i].x = {0.1f*i,0.f,0.f}; h[i].flag = 0; }
+    h[1].flag = flag_dead();
+    P.put(h);
+
+    std::vector<Particle> add(1);
+    add[0].x = {9.f,9.f,9.f}; add[0].flag = 0;
+    Particle* add_d; CK(cudaMalloc(&add_d, sizeof(Particle)));
+    CK(cudaMemcpy(add_d, add.data(), sizeof(Particle),
+                  cudaMemcpyHostToDevice));
+    Ops::append_raw(P.p, 3, add_d, 1, nullptr, 0, 0);
+    CK(cudaDeviceSynchronize());
+    cudaFree(add_d);
+
+    const Index n_new = Ops::compact(P.p, ALT.p, 4, S.sc, 0);
+    REQUIRE(n_new == 3);
+    h = ALT.get(3);
+    REQUIRE_THAT(h[2].x[0], WithinAbs(9.0, 1e-6));        // appended survives
+    for (const auto& q : h) REQUIRE(q.flag == 0);
+}
+
+TEST_CASE("emit: inlet particles enter through the face", "[gpu]") {
+    auto g = unit_grid();
+    g.phys_face[0] = 1;
+    BCParams bc{};
+    bc.T[0] = 300.0; bc.vel[0] = {50.f, 0.f, 0.f}; bc.n_in[0] = 1e20;
+
+    DevParticles P(64);
+    Index cnt[6] = {64,0,0,0,0,0}, off[6] = {0,0,0,0,0,0};
+    Index* dc; CK(cudaMalloc(&dc, 6 * sizeof(Index)));
+    Index* df; CK(cudaMalloc(&df, 6 * sizeof(Index)));
+    CK(cudaMemcpy(dc, cnt, sizeof(cnt), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(df, off, sizeof(off), cudaMemcpyHostToDevice));
+
+    Ops::emit(P.p, 0, 64, dc, df, g, bc, n2_table(), SurfTable{},
+              1e-4, 1, 0, 0);
+    CK(cudaDeviceSynchronize());
+    auto h = P.get(64);
+    for (const auto& q : h) {
+        REQUIRE(q.flag == 0);
+        // phase-spread insertion: emitted just outside the face, the move
+        // leg carries it in — x in [eps - v*dt, eps]
+        REQUIRE(q.x[0] >= -q.v[0] * 1e-4f - 1e-6f);
+        REQUIRE(q.x[0] <= 1e-6f * g.dx[0] + 1e-7f);
+        REQUIRE(q.v[0] > 0.f);                            // inward +x flux
+    }
+    cudaFree(dc); cudaFree(df);
+}
+
+TEST_CASE("sort_by_cell: CSR ranges are consistent", "[gpu]") {
+    const auto g = unit_grid();
+    const Index n = g.n_cells * 8;
+    DevParticles P(n), ALT(n);
+    DevScratch S(n, g.n_cells);
+    Ops::init(P.p, n, 8, g, n2_table(), 300.0,
+              {0.f,0.f,0.f}, SurfTable{}, 99, 0);
+
+    Ops::sort_by_cell(P.p, ALT.p, n, g, S.sc, 0);
+    CK(cudaDeviceSynchronize());
+
+    auto h = ALT.get(n);                                  // sorted lands in alt
+    std::vector<Index> off(g.n_cells + 1);
+    CK(cudaMemcpy(off.data(), S.sc.cell_off,
+                  off.size() * sizeof(Index), cudaMemcpyDeviceToHost));
+
+    REQUIRE(off[0] == 0);
+    REQUIRE(off[g.n_cells] == n);
+    for (Index c = 0; c < g.n_cells; ++c) {
+        REQUIRE(off[c] <= off[c+1]);
+        for (Index i = off[c]; i < off[c+1]; ++i)
+            REQUIRE(g.locate(h[i].x) == c);
+    }
+}
+
+TEMPLATE_TEST_CASE("collide conserves momentum and energy", "[gpu]",
+                   collision::VhsMono, collision::VhsLb, collision::VssLb) {
+    using OpsT = DeviceOps<TestType>;
+    const auto g = unit_grid();
+    const Index n = g.n_cells * 16;
+    const auto gas = n2_table();
+    DevParticles P(n), ALT(n);
+    DevScratch S(n, g.n_cells);
+    OpsT::init(P.p, n, 16, g, gas, 300.0, {50.f,0.f,0.f},
+               SurfTable{}, 5, 0);
+
+    auto totals = [&](const Particle* src, double& mom, double& e) {
+        std::vector<Particle> h(n);
+        CK(cudaMemcpy(h.data(), src, n * sizeof(Particle),
+                      cudaMemcpyDeviceToHost));
+        double m0 = 0, m1 = 0, e0 = 0;
+        for (const auto& q : h) {
+            m0 += q.v[0]; m1 += q.v[1];
+            e0 += 0.5 * gas.mass_avg * q.v.norm2() + q.e_rot + q.e_vib;
+        }
+        mom = m0 + m1; e = e0;
+    };
+    double p0, e0; totals(P.p, p0, e0);
+
+    OpsT::sort_by_cell(P.p, ALT.p, n, g, S.sc, 0);
+    for (int s = 0; s < 5; ++s)
+        OpsT::collide(ALT.p, S.sc, g, gas, 1e17, 1e-5, 11, s, 0);
+    CK(cudaDeviceSynchronize());
+
+    double p1, e1; totals(ALT.p, p1, e1);
+    REQUIRE_THAT(p1, WithinRel(p0, 2e-4));
+    REQUIRE_THAT(e1, WithinRel(e0, 2e-4));
+
+    std::vector<CellAccum> acc(g.n_cells);
+    CK(cudaMemcpy(acc.data(), S.sc.accum,
+                  acc.size() * sizeof(CellAccum), cudaMemcpyDeviceToHost));
+    Index ncoll = 0;
+    for (const auto& a : acc) ncoll += a.ncoll;
+    REQUIRE(ncoll > 0);
+}
+
+TEST_CASE("sample + macro produce sane fields", "[gpu]") {
+    const auto g = unit_grid();
+    const Index n = g.n_cells * 40;
+    const auto gas = n2_table();
+    DevParticles P(n), ALT(n);
+    DevScratch S(n, g.n_cells);
+    Ops::init(P.p, n, 40, g, gas, 300.0, {0.f,0.f,0.f},
+              SurfTable{}, 3, 0);
+    Ops::sort_by_cell(P.p, ALT.p, n, g, S.sc, 0);
+    CK(cudaDeviceSynchronize());
+
+    Real* fields;
+    CK(cudaMalloc(&fields, kFieldCount * g.n_cells * sizeof(Real)));
+
+    for (int k = 0; k < 10; ++k)
+        Ops::sample(ALT.p, S.sc, g.n_cells, 0);
+    Ops::macro(S.sc.accum, fields, g.n_cells, 1e10, g.cell_vol,
+               gas, 10, 0);
+    CK(cudaDeviceSynchronize());
+
+    std::vector<Real> F(kFieldCount * g.n_cells);
+    CK(cudaMemcpy(F.data(), fields, F.size() * sizeof(Real),
+                  cudaMemcpyDeviceToHost));
+    const Real dens_expect = 40.0 * 1e10 / g.cell_vol;
+    Real ux_mean = 0;
+    for (Index c = 0; c < g.n_cells; ++c) {
+        REQUIRE_THAT(F[kFieldCount*c + 0], WithinRel(dens_expect, 0.30));
+        REQUIRE(F[kFieldCount*c + 1] > 200.0);            // T_tr ~ 300K
+        REQUIRE(F[kFieldCount*c + 1] < 450.0);
+        ux_mean += F[kFieldCount*c + 2];
+        REQUIRE(F[kFieldCount*c + 5] > 0.0);              // T_rot sampled
+        REQUIRE(F[kFieldCount*c + 6] > 0.0);              // T_vib sampled
+    }
+    REQUIRE_THAT(ux_mean / g.n_cells, WithinAbs(0.0, 25.0));
+    std::vector<CellAccum> acc(g.n_cells);
+    CK(cudaMemcpy(acc.data(), S.sc.accum,
+                  acc.size() * sizeof(CellAccum), cudaMemcpyDeviceToHost));
+    for (const auto& a : acc) REQUIRE(a.n == 0.0);
+
+    cudaFree(fields);
+}
+
+// ------------------------------------------------------ analytic bodies ----
+
+namespace {
+
+SurfTable one_body(SurfShape sh, const float c[3], const float axes[3],
+                   const float quat[4] = nullptr, float alpha = 0.f) {
+    SurfTable t{};
+    AnalyticBody b{};
+    b.shape = static_cast<std::uint8_t>(sh);
+    for (int i = 0; i < 3; ++i) {
+        b.center[i] = c[i];
+        b.inv_axes2[i] = axes[i] > 0.f ? 1.f / (axes[i] * axes[i]) : 0.f;
+        b.vel[i] = 0.f;
+    }
+    b.max_axis = 0.f;
+    for (int i = 0; i < 3; ++i)
+        if (axes[i] > 0.f) b.max_axis = std::max(b.max_axis, axes[i]);
+    b.quat[0] = 1.f;
+    if (quat) for (int i = 0; i < 4; ++i) b.quat[i] = quat[i];
+    b.T = 300.f; b.alpha = alpha;
+    t.body[0] = b; t.n = 1;
+    return t;
+}
+
+std::array<BCKind,6> no_phys{};   // all faces internal: only bodies interact
+
+} // namespace
+
+TEST_CASE("move: specular sphere reflects at the contact point", "[gpu]") {
+    const auto g = unit_grid();
+    // sphere r=0.2 at the cube centre; particle approaches the south pole
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    const auto surf = one_body(SurfShape::Sphere, c, a);
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.1f, 0.5f};                 // 0.2 below the south pole
+    h[0].v = {0.f, 100.f, 0.f};
+    h[0].flag = 0;
+    P.put(h);
+
+    // dt = 4e-3 -> flight 0.4; contact at y=0.3 (t=0.5), then back down 0.2
+    Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE(h[0].flag == 0);
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.1, 1e-5));
+    REQUIRE_THAT(h[0].v[1], WithinAbs(-100.0, 1e-3));
+}
+
+TEST_CASE("move: ellipsoid specular, hit point follows the long axis",
+          "[gpu]") {
+    const auto g = unit_grid();
+    // axes (0.1, 0.2, 0.1): approaching +y hits at y = 0.5 - 0.2 = 0.3
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.1f, 0.2f, 0.1f};
+    const auto surf = one_body(SurfShape::Ellipsoid, c, a);
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.1f, 0.5f};
+    h[0].v = {0.f, 100.f, 0.f};
+    P.put(h);
+    Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.1, 1e-5));
+    REQUIRE_THAT(h[0].v[1], WithinAbs(-100.0, 1e-3));
+
+    // rotate 90 deg about z: the short axis now faces the incoming particle
+    const float s45 = std::sqrt(0.5f);
+    const float q[4] = {s45, 0.f, 0.f, s45};
+    const auto surfr = one_body(SurfShape::Ellipsoid, c, a, q);
+    h[0].x = {0.5f, 0.1f, 0.5f}; h[0].v = {0.f, 100.f, 0.f};
+    P.put(h);
+    Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
+              surfr, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    // contact now at y = 0.5 - 0.1 = 0.4 (t = 0.75); bounce back 0.1 -> 0.3
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.3, 1e-5));
+    REQUIRE_THAT(h[0].v[1], WithinAbs(-100.0, 1e-3));
+}
+
+TEST_CASE("move: circle (extruded) reflects regardless of z", "[gpu]") {
+    const auto g = unit_grid();
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.f};
+    const auto surf = one_body(SurfShape::Circle, c, a);
+
+    DevParticles P(4);
+    std::vector<Particle> h(2);
+    h[0].x = {0.5f, 0.1f, 0.9f};                 // high z, still hits cylinder
+    h[0].v = {0.f, 100.f, 0.f};
+    h[1].x = {0.9f, 0.1f, 0.5f};                 // off-axis, misses the circle
+    h[1].v = {0.f, 100.f, 0.f};
+    P.put(h);
+    Ops::move(P.p, 2, 4e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(2);
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.1, 1e-5));    // bounced
+    REQUIRE_THAT(h[0].v[1], WithinAbs(-100.0, 1e-3));
+    REQUIRE_THAT(h[1].x[1], WithinAbs(0.5, 1e-5));    // flew through
+    REQUIRE_THAT(h[1].v[1], WithinAbs(100.0, 1e-3));
+}
+
+TEST_CASE("move: particle starting inside a body is pushed out", "[gpu]") {
+    const auto g = unit_grid();
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    const auto surf = one_body(SurfShape::Sphere, c, a);
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.55f, 0.5f};                // inside the sphere
+    h[0].v = {0.f, 100.f, 0.f};                  // moving outward
+    P.put(h);
+    Ops::move(P.p, 1, 1e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    // radial push-out to y = 0.7, then free flight the full dt: y = 0.8
+    REQUIRE(h[0].flag == 0);
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.8, 1e-4));
+    REQUIRE_THAT(h[0].v[1], WithinAbs(100.0, 1e-3));
+}
+
+TEST_CASE("move: multi-bounce sphere -> wall -> sphere bound", "[gpu]") {
+    auto g = unit_grid();
+    g.phys_face[3] = 1;                                   // y+ specular wall
+    std::array<BCKind,6> kinds{};
+    kinds[3] = BCKind::WallSpecular;
+    auto bc = bc_300();
+
+    const float cc[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    const auto surf = one_body(SurfShape::Sphere, cc, a);
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.75f, 0.5f};                // just above the north pole
+    h[0].v = {0.f, -100.f, 0.f};                 // dive onto the sphere
+    P.put(h);
+    // travel budget 1.0: sphere at y=0.7 (0.05) -> wall y=1 (0.3) ->
+    // sphere y=0.7 (0.3) -> wall y=1 (0.3) -> down 0.05 -> ends y = 0.95
+    Ops::move(P.p, 1, 1e-2, g, bc, kinds, n2_table(), surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE(h[0].flag == 0);
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.95, 1e-4));
+    REQUIRE_THAT(h[0].v[1], WithinAbs(-100.0, 1e-3));
+}

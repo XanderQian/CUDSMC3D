@@ -1,0 +1,41 @@
+# 3-D rarefied flow past a static sphere: N2 freestream in +x past a
+# diffuse sphere held at the domain centre.  Classic level-set test case
+# (sparta analytic-body style — no triangulated surface needed).
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.10, 0.10, 0.10]      # 10 cm cube
+  cells: [48, 48, 48]
+
+surfaces:
+  - type: sphere
+    center: [0.05, 0.05, 0.05]
+    radius: 0.015               # 1.5 cm sphere
+    T: 300.0
+    alpha: 1.0                  # fully diffuse surface
+
+gas:
+  species: {name: N2}
+  fn: 0.0                       # auto: fn = n0 * V_cell / ppc
+  t0: 300.0
+  n0: 1.0e20
+  v0: [800.0, 0.0, 0.0]         # Mach ~ 2 freestream
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [800.0, 0.0, 0.0], n_in: 1.0e20}
+  x+: {type: outlet}
+  y-: {type: wall_specular}
+  y+: {type: wall_specular}
+  z-: {type: wall_specular}
+  z+: {type: wall_specular}
+
+run:
+  steps: 1500
+  dt: 2.0e-8
+  ppc: 20
+  sample_every: 5
+  diag_every: 250
+  output_every: 1500
+  seed: 20261101
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/sphere3d

@@ -1,0 +1,38 @@
+# 3-D periodic advection: uniform N2 gas drifting diagonally through a
+# fully periodic box.  Particles wrap every face; total count and momentum
+# must be conserved.  Stress test for migration + wrap on multi-rank runs
+# (mpirun -n 2 ./dsmc examples/advect3d.yaml exercises both routes when
+# the two ranks land on different GPUs of the same node -> NCCL).
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.05, 0.05, 0.05]      # 5 cm periodic cube
+  cells: [48, 48, 48]
+
+gas:
+  species:
+    - {name: N2, frac: 0.8}
+    - {name: O2, frac: 0.2}     # multi-species smoke too
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e19
+  v0: [400.0, 300.0, 200.0]     # diagonal drift -> wraps all axes
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 500
+  dt: 5.0e-8
+  ppc: 20
+  sample_every: 10
+  diag_every: 100
+  output_every: 250
+  seed: 20261012
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/advect3d

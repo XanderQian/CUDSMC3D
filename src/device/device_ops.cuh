@@ -1,0 +1,146 @@
+// device/device_ops.cuh — host-callable device operation table.
+//
+// Definitions live in device/kernels.cu with explicit instantiation over the
+// collision model; .cu is the only TU that includes CUDA device headers.
+//
+// Ping-pong convention: the particle array alternates between two buffers
+// `cur` and `alt`.  compact() and sort_by_cell() write into `alt` and the
+// CALLER swaps the pointers — a full D2D copy-back is never needed.
+//
+// Temp storage: all cub algorithms draw from a fixed scratch (sc.cub_temp)
+// whose size is queried once at start-up via cub_temp_bytes().
+#pragma once
+
+#include <cuda_runtime.h>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include "core/types.hpp"
+#include "gas/species.hpp"
+#include "mesh/structured_grid.hpp"
+#include "particle/particle.hpp"
+#include "bc/boundary.hpp"
+#include "surf/analytic_body.hpp"
+#include "core/concepts.hpp"
+
+namespace dsmc {
+
+/// Scratch buffers shared by several kernels — allocated once from the
+/// arena, sized for the full particle capacity.
+struct DeviceScratch {
+    Index*     cell_id    = nullptr;   ///< [cap]      cell per particle
+    Index*     cell_id_s  = nullptr;   ///< [cap]      radix-sorted keys
+    Index*     perm       = nullptr;   ///< [cap]      sequence / sort input
+    Index*     perm_s     = nullptr;   ///< [cap]      radix-sorted permutation
+    Index*     cell_off   = nullptr;   ///< [n_cells+1] CSR ranges into sorted p
+    Index*     cell_cnt   = nullptr;   ///< [n_cells]   histogram scratch
+    Index*     send_idx   = nullptr;   ///< [6*cap] per-face migrant lists
+    Index*     send_cnt   = nullptr;   ///< [6] migrant counters (+ d_count)
+    Particle*  sbuf_lo    = nullptr;   ///< [cap] send payload, lo face
+    Particle*  sbuf_hi    = nullptr;   ///< [cap] send payload, hi face
+    Index*     emit_cnt   = nullptr;   ///< [6] per-face emit counts (device)
+    Index*     emit_off   = nullptr;   ///< [6] per-face emit offsets (device)
+    CellAccum* accum      = nullptr;   ///< [n_cells] sampling accumulators
+    double*    d_diag     = nullptr;   ///< [7] diagnostic reduction target
+    void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
+    std::size_t cub_temp_bytes = 0;
+};
+
+template <class Coll>
+struct DeviceOps {
+    /// Fill particles 0..n-1: uniform position inside the local block,
+    /// Maxwellian velocity at (T0, vdrift), species drawn from gas.cdf,
+    /// equilibrium rotational/vibrational energy where enabled.
+    /// Samples landing inside an analytic body are flagged dead.
+    static void init(Particle* p, Index n, Index ppc,
+                     const Grid& g, const SpeciesTable& gas,
+                     Real T0, const Vec<VReal,3>& vdrift,
+                     const SurfTable& surf,
+                     std::uint64_t seed, cudaStream_t s);
+
+    /// Emit `n_emit` inlet particles at tail position.  emit_cnt[f] /
+    /// emit_off[f] are device arrays partitioning [0, n_emit) by face.
+    /// Each emitted particle is advanced v_n*u*dt along the face normal
+    /// (phase spread — prevents the delta-sheet injection artifact).
+    /// Emissions landing inside an analytic body are flagged dead.
+    static void emit(Particle* p, Index tail, Index n_emit,
+                     const Index* emit_cnt, const Index* emit_off,
+                     const Grid& g, const BCParams& bc,
+                     const SpeciesTable& gas, const SurfTable& surf,
+                     Real dt, std::uint64_t seed, Index step,
+                     cudaStream_t s);
+
+    /// Free-flight move as a bounded multi-bounce walk: at each segment the
+    /// earliest hit among analytic bodies (all periodic images) and physical
+    /// faces wins; reflection consumes the remaining sub-time-step.
+    /// Leavers get flag |= flag_dead().
+    static void move(Particle* p, Index n, Real dt,
+                     const Grid& g, const BCParams& bc,
+                     const std::array<BCKind,6>& kinds,
+                     const SpeciesTable& gas, const SurfTable& surf,
+                     std::uint64_t seed,
+                     Index step, cudaStream_t s);
+
+    /// Mark migrants crossing the local block along ONE axis (sequential
+    /// per-axis passes let corner-crossers hop rank-by-rank without being
+    /// duplicated).  Fills sc.send_idx[(2a+side)*cap] / sc.send_cnt[2a+side].
+    static void mark_axis(Particle* p, Index n, const Grid& g,
+                          int axis, Index cap, DeviceScratch& sc,
+                          cudaStream_t s);
+
+    /// Pack migrant indices into `buf`; periodic global-edge faces wrap the
+    /// position modulo the domain length so the receiver sees in-range data.
+    static void pack_migrants(const Particle* p, const Index* idx,
+                              Particle* buf, Index n, const Grid& g,
+                              int axis, int side, cudaStream_t s);
+
+    /// Append received particles (device buffers) to the tail of p[0..n).
+    static void append_raw(Particle* p, Index n,
+                           const Particle* rlo, Index nlo,
+                           const Particle* rhi, Index nhi, cudaStream_t s);
+
+    /// Compaction: flagged particles are dropped via cub::DeviceSelect::If
+    /// into `alt`.  Synchronises `s`, returns the new live count; the caller
+    /// swaps cur/alt afterwards.
+    static Index compact(const Particle* cur, Particle* alt, Index n,
+                         DeviceScratch& sc, cudaStream_t s);
+
+    /// Compute cell ids of `cur`, radix-sort (cell_id -> perm) pairs, gather
+    /// into `alt`, and build the CSR cell ranges (sc.cell_off).
+    /// Caller swaps cur/alt afterwards.
+    static void sort_by_cell(const Particle* cur, Particle* alt, Index n,
+                             const Grid& g, DeviceScratch& sc,
+                             cudaStream_t s);
+
+    /// NTC collision step on the SORTED array: one thread per cell walks
+    /// its CSR range; scattering/internal exchange via Coll policies.
+    static void collide(Particle* p, const DeviceScratch& sc,
+                        const Grid& g, const SpeciesTable& gas,
+                        Real fn, Real dt, std::uint64_t seed, Index step,
+                        cudaStream_t s);
+
+    /// Accumulate per-particle samples into sc.accum.  One thread per cell
+    /// reduces its CSR range in registers — no atomics (needs sorted array).
+    static void sample(const Particle* p_sorted, const DeviceScratch& sc,
+                       Index n_cells, cudaStream_t s);
+
+    /// Fold accumulators into macroscopic fields [n_cells][kFieldCount]:
+    /// {n, T_tr, ux, uy, uz, T_rot, T_vib, ncoll}, then reset the accumulators
+    /// (sigcrmax is kept — it is a running estimate, not a sample).
+    static void macro(CellAccum* accum, Real* fields,
+                      Index n_cells, Real fn, Real vol,
+                      const SpeciesTable& gas, Index nsamples,
+                      cudaStream_t s);
+
+    /// Reduce alive-particle sums into out[7] on host (synchronous):
+    /// {N, svx, svy, svz, sum 0.5|v|^2, sum e_rot, sum e_vib}.
+    static void diagnostics(const Particle* p, Index n, DeviceScratch& sc,
+                            double* out7, cudaStream_t s);
+
+    /// Exact cub temp-storage bytes needed for `cap` particles / n_cells.
+    static std::size_t cub_temp_bytes(Index cap, Index n_cells,
+                                      const DeviceScratch& sc,
+                                      cudaStream_t s);
+};
+
+} // namespace dsmc

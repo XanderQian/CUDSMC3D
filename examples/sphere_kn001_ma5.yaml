@@ -1,0 +1,46 @@
+# 3-D sphere flow, Kn = 0.01, Mach 5 — true 3D level-set sphere.
+#
+#   Kn  = lambda_inf / D = 0.01  (diameter convention)
+#   D   = 0.01 m  ->  lambda_inf = 1e-4 m
+#   VHS mean free path:  lambda = 1/(sqrt(2) * pi * d_ref^2 * n)
+#     -> n0 = 1.294e22 m^-3 for N2 (d_ref = 4.17e-10 m)
+#   Ma 5 @ T=300 K, N2:  u_inf = 5 * sqrt(1.4 kT/m) = 1766 m/s
+#   cells: dx = 2*lambda (2e-4 m); domain 4D x 2D x 2D
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.04, 0.02, 0.02]
+  cells: [200, 100, 100]
+
+surfaces:
+  - type: sphere
+    center: [0.012, 0.010, 0.010]  # 1.2 D downstream of inlet, centred
+    radius: 0.005                  # D = 0.01 m
+    T: 300.0
+    alpha: 1.0                     # fully diffuse surface
+
+gas:
+  species: {name: N2}
+  fn: 0.0                          # auto = n0*V_cell/ppc = 5.18e9
+  t0: 300.0
+  n0: 1.294e22
+  v0: [1766.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [1766.0, 0.0, 0.0], n_in: 1.294e22}
+  x+: {type: outlet}
+  y-: {type: wall_specular}        # far-field slip walls (symmetry planes)
+  y+: {type: wall_specular}
+  z-: {type: wall_specular}
+  z+: {type: wall_specular}
+
+run:
+  steps: 3000                      # ~5.3 flow-through times
+  dt: 4.0e-8                       # dx/u_inf = 1.13e-7 -> ~0.35 CFL
+  ppc: 20                          # ~40 M particles
+  sample_every: 10                 # 100 samples per output window
+  diag_every: 250
+  output_every: 1000
+  seed: 20261113
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/sphere_kn001_ma5

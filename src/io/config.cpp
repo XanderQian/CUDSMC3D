@@ -1,0 +1,306 @@
+// io/config.cpp — YAML configuration loading (yaml-cpp) + inlet flux helper.
+//
+// gas.species accepts either a single map (one species, backward compatible)
+// or a sequence of maps (multi-species).  Each entry starts from a named
+// preset (preset::N2/O2/Ar/He) and may override any numeric field; an
+// unknown name requires mass + d_ref explicitly.
+
+#include <yaml-cpp/yaml.h>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include "io/config.hpp"
+
+namespace dsmc {
+
+namespace {
+
+BCKind parse_kind(const std::string& s) {
+    if (s == "wall_diffuse"  || s == "diffuse")   return BCKind::WallDiffuse;
+    if (s == "wall_specular" || s == "specular"
+                          || s == "symmetry")   return BCKind::WallSpecular;
+    if (s == "wall_mixed"    || s == "mixed")     return BCKind::WallMixed;
+    if (s == "inlet")                             return BCKind::Inlet;
+    if (s == "outlet")                            return BCKind::Outlet;
+    if (s == "periodic")                          return BCKind::Periodic;
+    if (s == "internal")                          return BCKind::Internal;
+    throw std::runtime_error("unknown boundary type: " + s);
+}
+
+Vec<VReal,3> vec3(const YAML::Node& n, Vec<VReal,3> def = {}) {
+    if (!n) return def;
+    for (int i = 0; i < 3; ++i)
+        if (i < static_cast<int>(n.size())) def[i] = n[i].as<VReal>();
+    return def;
+}
+
+Vec<Real,3> vec3r(const YAML::Node& n, Vec<Real,3> def = {}) {
+    if (!n) return def;
+    for (int i = 0; i < 3; ++i)
+        if (i < static_cast<int>(n.size())) def[i] = n[i].as<Real>();
+    return def;
+}
+
+template <typename T>
+T get(const YAML::Node& n, const char* key, T def) {
+    return n[key] ? n[key].as<T>() : def;
+}
+
+constexpr std::array<const char*,6> kFaceNames =
+    {"x-", "x+", "y-", "y+", "z-", "z+"};
+
+bool preset_params(const std::string& name, SpeciesParams& sp,
+                   const char*& preset_name) {
+    if (name == "N2") { sp = preset::N2; preset_name = "N2"; return true; }
+    if (name == "O2") { sp = preset::O2; preset_name = "O2"; return true; }
+    if (name == "Ar") { sp = preset::Ar; preset_name = "Ar"; return true; }
+    if (name == "He") { sp = preset::He; preset_name = "He"; return true; }
+    return false;
+}
+
+/// One species entry: {name?, frac?, mass?, d_ref?, ...}.
+/// Presets supply defaults; every numeric key may be overridden.
+SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
+    SpeciesParams p;
+    name_out = get<std::string>(sp, "name", "custom");
+    const char* preset_name = nullptr;
+    if (const YAML::Node& nm = sp["name"]) {
+        if (preset_params(nm.as<std::string>(), p, preset_name)) {
+            // preset filled; overrides applied below
+        } else if (!sp["mass"] || !sp["d_ref"]) {
+            throw std::runtime_error(
+                "species '" + nm.as<std::string>() +
+                "' is not a preset and must define mass and d_ref");
+        }
+    }
+    p.mass     = get<Real>(sp, "mass",     p.mass);
+    p.d_ref    = get<Real>(sp, "d_ref",    p.d_ref);
+    p.t_ref    = get<Real>(sp, "t_ref",    p.t_ref);
+    p.omega    = get<Real>(sp, "omega",    p.omega);
+    p.alpha    = get<Real>(sp, "alpha",    p.alpha);
+    p.zeta_rot = get<Real>(sp, "zeta_rot", p.zeta_rot);
+    p.z_rot    = get<Real>(sp, "z_rot",    p.z_rot);
+    p.zeta_vib = get<Real>(sp, "zeta_vib", p.zeta_vib);
+    p.z_vib    = get<Real>(sp, "z_vib",    p.z_vib);
+    p.t_vib    = get<Real>(sp, "t_vib",    p.t_vib);
+    return p;
+}
+
+/// One immersed analytic surface.  YAML:
+///   - {type: sphere|circle, center: [x,y,z], radius: r, T, alpha}
+///   - {type: ellipsoid, center, axes: [a,b,c], quaternion: [w,x,y,z], T, alpha, vel}
+///   - {type: ellipse, center, axes: [a,b], angle: deg, T, alpha}
+/// circle/ellipse are extruded along z (inv_axes2[2] = 0).
+AnalyticBody parse_surface(const YAML::Node& s) {
+    AnalyticBody b{};
+    const std::string type =
+        s["type"] ? s["type"].as<std::string>() : "";
+    const auto cen = vec3r(s["center"], {0, 0, 0});
+    for (int i = 0; i < 3; ++i) b.center[i] = static_cast<float>(cen[i]);
+    b.quat[0] = 1.f;
+    b.quat[1] = b.quat[2] = b.quat[3] = 0.f;
+    b.T     = static_cast<float>(get<Real>(s, "T", 300.0));
+    b.alpha = static_cast<float>(get<Real>(s, "alpha", 1.0));
+    const auto v = vec3r(s["vel"], {0, 0, 0});
+    for (int i = 0; i < 3; ++i) b.vel[i] = static_cast<float>(v[i]);
+    if (b.alpha < 0.f || b.alpha > 1.f)
+        throw std::runtime_error("surfaces: alpha must be in [0,1]");
+
+    auto set_axes = [&](Real a0, Real a1, Real a2) {
+        const Real ax[3] = {a0, a1, a2};
+        for (int i = 0; i < 3; ++i)
+            b.inv_axes2[i] = std::isfinite(ax[i]) && ax[i] > 0.0
+                ? static_cast<float>(1.0 / (ax[i] * ax[i])) : 0.f;
+        b.max_axis = 0.f;
+        for (Real a : ax)
+            if (std::isfinite(a)) b.max_axis =
+                std::max(b.max_axis, static_cast<float>(a));
+    };
+
+    if (type == "sphere" || type == "circle") {
+        const Real r = get<Real>(s, "radius", -1.0);
+        if (r <= 0.0)
+            throw std::runtime_error("surfaces: sphere/circle needs radius>0");
+        b.shape = static_cast<std::uint8_t>(
+            type == "sphere" ? SurfShape::Sphere : SurfShape::Circle);
+        set_axes(r, r, type == "circle" ? INFINITY : r);
+    } else if (type == "ellipsoid" || type == "ellipse") {
+        const YAML::Node& ax = s["axes"];
+        if (!ax || ax.size() < 2)
+            throw std::runtime_error("surfaces: ellipsoid/ellipse needs axes");
+        const Real a0 = ax[0].as<Real>(), a1 = ax[1].as<Real>();
+        const Real a2 = type == "ellipse"
+            ? INFINITY
+            : (ax.size() > 2 ? ax[2].as<Real>() : a0);
+        if (a0 <= 0 || a1 <= 0 || (type == "ellipsoid" && a2 <= 0))
+            throw std::runtime_error("surfaces: axes must be > 0");
+        b.shape = static_cast<std::uint8_t>(
+            type == "ellipsoid" ? SurfShape::Ellipsoid : SurfShape::Ellipse);
+        set_axes(a0, a1, a2);
+        // orientation: quaternion for 3-D, planar `angle` (deg) for ellipse
+        if (const auto q = s["quaternion"]) {
+            for (int i = 0; i < 4 && i < static_cast<int>(q.size()); ++i)
+                b.quat[i] = q[i].as<float>();
+            const float n = std::sqrt(b.quat[0]*b.quat[0] +
+                b.quat[1]*b.quat[1] + b.quat[2]*b.quat[2] +
+                b.quat[3]*b.quat[3]);
+            if (n <= 0.f)
+                throw std::runtime_error("surfaces: zero quaternion");
+            for (int i = 0; i < 4; ++i) b.quat[i] /= n;
+        } else if (s["angle"]) {            // rotation about z (degrees)
+            const float th = get<Real>(s, "angle", 0.0) *
+                             0.017453292519943295f;
+            b.quat[0] = std::cos(0.5f * th);
+            b.quat[3] = std::sin(0.5f * th);
+        }
+    } else {
+        throw std::runtime_error("surfaces: unknown type '" + type +
+                                 "' (sphere|ellipsoid|circle|ellipse)");
+    }
+    return b;
+}
+
+} // namespace
+
+std::expected<Config, std::string> Config::load(const std::string& path) {
+    Config c;
+    try {
+        const YAML::Node root = YAML::LoadFile(path);
+
+        // ---- domain ----
+        if (const auto d = root["domain"]) {
+            c.lo  = vec3r(d["lo"], c.lo);
+            c.hi  = vec3r(d["hi"], c.hi);
+            for (int i = 0; i < 3; ++i)
+                if (d["cells"] && i < static_cast<int>(d["cells"].size()))
+                    c.cells[i] = d["cells"][i].as<Index>();
+        }
+        for (int i = 0; i < 3; ++i)
+            if (!(c.hi[i] > c.lo[i]) || c.cells[i] <= 0)
+                return std::unexpected("domain: need hi > lo and cells > 0");
+
+        // ---- gas ----
+        SpeciesTable& gas = c.gas;
+        gas.n = 0;
+        std::vector<Real> frac;
+        std::vector<std::string> names;
+        if (const auto g = root["gas"]) {
+            const YAML::Node sp = g["species"];
+            if (sp && sp.IsSequence()) {
+                for (const auto& item : sp) {
+                    if (gas.n >= kMaxSpecies)
+                        return std::unexpected("too many species (max 8)");
+                    std::string nm;
+                    gas.sp[gas.n] = parse_species(item, nm);
+                    names.push_back(nm);
+                    frac.push_back(get<Real>(item, "frac", 1.0));
+                    ++gas.n;
+                }
+            } else if (sp && sp.IsMap()) {
+                std::string nm;
+                gas.sp[0] = parse_species(sp, nm);
+                names.push_back(nm);
+                frac.push_back(1.0);
+                gas.n = 1;
+            }
+            c.fn = get<Real>(g, "fn", c.fn);
+            c.t0 = get<Real>(g, "t0", c.t0);
+            c.n0 = get<Real>(g, "n0", c.n0);
+            c.v0 = vec3(g["v0"], c.v0);
+        }
+        if (frac.empty()) {           // gas absent -> single preset N2
+            gas.sp[0] = preset::N2;
+            names.push_back("N2");
+            frac.push_back(1.0);
+            gas.n = 1;
+        }
+        // normalise fractions into a cdf + mixture means
+        {
+            Real sum = 0;
+            for (Real f : frac) sum += f;
+            if (sum <= 0) return std::unexpected("gas: fractions sum to 0");
+            Real acc = 0;
+            gas.mass_avg = gas.zeta_rot_avg = gas.zeta_vib_avg = 0;
+            for (std::uint8_t i = 0; i < gas.n; ++i) {
+                acc += frac[i] / sum;
+                gas.cdf[i] = acc;
+                const Real w = frac[i] / sum;
+                gas.mass_avg     += w * gas.sp[i].mass;
+                gas.zeta_rot_avg += w * gas.sp[i].zeta_rot;
+                gas.zeta_vib_avg += w * gas.sp[i].zeta_vib;
+            }
+            gas.cdf[gas.n - 1] = 1.0;   // exact guard
+        }
+
+        // ---- boundaries ----
+        for (std::size_t f = 0; f < 6; ++f) c.bc_kind[f] = BCKind::WallDiffuse;
+        if (const auto b = root["boundaries"]) {
+            for (std::size_t f = 0; f < 6; ++f) {
+                const auto fb = b[kFaceNames[f]];
+                if (!fb) continue;
+                c.bc_kind[f]  = parse_kind(fb["type"].as<std::string>());
+                c.bc[f].T     = get<Real>(fb, "T", c.bc[f].T);
+                c.bc[f].vel   = vec3(fb["vel"], c.bc[f].vel);
+                c.bc[f].n_in  = get<Real>(fb, "n_in", c.bc[f].n_in);
+                c.bc[f].alpha = get<Real>(fb, "alpha", c.bc[f].alpha);
+            }
+        }
+        // sanity: an axis is periodic only when BOTH faces are
+        for (int d = 0; d < 3; ++d) {
+            const bool pl = c.bc_kind[2*d]   == BCKind::Periodic;
+            const bool pr = c.bc_kind[2*d+1] == BCKind::Periodic;
+            if (pl != pr)
+                return std::unexpected(
+                    "boundaries: periodic needs both faces of an axis");
+        }
+
+        // ---- immersed analytic surfaces ----
+        c.surf.n = 0;
+        if (const auto sf = root["surfaces"]) {
+            if (!sf.IsSequence())
+                return std::unexpected("surfaces: expected a sequence");
+            for (const auto& item : sf) {
+                if (c.surf.n >= kMaxBodies)
+                    return std::unexpected("surfaces: too many bodies (max "
+                                           + std::to_string(kMaxBodies) + ")");
+                c.surf.body[c.surf.n] = parse_surface(item);
+                ++c.surf.n;
+            }
+        }
+
+        // ---- run ----
+        if (const auto r = root["run"]) {
+            c.steps         = get<int>(r, "steps", c.steps);
+            c.dt            = get<Real>(r, "dt", c.dt);
+            c.ppc           = get<int>(r, "ppc", c.ppc);
+            c.sample_every  = get<int>(r, "sample_every", c.sample_every);
+            c.diag_every    = get<int>(r, "diag_every", c.diag_every);
+            c.output_every  = get<int>(r, "output_every", c.output_every);
+            c.max_particles = get<Index>(r, "max_particles", c.max_particles);
+            c.seed          = get<std::uint64_t>(r, "seed", c.seed);
+            c.collision_model = get<std::string>(r, "collision_model",
+                                                 c.collision_model);
+            c.exchange        = get<std::string>(r, "exchange", c.exchange);
+            c.output_prefix   = get<std::string>(r, "output_prefix",
+                                                 c.output_prefix);
+        }
+        if (c.collision_model != "vss" && c.collision_model != "vhs")
+            return std::unexpected("run.collision_model must be vss|vhs");
+        if (c.exchange != "auto" && c.exchange != "nccl" &&
+            c.exchange != "mpi")
+            return std::unexpected("run.exchange must be auto|nccl|mpi");
+    } catch (const std::exception& e) {
+        return std::unexpected(std::string("config: ") + e.what());
+    }
+    return c;
+}
+
+Real inlet_flux(Real n, Real T, Real m, Real u_n) {
+    const Real sigma = std::sqrt(kBoltzmann * T / m);
+    const Real s     = u_n / sigma;
+    const Real phi   = std::exp(-0.5 * s * s) / std::sqrt(2.0 * M_PI);
+    const Real Phi_n = 0.5 * (1.0 + std::erf(s / std::sqrt(2.0)));
+    return n * (sigma * phi + u_n * Phi_n);
+}
+
+} // namespace dsmc

@@ -1,0 +1,33 @@
+# 3-D rarefied Couette flow: N2 between two diffuse walls, upper wall
+# moving in +x.  Kn ~ 0.05 in a 5 cm channel — classic DSMC sanity case.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.10, 0.10, 0.05]      # 10 x 10 x 5 cm channel
+  cells: [64, 64, 32]
+
+gas:
+  species: {name: N2}           # single-species shorthand (map form)
+  fn: 0.0                       # auto: fn = n0 * V_cell / ppc
+  t0: 300.0
+  n0: 1.0e20
+  v0: [0.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: wall_diffuse, T: 300.0, vel: [0.0, 0.0, 0.0]}
+  z+: {type: wall_diffuse, T: 300.0, vel: [200.0, 0.0, 0.0]}
+
+run:
+  steps: 2000
+  dt: 2.0e-8
+  ppc: 25
+  sample_every: 10
+  diag_every: 200
+  output_every: 1000
+  seed: 20261012
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/couette3d

@@ -1,0 +1,116 @@
+# AGENTS.md — MordenCPPNS3D
+
+Modernized 3-D DSMC solver (port of ../CUDSMC3D).  C++23 host / CUDA C++20
+device, single GPU per rank, sorted-particle (SPARTA-style) organization,
+VSS + Larsen-Borgnakke internal energy, multi-species, NCCL intra-node +
+CUDA-aware MPI inter-node migration, analytic level-set immersed bodies.
+
+Everything lives under `src/` (flat layout, namespace `dsmc`).
+
+## Environment
+
+```bash
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate hpc
+```
+
+CUDA 12.8 | GCC 14.4 | CMake 4.x | Ninja | OpenMPI 5.0.10 | NCCL 2.32 |
+parallel HDF5 1.14 | yaml-cpp | Catch2 v3.  GPUs: RTX 2060 SUPER (sm_75) +
+Tesla V100 (sm_70), PCIe only (no NVLink).
+
+## Build
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="70;75"
+cmake --build build
+```
+
+Host `.cpp` = C++23; `.cu` = CUDA C++20 (nvcc 12.8 rejects `-std=c++23`).
+Shared headers (`core/`, `gas/`, `surf/`, `particle/`, `mesh/`, `bc/`) must
+stay C++20-clean — they are compiled by nvcc.
+
+## Test / verify
+
+```bash
+./build/dsmc_tests                       # host + GPU unit tests (no MPI)
+cd build && ctest --output-on-failure    # full suite incl. MPI tests
+mpirun -n 2 --mca opal_cuda_support 1 ./build/dsmc_mpi_tests
+./build/dsmc examples/couette3d.yaml     # single-rank smoke
+./build/dsmc examples/sphere3d.yaml      # analytic-geometry smoke
+```
+
+`--mca opal_cuda_support 1` is required for CUDA-aware MPI under mpirun.
+Catch2 3.16 defaults to `--order rand` with per-process seeds — MPI tests
+MUST pin `TestRunOrder::Declared` + a shared seed or ranks exchange
+mismatched tags (test_exchange_mpi.cpp already does this).
+
+## Conventions / gotchas
+
+- Indexing: x-fastest `idx = x + nx*y + nx*ny*z`. XDMF dims written z,y,x.
+- Negative/out-of-domain coords: `floor` before `Index` cast.
+- Migration: sequential per-axis `mark_axis` passes; `k_pack` clears flags;
+  never migrate through `phys_face`.
+- Specular wall: `x_new = 2*plane - x`. Inlet normal velocity: `-sgn * ...`.
+- RNG: PCG32, seeded lazily per use-site (`k_move` only seeds when a wall
+  or body interaction actually needs it — curand_init was a bottleneck).
+  `Pcg::seed(s, seq, off)` MUST strong-hash all three inputs (splitmix64):
+  a plain `(seq ^ off)` increment makes `seq^off`-equal pairs produce the
+  IDENTICAL stream — emitted particle i once cloned init particle
+  `i^(0x9E37+step)`'s full (y,z,v) every step, a self-reinforcing frozen
+  inlet stripe pattern.
+- No runtime `cudaMalloc` in the solver hot path: ~80% VRAM arena at
+  start-up; cub temp storage queried once via `cub_temp_bytes()`.
+- Atomics: shared-memory/block reductions only; never per-particle global
+  atomics on a handful of addresses.
+- Larsen-Borgnakke exchange: SPARTA/Bird serial form — E_Dispose starts at
+  e_tr, then PER-PARTICLE modes are tested at 1/Z; an accepted mode adds its
+  old energy to the pool and redraws e' = f*E where
+  f = 1 - u^{1/(2.5-omega_pair)} for zeta=2 (general: sample_bl(zeta/2-1,
+  1.5-omega)).  The exponent is the PAIR's VSS translational dof, NOT the
+  drawn mode's zeta — getting this wrong makes rotation systematically
+  steal translational energy (measured T_tr ~ T/2, T_rot ~ 1.7T).  Leftover
+  pool -> e_tr, clamped >= 0.
+- `config`: `fn: 0` auto-derives weight from `n0*V_cell/ppc`; `gas.n`
+  must be reset to 0 before the species sequence parse.
+
+## Analytic surfaces (surf/)
+
+- One quadric covers all four shapes:
+  `phi = sum_i (R^T (x-c))_i^2 * inv_axes2_i - 1`  (<0 inside, 0 surface).
+  `circle`/`ellipse` are z-extruded (`inv_axes2[2] = 0`); `sphere`/`ellipsoid`
+  finite in all 3.  Orientation: quaternion (w,x,y,z); ellipse accepts a
+  planar `angle` (degrees, about z) in YAML.
+- `SurfTable` (<= 8 bodies) is passed BY VALUE to kernels — fixed capacity,
+  POD, no device allocation.
+- `k_move` is a bounded (<=8) segment walk: earliest of {physical face,
+  body entry} wins each leg; `exclude` + `root_tol` prevent t=0 re-hits;
+  `exclude` must be RESET on face hits; leftover `v*t_rem` flies free
+  after the loop (missing this makes particles freeze at contacts).
+- `image_shifts` wraps bodies by +/- period on globally periodic axes so
+  near-edge particles see the wrapped image.
+- Pre-pass at step start: `level < -tol` -> project to surface;
+  `|level| <= tol` + inward velocity -> immediate reflect.  Both are the
+  t=0 contacts ray_entry cannot see.
+- init/emit cull particles born inside a body via `inside_any_body`.
+- `root_tol = geom_tol/|seg|` with `geom_tol = 1e-6 * min(dx)` — metre-
+  scale positions in float need a physical, not absolute-eps, tolerance.
+- YAML: `surfaces:` sequence of {type, center, radius|axes,
+  quaternion|angle, T, alpha, vel}.
+
+## Layout
+
+```
+src/core/      types.hpp (Vec/Real/VReal/DSMC_HD), concepts, arena
+src/mesh/      structured_grid.hpp (local block, phys_face/wrap_face)
+src/particle/  particle.hpp (AoS Particle POD), flags
+src/gas/       species.hpp (SpeciesTable + presets), collision.hpp
+               (VHS/VSS x Mono/LB policy product), ntc
+src/bc/        boundary.hpp (BCKind, BCParams, face_axis/side)
+src/surf/      analytic_body.hpp (quadric bodies, SurfTable, surf::*)
+src/device/    kernels.cu + device_ops.cuh (DeviceOps<Coll> facade)
+src/parallel/  mpi_env, nccl_comm, route_table, exchange (hybrid)
+src/io/        config (yaml), hdf5_writer, xdmf
+src/solver.hpp src/main.cpp
+tests/         Catch2 host+GPU; MPI tests in a separate binary
+examples/      couette3d / advect3d / fourier3d / shock3d /
+               sphere3d / cylinder3d
+```

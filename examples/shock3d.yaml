@@ -1,0 +1,36 @@
+# 3-D normal-shock candidate: supersonic Maxwellian inlet at x-, vacuum
+# outlet at x+, specular symmetry planes elsewhere.  A steady shock-like
+# compression forms when the inlet speed far exceeds the sound speed —
+# validation case for VSS + internal-energy exchange (run long, sample the
+# x-profile of number_density / temperature_tr).
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.30, 0.05, 0.05]      # 30 x 5 x 5 cm channel
+  cells: [192, 32, 32]
+
+gas:
+  species: {name: Ar}           # monatomic: pure VSS scattering benchmark
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e20
+  v0: [0.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [1500.0, 0.0, 0.0], n_in: 1.0e20}
+  x+: {type: outlet}
+  y-: {type: wall_specular}
+  y+: {type: wall_specular}
+  z-: {type: wall_specular}
+  z+: {type: wall_specular}
+
+run:
+  steps: 5000
+  dt: 1.0e-8
+  ppc: 15
+  sample_every: 10
+  diag_every: 250
+  output_every: 1000
+  seed: 20261012
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/shock3d

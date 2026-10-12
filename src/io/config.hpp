@@ -1,0 +1,56 @@
+// io/config.hpp — run configuration (host, C++23).
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <vector>
+#include "core/types.hpp"
+#include "bc/boundary.hpp"
+#include "gas/species.hpp"
+#include "surf/analytic_body.hpp"
+
+namespace dsmc {
+
+struct Config {
+    // --- domain ------------------------------------------------------
+    Vec<Real,3> lo{};                        ///< global domain origin
+    Vec<Real,3> hi{};                        ///< global domain upper bound
+    std::array<Index,3> cells{32,32,32};     ///< global cells per axis
+    std::array<BCKind,6> bc_kind{};          ///< face kinds, 2*axis+side
+    std::array<FaceParams,6> bc{};
+
+    // --- immersed analytic surfaces -------------------------------------
+    SurfTable surf{};                        ///< static level-set bodies
+
+    // --- gas ----------------------------------------------------------
+    SpeciesTable gas{};                      ///< species table + fractions
+    /// real molecules per sim particle; <= 0 -> derived as n0*V_cell/ppc
+    Real  fn        = 0.0;
+    Real  t0        = 300.0;    ///< initial temperature [K]
+    Real  n0        = 1e20;     ///< initial number density [1/m^3]
+    Vec<VReal,3> v0{};          ///< initial drift
+
+    // --- numerics -----------------------------------------------------
+    int    ppc        = 20;         ///< sim particles per cell at init
+    Real   dt         = 1e-7;       ///< timestep [s]
+    int    steps      = 1000;
+    int    sample_every   = 10;
+    int    diag_every     = 100;
+    int    output_every   = 500;
+    Index  max_particles  = 0;          ///< 0 = fill the 80%-VRAM arena
+    std::uint64_t seed    = 12345;
+    std::string  collision_model = "vss";   ///< vss | vhs
+    std::string  exchange        = "auto";  ///< auto | nccl | mpi
+    std::string  output_prefix   = "output/field";
+
+    static std::expected<Config, std::string> load(const std::string& path);
+};
+
+/// Flux of molecules into the domain through a Maxwellian inlet (per area·s):
+///   Phi = n * ( sigma/sqrt(2pi)*exp(-s^2/2) + u_n/2*(1+erf(s/sqrt(2))) )
+/// with s = u_n/sigma and u_n the inward normal drift.
+Real inlet_flux(Real n, Real T, Real m, Real u_n);
+
+} // namespace dsmc

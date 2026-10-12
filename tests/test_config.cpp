@@ -1,0 +1,163 @@
+// tests/test_config.cpp — YAML loading: species table, bc validation, flux.
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <cstdio>
+#include <fstream>
+#include <string>
+
+#include "core/types.hpp"
+#include "io/config.hpp"
+#include "gas/species.hpp"
+
+using namespace dsmc;
+using Catch::Matchers::WithinAbs;
+using Catch::Matchers::WithinRel;
+
+namespace {
+
+std::string write_tmp(const std::string& body) {
+    const std::string path = "/tmp/dsmc_test_cfg.yaml";
+    std::ofstream o(path);
+    o << body;
+    return path;
+}
+
+const char* kBase = R"yaml(
+domain:
+  lo: [0,0,0]
+  hi: [1,1,1]
+  cells: [8,8,8]
+gas:
+  species:
+    - {name: N2, frac: 0.8}
+    - {name: O2, frac: 0.2}
+  t0: 300
+  n0: 1.0e20
+boundaries:
+  x-: {type: inlet, T: 300, vel: [500, 0, 0], n_in: 1.0e20}
+  x+: {type: outlet}
+  y-: {type: wall_diffuse, T: 300}
+  y+: {type: wall_diffuse, T: 300}
+  z-: {type: wall_diffuse, T: 300}
+  z+: {type: wall_diffuse, T: 300}
+run:
+  steps: 10
+  collision_model: vss
+)yaml";
+
+} // namespace
+
+TEST_CASE("config: multi-species sequence builds cdf + mixture means",
+          "[config]") {
+    auto r = Config::load(write_tmp(kBase));
+    REQUIRE(r.has_value());
+    const auto& g = r->gas;
+    REQUIRE(g.n == 2);
+    REQUIRE_THAT(g.cdf[0], WithinAbs(0.8, 1e-9));
+    REQUIRE_THAT(g.cdf[1], WithinAbs(1.0, 1e-12));
+    REQUIRE_THAT(g.mass_avg,
+                 WithinRel(0.8 * preset::N2.mass + 0.2 * preset::O2.mass,
+                           1e-12));
+    REQUIRE(g.sp[1].omega == preset::O2.omega);
+    REQUIRE(r->bc_kind[0] == BCKind::Inlet);
+    REQUIRE(r->bc_kind[1] == BCKind::Outlet);
+    REQUIRE(r->collision_model == "vss");
+}
+
+TEST_CASE("config: species overrides preset fields", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2, mass: 5.0e-26, zeta_vib: 0.0}
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE(r.has_value());
+    REQUIRE(r->gas.n == 1);
+    REQUIRE_THAT(r->gas.sp[0].mass, WithinAbs(5.0e-26, 1e-30));
+    REQUIRE(r->gas.sp[0].zeta_vib == 0.0);
+    REQUIRE(r->gas.sp[0].omega == preset::N2.omega);   // preset kept
+}
+
+TEST_CASE("config: unknown species needs mass+d_ref", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: Xe}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE_FALSE(r.has_value());
+}
+
+TEST_CASE("config: one-sided periodic is rejected", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+boundaries:
+  x-: {type: periodic}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE_FALSE(r.has_value());
+}
+
+TEST_CASE("config: surfaces parse into SurfTable", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+surfaces:
+  - {type: sphere,    center: [0.5, 0.5, 0.5], radius: 0.1, T: 500, alpha: 0.7}
+  - {type: ellipsoid, center: [0.2, 0.2, 0.2], axes: [0.05, 0.1, 0.02],
+     quaternion: [0.7071, 0, 0, 0.7071]}
+  - {type: circle,    center: [0.8, 0.8, 0.0], radius: 0.05}
+  - {type: ellipse,   center: [0.3, 0.7, 0.0], axes: [0.1, 0.02], angle: 45}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE(r.has_value());
+    const auto& s = r->surf;
+    REQUIRE(s.n == 4);
+    REQUIRE(s.body[0].shape ==
+            static_cast<std::uint8_t>(SurfShape::Sphere));
+    REQUIRE_THAT(s.body[0].inv_axes2[0], WithinAbs(100.f, 1e-3));
+    REQUIRE_THAT(s.body[0].T, WithinAbs(500.f, 1e-6));
+    REQUIRE_THAT(s.body[0].alpha, WithinAbs(0.7f, 1e-6));
+    // circle/ellipse are z-extruded: inv_axes2[2] == 0
+    REQUIRE(s.body[2].inv_axes2[2] == 0.f);
+    REQUIRE(s.body[3].inv_axes2[2] == 0.f);
+    // ellipse angle=45 deg -> quat (cos22.5, 0, 0, sin22.5)
+    REQUIRE_THAT(s.body[3].quat[0], WithinAbs(0.92388f, 1e-4));
+    REQUIRE_THAT(s.body[3].quat[3], WithinAbs(0.38268f, 1e-4));
+    REQUIRE_THAT(s.body[1].max_axis, WithinAbs(0.1f, 1e-6));
+}
+
+TEST_CASE("config: bad surfaces are rejected", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: cone, radius: 0.1}
+)yaml";
+    REQUIRE_FALSE(Config::load(write_tmp(y)).has_value());
+    const std::string y2 = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: sphere, radius: -1}
+)yaml";
+    REQUIRE_FALSE(Config::load(write_tmp(y2)).has_value());
+}
+
+TEST_CASE("inlet_flux: u_n=0 gives n*sigma/sqrt(2pi)", "[config]") {
+    const Real n = 1e20, T = 300, m = preset::N2.mass;
+    const Real expect = n * std::sqrt(kBoltzmann * T / m)
+                        / std::sqrt(2.0 * M_PI);
+    REQUIRE_THAT(inlet_flux(n, T, m, 0.0), WithinRel(expect, 1e-9));
+    // positive drift raises the flux
+    REQUIRE(inlet_flux(n, T, m, 200.0) > expect);
+}
