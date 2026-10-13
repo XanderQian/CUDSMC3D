@@ -1,0 +1,41 @@
+# free_cyl_kn0001.yaml — two-way coupling demo: a FREE cylinder (2-D
+# circle) released in a Mach-5 N2 stream, Kn = 0.001 on D = 5 mm.
+# Gas drag blows the body downstream; watch c_x/v_x in the body0 line.
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [0.01024, 0.01024, 4.0e-5]
+  cells: [512, 512, 2]          # dx = 20 um = 4 lambda
+
+gas:
+  species: {name: N2}
+  n0: 2.588e23                  # lambda = 5 um -> Kn = 0.001
+  T0: 300
+  v0: [1766, 0, 0]
+
+boundaries:
+  x-: {type: inlet, T: 300, vel: [1766, 0, 0], n_in: 2.588e23}
+  x+: {type: outlet}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+surfaces:
+  - type: circle                # z-extruded cylinder
+    center: [0.003, 0.00512, 0.0]
+    radius: 0.0025
+    T: 300
+    alpha: 1.0
+    mass: 1.0e-10               # free rigid body — blown downstream
+    free_trans: [1, 1, 0]
+    free_rot:   [0, 0, 1]
+
+run:
+  steps: 4000
+  dt: 5.0e-9
+  particles_per_cell: 60
+  seed: 42
+  sample_every: 20
+  output_every: 1000
+  diag_every: 200
+  output_prefix: output/free_cyl_kn0001
