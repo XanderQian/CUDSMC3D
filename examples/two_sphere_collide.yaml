@@ -1,0 +1,47 @@
+# Two free spheres in a box: head-on collision + wall bounces.
+# Dilute gas (negligible aerodynamic force) -> the trajectories are
+# dominated by the rigid-body contact solver.  Elastic (e=1), low mu.
+# Box walls on every face -> the spheres bounce back and forth forever.
+domain:
+  lo:    [0, 0, 0]
+  hi:    [0.1, 0.1, 0.1]
+  cells: [64, 64, 64]
+
+gas:
+  species: {name: N2}
+  n0: 1.0e16            # ~vacuum: aerodynamic forces ~1e-11 N
+  T0: 300
+  v0: [0, 0, 0]
+  ppc: 4
+  fn: 0
+
+bcs:
+  faces: [wall_diffuse, wall_diffuse, wall_diffuse, wall_diffuse,
+          wall_diffuse, wall_diffuse]
+  wall_T: [300, 300, 300, 300, 300, 300]
+  wall_alpha: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+surfaces:
+  - type: sphere
+    center: [0.030, 0.050, 0.050]
+    radius: 0.008
+    mass: 1.0e-12
+    vel:  [60, 0, 0]             # flies +x
+    restitution: 1.0
+    friction: 0.0
+    T: 300
+  - type: sphere
+    center: [0.070, 0.050, 0.050]
+    radius: 0.008
+    mass: 1.0e-12
+    vel:  [-60, 0, 0]            # flies -x -> head-on at x=0.05
+    restitution: 1.0
+    friction: 0.0
+    T: 300
+
+run:
+  steps: 4000
+  dt: 1.0e-6                    # spheres cross the 40 mm gap in ~333 steps
+  sample_every: 50
+  diag_every: 100
+  output_every: 1000

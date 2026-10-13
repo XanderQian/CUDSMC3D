@@ -210,4 +210,31 @@ surfaces:
     REQUIRE_THAT(s.body[2].inertia[2], WithinAbs(1.25e-3f, 1e-6));
     // mass <= 0 (absent) keeps the prescribed/static semantics
     REQUIRE(s.body[0].mass == 2.f);
+    // contact parameters default to restitution 0.9 / friction 0.3
+    REQUIRE(s.body[0].rest == 0.9f);
+    REQUIRE(s.body[0].mu == 0.3f);
+}
+
+TEST_CASE("config: contact restitution/friction parse and validate", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: sphere, center: [0.5, 0.5, 0.5], radius: 0.1,
+     mass: 1.0, restitution: 0.5, friction: 0.0}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE(r.has_value());
+    REQUIRE(r->surf.body[0].rest == 0.5f);
+    REQUIRE(r->surf.body[0].mu == 0.f);
+
+    const std::string bad = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: sphere, center: [0.5, 0.5, 0.5], radius: 0.1, restitution: 1.5}
+)yaml";
+    REQUIRE_FALSE(Config::load(write_tmp(bad)).has_value());
 }

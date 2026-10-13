@@ -1,0 +1,39 @@
+# ellip_kn0001_ma5.yaml — Ma5 / Kn=0.0001 flow past a fixed tilted
+# ellipsoid (semi-axes 5 x 2 x 2 mm, 15 deg about z).  Near-continuum:
+# lambda = 1 um, n0 = 1.294e24.  Static body (no mass -> no coupling).
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [0.0256, 0.0256, 0.0256]
+  cells: [128, 128, 128]        # dx = 200 um = 200 lambda
+
+gas:
+  species: {name: N2}
+  n0: 1.294e24                  # lambda = 1 um
+  T0: 300
+  v0: [1766, 0, 0]
+
+boundaries:
+  x-: {type: inlet, T: 300, vel: [1766, 0, 0], n_in: 1.294e24}
+  x+: {type: outlet}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+surfaces:
+  - type: ellipsoid
+    center: [0.009, 0.0128, 0.0128]
+    axes: [0.005, 0.002, 0.002]
+    quaternion: [0.99144, 0.0, 0.0, 0.13053]   # +15 deg about z
+    T: 300
+    alpha: 1.0
+
+run:
+  steps: 4000
+  dt: 2.0e-9
+  particles_per_cell: 20        # 128^3 * 20 = 42M particles
+  seed: 42
+  sample_every: 20
+  output_every: 1000
+  diag_every: 200
+  output_prefix: output/ellip_kn0001_ma5

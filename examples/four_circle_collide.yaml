@@ -1,0 +1,74 @@
+# Four z-extruded cylinders (circles) converging on the domain centre.
+# N/E/S/W bodies fly inward at 30 m/s; the four neighbour pairs
+# (N-E, E-S, S-W, W-N) touch simultaneously at 45 deg and each body
+# rebounds along its approach axis, then bounces off the side wall.
+# Dilute gas -> trajectories dominated by the rigid-body contacts.
+# neighbour-pair contact at t ~ 0.21 ms (~step 430); wall bounce ~1.3 ms.
+domain:
+  lo:    [0, 0, 0]
+  hi:    [0.04, 0.04, 0.002]
+  cells: [256, 256, 8]
+
+gas:
+  species: {name: N2}
+  n0: 1.0e15            # ~vacuum: aero forces negligible vs body inertia
+  T0: 300
+  v0: [0, 0, 0]
+  ppc: 4
+  fn: 0
+
+bcs:
+  faces: [wall_diffuse, wall_diffuse, wall_diffuse, wall_diffuse,
+          wall_diffuse, wall_diffuse]
+  wall_T: [300, 300, 300, 300, 300, 300]
+  wall_alpha: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+surfaces:
+  - type: circle                       # N: above centre, moving -y
+    center: [0.020, 0.032, 0.001]
+    radius: 0.004
+    mass: 1.0e-11
+    vel:  [0, -30, 0]
+    free_trans: [1, 1, 0]
+    free_rot:   [0, 0, 1]
+    restitution: 1.0
+    friction: 0.0
+    T: 300
+  - type: circle                       # E: right of centre, moving -x
+    center: [0.032, 0.020, 0.001]
+    radius: 0.004
+    mass: 1.0e-11
+    vel:  [-30, 0, 0]
+    free_trans: [1, 1, 0]
+    free_rot:   [0, 0, 1]
+    restitution: 1.0
+    friction: 0.0
+    T: 300
+  - type: circle                       # S: below centre, moving +y
+    center: [0.020, 0.008, 0.001]
+    radius: 0.004
+    mass: 1.0e-11
+    vel:  [0, 30, 0]
+    free_trans: [1, 1, 0]
+    free_rot:   [0, 0, 1]
+    restitution: 1.0
+    friction: 0.0
+    T: 300
+  - type: circle                       # W: left of centre, moving +x
+    center: [0.008, 0.020, 0.001]
+    radius: 0.004
+    mass: 1.0e-11
+    vel:  [30, 0, 0]
+    free_trans: [1, 1, 0]
+    free_rot:   [0, 0, 1]
+    restitution: 1.0
+    friction: 0.0
+    T: 300
+
+run:
+  steps: 3000
+  dt: 5.0e-7
+  sample_every: 50
+  diag_every: 100
+  output_every: 500
+  output_prefix: output/four_circle_collide

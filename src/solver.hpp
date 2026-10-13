@@ -285,11 +285,7 @@ private:
                                     h_ft + 6*b, h_ft + 6*b + 3);
             last_body_ft_.assign(h_ft, h_ft + 6 * kMaxBodies);
         }
-        for (std::uint8_t b = 0; b < surf_.n; ++b) {
-            AnalyticBody& bd = surf_.body[b];
-            if (!surf::moves(bd)) continue;
-            for (int d = 0; d < 3; ++d) bd.center[d] += bd.vel[d] * dt;
-            surf::advance_quat(bd, dt);
+        auto wrap_body = [this](AnalyticBody& bd) {
             for (int a = 0; a < 3; ++a) {
                 if (cfg_.bc_kind[2*a] != BCKind::Periodic ||
                     cfg_.bc_kind[2*a+1] != BCKind::Periodic) continue;
@@ -298,6 +294,43 @@ private:
                 float c = bd.center[a] - lo;
                 c -= std::floor(c / L) * L;          // wrap into [lo, lo+L)
                 bd.center[a] = lo + c;
+            }
+        };
+        for (std::uint8_t b = 0; b < surf_.n; ++b) {
+            AnalyticBody& bd = surf_.body[b];
+            if (!surf::moves(bd)) continue;
+            for (int d = 0; d < 3; ++d) bd.center[d] += bd.vel[d] * dt;
+            surf::advance_quat(bd, dt);
+            wrap_body(bd);
+        }
+        // ---- round-body contacts (sphere/circle only): pairwise and
+        // against physical wall faces.  Fully deterministic on the
+        // replicated body table, so every rank converges identically.
+        for (std::uint8_t i = 0; i < surf_.n; ++i)
+            for (std::uint8_t j = i + 1; j < surf_.n; ++j) {
+                AnalyticBody& A = surf_.body[i];
+                AnalyticBody& B = surf_.body[j];
+                if (!surf::round(A) || !surf::round(B)) continue;
+                float n[3], depth, xc[3];
+                if (surf::contact_pair(A, B, n, depth, xc))
+                    surf::resolve_pair(A, B, n, depth, xc);
+            }
+        for (std::uint8_t b = 0; b < surf_.n; ++b) {
+            AnalyticBody& bd = surf_.body[b];
+            if (!surf::round(bd)) continue;
+            for (int f = 0; f < 6; ++f) {
+                if (!is_wall(cfg_.bc_kind[f])) continue;
+                const int ax = f / 2;
+                float n[3], depth, xc[3];
+                if (surf::contact_wall(bd, f, static_cast<float>(cfg_.lo[ax]),
+                                       static_cast<float>(cfg_.hi[ax]),
+                                       n, depth, xc)) {
+                    surf::resolve_wall(bd, ax, f & 1,
+                                       static_cast<float>(cfg_.lo[ax]),
+                                       static_cast<float>(cfg_.hi[ax]),
+                                       n, depth, xc);
+                    wrap_body(bd);   // a push may re-cross a periodic side
+                }
             }
         }
     }

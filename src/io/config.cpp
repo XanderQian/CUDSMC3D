@@ -114,6 +114,12 @@ AnalyticBody parse_surface(const YAML::Node& s) {
     for (int i = 0; i < 3; ++i) b.omega[i] = static_cast<float>(w[i]);
     if (b.alpha < 0.f || b.alpha > 1.f)
         throw std::runtime_error("surfaces: alpha must be in [0,1]");
+    // contact parameters for round-body collisions (sphere/circle)
+    b.rest = static_cast<float>(get<Real>(s, "restitution", 0.9));
+    b.mu   = static_cast<float>(get<Real>(s, "friction",    0.3));
+    if (b.rest < 0.f || b.rest > 1.f || b.mu < 0.f || b.mu > 1.f)
+        throw std::runtime_error(
+            "surfaces: restitution/friction must be in [0,1]");
 
     Real pax[3] = {0, 0, 0};        // principal axes (INF = extruded)
     auto set_axes = [&](Real a0, Real a1, Real a2) {

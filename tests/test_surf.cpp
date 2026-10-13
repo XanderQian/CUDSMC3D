@@ -262,3 +262,113 @@ TEST_CASE("kick_body: anisotropic inertia rotates into world frame", "[surf]") {
     surf::kick_body(b, imp, ang2);
     REQUIRE_THAT(b.omega[0], WithinAbs(0.5f, 1e-5)); // 5 / I_y (rotated)
 }
+
+namespace {
+
+/// Free solid sphere/circle with unit DOF masks and contact params.
+AnalyticBody free_round(SurfShape sh, const float c[3], float r,
+                        float m, float e, float mu) {
+    const float ax[3] = {r, r, r};
+    auto b = make_body(sh, c, ax);
+    b.mass = m;
+    const float I = sh == SurfShape::Circle ? 0.5f * m * r * r
+                                            : 0.4f * m * r * r;
+    b.inertia[0] = b.inertia[1] = b.inertia[2] = I;
+    for (int i = 0; i < 3; ++i) { b.free_t[i] = 1.f; b.free_r[i] = 1.f; }
+    b.rest = e; b.mu = mu;
+    return b;
+}
+
+} // namespace
+
+TEST_CASE("contacts: head-on elastic sphere-sphere swaps velocities", "[surf]") {
+    const float cA[3] = {0, 0, 0}, cB[3] = {0.99f, 0, 0};
+    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
+    auto B = free_round(SurfShape::Sphere, cB, 0.5f, 1.f, 1.f, 0.f);
+    A.vel[0] = 2.f;
+    float n[3], depth, xc[3];
+    REQUIRE(surf::contact_pair(A, B, n, depth, xc));
+    CHECK_THAT(depth, WithinAbs(0.01f, 1e-5));
+    CHECK_THAT(n[0], WithinAbs(1.f, 1e-6));
+    surf::resolve_pair(A, B, n, depth, xc);
+    CHECK_THAT(A.vel[0], WithinAbs(0.f, 1e-6));    // equal masses swap v
+    CHECK_THAT(B.vel[0], WithinAbs(2.f, 1e-6));
+    const float dist = B.center[0] - A.center[0];
+    CHECK_THAT(dist, WithinAbs(1.f, 1e-5));        // de-penetrated
+}
+
+TEST_CASE("contacts: perfectly inelastic halves the approach speed", "[surf]") {
+    const float cA[3] = {0, 0, 0}, cB[3] = {0.98f, 0, 0};
+    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 0.f, 0.f);
+    auto B = free_round(SurfShape::Sphere, cB, 0.5f, 1.f, 0.f, 0.f);
+    A.vel[0] = 2.f;
+    float n[3], depth, xc[3];
+    REQUIRE(surf::contact_pair(A, B, n, depth, xc));
+    surf::resolve_pair(A, B, n, depth, xc);
+    CHECK_THAT(A.vel[0], WithinAbs(1.f, 1e-6));    // stuck together: u/2
+    CHECK_THAT(B.vel[0], WithinAbs(1.f, 1e-6));
+}
+
+TEST_CASE("contacts: separating pair only de-penetrates", "[surf]") {
+    const float cA[3] = {0, 0, 0}, cB[3] = {0.99f, 0, 0};
+    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
+    auto B = free_round(SurfShape::Sphere, cB, 0.5f, 1.f, 1.f, 0.f);
+    A.vel[0] = -1.f;                               // moving apart
+    float n[3], depth, xc[3];
+    REQUIRE(surf::contact_pair(A, B, n, depth, xc));
+    surf::resolve_pair(A, B, n, depth, xc);
+    CHECK_THAT(A.vel[0], WithinAbs(-1.f, 1e-6));   // no impulse
+    CHECK_THAT(B.vel[0], WithinAbs(0.f, 1e-6));
+    CHECK_THAT(B.center[0] - A.center[0], WithinAbs(1.f, 1e-5));
+}
+
+TEST_CASE("contacts: static body is an immovable constraint", "[surf]") {
+    const float cA[3] = {0, 0, 0}, cB[3] = {0.99f, 0, 0};
+    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
+    const float ax[3] = {0.5f, 0.5f, 0.5f};
+    auto B = make_body(SurfShape::Sphere, cB, ax);
+    B.rest = 1.f;                                  // prescribed wall
+    A.vel[0] = 2.f;
+    float n[3], depth, xc[3];
+    REQUIRE(surf::contact_pair(A, B, n, depth, xc));
+    surf::resolve_pair(A, B, n, depth, xc);
+    CHECK_THAT(A.vel[0], WithinAbs(-2.f, 1e-6));   // full elastic bounce
+    CHECK(B.center[0] == 0.99f);                   // static unmoved
+    CHECK_THAT(A.center[0], WithinAbs(-0.01f, 1e-5));
+}
+
+TEST_CASE("contacts: circle pair measured in the xy plane", "[surf]") {
+    const float cA[3] = {0, 0, 0}, cB[3] = {0.9f, 0, 5.f};
+    auto A = free_round(SurfShape::Circle, cA, 0.5f, 1.f, 1.f, 0.f);
+    auto B = free_round(SurfShape::Circle, cB, 0.5f, 1.f, 1.f, 0.f);
+    float n[3], depth, xc[3];
+    REQUIRE(surf::contact_pair(A, B, n, depth, xc));  // z offset ignored
+    CHECK_THAT(depth, WithinAbs(0.1f, 1e-6));
+    CHECK_THAT(n[0], WithinAbs(1.f, 1e-6));
+    CHECK(n[2] == 0.f);
+}
+
+TEST_CASE("contacts: friction on a wall slide drives rolling", "[surf]") {
+    const float c[3] = {0, 0.4f, 0};
+    auto b = free_round(SurfShape::Sphere, c, 0.5f, 1.f, 0.9f, 1.f);
+    b.vel[0] = 1.f;                                // sliding +x
+    b.vel[1] = -1.f;                               // into the y=0 wall
+    float n[3], depth, xc[3];
+    REQUIRE(surf::contact_wall(b, 2, 0.f, 2.f, n, depth, xc));  // y-lo face
+    CHECK_THAT(depth, WithinAbs(0.1f, 1e-6));
+    surf::resolve_wall(b, 1, 0, 0.f, 2.f, n, depth, xc);
+    CHECK_THAT(b.vel[1], WithinAbs(0.9f, 1e-5));   // bounced at e=0.9
+    // slip = vx + (omega x lever)_x = vx + 0.5*omega_z driven to ~0
+    const float slip = b.vel[0] + 0.5f * b.omega[2];
+    CHECK_THAT(slip, WithinAbs(0.f, 0.02f));
+    CHECK_THAT(b.vel[0], WithinAbs(1.f - 1.f / 3.5f, 0.02f));
+    CHECK_THAT(b.center[1], WithinAbs(0.5f, 1e-6)); // clamped to r
+}
+
+TEST_CASE("contacts: circle ignores z walls (extruded)", "[surf]") {
+    const float c[3] = {0, 0, 0.1f};
+    auto b = free_round(SurfShape::Circle, c, 0.5f, 1.f, 1.f, 0.f);
+    float n[3], depth, xc[3];
+    CHECK_FALSE(surf::contact_wall(b, 4, 0.f, 1.f, n, depth, xc)); // z-lo
+    CHECK(surf::contact_wall(b, 0, 0.f, 1.f, n, depth, xc));       // x-lo
+}

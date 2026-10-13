@@ -55,6 +55,8 @@ struct AnalyticBody {
     float inertia[3];     ///< principal moments I_x,I_y,I_z [kg m^2]
     float free_t[3];      ///< translation DOF mask (0/1 per axis)
     float free_r[3];      ///< rotation DOF mask
+    float rest;           ///< restitution e for contacts [0,1]
+    float mu;             ///< tangential contact damping beta in [0,1]
     float max_axis;       ///< max(a_i) — bounding radius, AABB reject
     std::uint8_t shape;   ///< SurfShape
     std::uint8_t pad[3];
@@ -252,6 +254,193 @@ DSMC_HD inline void kick_body(AnalyticBody& b, const double imp[3],
         }
         b.omega[i] += b.free_r[i] * acc;
     }
+}
+
+/// Impulse J applied at a surface point: linear kick plus the angular
+/// kick free_r ∘ I^-1_world (lever x J).  mass <= 0 -> no-op.
+DSMC_HD inline void apply_impulse(AnalyticBody& b, const float J[3],
+                                  const float lever[3]) {
+    if (b.mass <= 0.f) return;
+    for (int d = 0; d < 3; ++d)
+        b.vel[d] += b.free_t[d] * J[d] / b.mass;
+    const float L[3] = {lever[1]*J[2] - lever[2]*J[1],
+                        lever[2]*J[0] - lever[0]*J[2],
+                        lever[0]*J[1] - lever[1]*J[0]};
+    float r[9]; quat_rot(b.quat, r);
+    for (int i = 0; i < 3; ++i) {
+        float acc = 0.f;
+        for (int k = 0; k < 3; ++k) {
+            if (b.inertia[k] <= 0.f) continue;
+            acc += r[i*3+k] / b.inertia[k] *
+                   (r[0*3+k]*L[0] + r[1*3+k]*L[1] + r[2*3+k]*L[2]);
+        }
+        b.omega[i] += b.free_r[i] * acc;
+    }
+}
+
+// ---------------------------------------------------------- contacts -----
+
+/// Round shapes eligible for analytic contact (ellipse/ellipsoid need an
+/// iterative closest-point solve — deferred).
+DSMC_HD inline bool round(const AnalyticBody& b) {
+    const auto s = static_cast<SurfShape>(b.shape);
+    return s == SurfShape::Sphere || s == SurfShape::Circle;
+}
+
+/// Effective inverse mass of `b` along unit direction `u` — the DOF mask
+/// makes locked axes immovable, mass <= 0 acts as an infinite mass.
+DSMC_HD inline float inv_mass_dir(const AnalyticBody& b, const float u[3]) {
+    if (b.mass <= 0.f) return 0.f;
+    const float w = u[0]*u[0]*b.free_t[0] + u[1]*u[1]*b.free_t[1] +
+                    u[2]*u[2]*b.free_t[2];
+    return w / b.mass;
+}
+
+/// Rotational part of the tangential effective inverse mass: a tangential
+/// contact impulse spins a round body about lever x t, gaining surface
+/// speed j_t*r^2/I.  Isotropic-inertia approximation (exact for
+/// sphere/circle) gated by the mean rotation mask.
+DSMC_HD inline float inv_mass_rot(const AnalyticBody& b) {
+    if (b.mass <= 0.f || b.inertia[0] <= 0.f) return 0.f;
+    const float fr = (b.free_r[0] + b.free_r[1] + b.free_r[2]) / 3.f;
+    return fr * b.max_axis * b.max_axis / b.inertia[0];
+}
+
+/// Contact test between two round bodies.  Circles are z-extruded
+/// cylinders so any pair involving a circle is measured in the xy plane.
+/// On hit: n = unit normal A->B, depth = penetration > 0, xc = mean
+/// contact point.
+DSMC_HD inline bool contact_pair(const AnalyticBody& A,
+                                 const AnalyticBody& B,
+                                 float n[3], float& depth, float xc[3]) {
+    const bool planar = static_cast<SurfShape>(A.shape) == SurfShape::Circle ||
+                        static_cast<SurfShape>(B.shape) == SurfShape::Circle;
+    float d[3] = {B.center[0] - A.center[0], B.center[1] - A.center[1],
+                  B.center[2] - A.center[2]};
+    if (planar) d[2] = 0.f;
+    const float dist = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
+    const float rr = A.max_axis + B.max_axis;
+    if (dist >= rr) return false;
+    if (dist > 1e-30f) {
+        const float inv = 1.f / dist;
+        n[0] = d[0]*inv; n[1] = d[1]*inv; n[2] = d[2]*inv;
+    } else { n[0] = 1.f; n[1] = n[2] = 0.f; }
+    depth = rr - dist;
+    const float sA = A.max_axis - 0.5f * depth;
+    xc[0] = A.center[0] + n[0]*sA;
+    xc[1] = A.center[1] + n[1]*sA;
+    xc[2] = A.center[2] + n[2]*sA;
+    return true;
+}
+
+/// Resolve a round-body contact: restitution impulse along n (e in [0,1]),
+/// tangential damping impulse (beta in [0,1]) that bleeds off relative
+/// slip and spins the bodies, then positional de-penetration split by the
+/// inverse-mass weights along n.  Immovable bodies act as constraints.
+DSMC_HD inline void resolve_pair(AnalyticBody& A, AnalyticBody& B,
+                                 const float n[3], float depth,
+                                 const float xc[3]) {
+    const float lA[3] = {xc[0]-A.center[0], xc[1]-A.center[1],
+                         xc[2]-A.center[2]};
+    const float lB[3] = {xc[0]-B.center[0], xc[1]-B.center[1],
+                         xc[2]-B.center[2]};
+    float vrel[3];
+    for (int d = 0; d < 3; ++d) {
+        const float vA = A.vel[d] +
+            A.omega[(d+1)%3]*lA[(d+2)%3] - A.omega[(d+2)%3]*lA[(d+1)%3];
+        const float vB = B.vel[d] +
+            B.omega[(d+1)%3]*lB[(d+2)%3] - B.omega[(d+2)%3]*lB[(d+1)%3];
+        vrel[d] = vB - vA;
+    }
+    const float vn = vrel[0]*n[0] + vrel[1]*n[1] + vrel[2]*n[2];
+    const float e = sqrtf(fmaxf(A.rest * B.rest, 0.f));
+    const float wA = inv_mass_dir(A, n), wB = inv_mass_dir(B, n);
+    if (vn < 0.f && wA + wB > 0.f) {           // approaching -> impulse
+        const float jn = -(1.f + e) * vn / (wA + wB);
+        const float JA[3] = {-jn*n[0], -jn*n[1], -jn*n[2]};
+        const float JB[3] = { jn*n[0],  jn*n[1],  jn*n[2]};
+        apply_impulse(A, JA, lA);
+        apply_impulse(B, JB, lB);
+    }
+    const float beta = fminf(A.mu, B.mu);      // tangential slip damping
+    float vt[3];
+    for (int d = 0; d < 3; ++d) vt[d] = vrel[d] - vn*n[d];
+    const float vtm = sqrtf(vt[0]*vt[0] + vt[1]*vt[1] + vt[2]*vt[2]);
+    if (vtm > 1e-30f && beta > 0.f) {
+        const float t[3] = {vt[0]/vtm, vt[1]/vtm, vt[2]/vtm};
+        const float wt = inv_mass_dir(A, t) + inv_mass_rot(A) +
+                         inv_mass_dir(B, t) + inv_mass_rot(B);
+        if (wt > 0.f) {
+            const float jt = -beta * vtm / wt;   // bleed slip toward 0
+            const float JA[3] = {-jt*t[0], -jt*t[1], -jt*t[2]};
+            const float JB[3] = { jt*t[0],  jt*t[1],  jt*t[2]};
+            apply_impulse(A, JA, lA);
+            apply_impulse(B, JB, lB);
+        }
+    }
+    if (wA + wB > 0.f) {                        // de-penetrate along n
+        const float corr = depth / (wA + wB);
+        for (int d = 0; d < 3; ++d) {
+            A.center[d] -= n[d] * corr * wA * A.free_t[d];
+            B.center[d] += n[d] * corr * wB * B.free_t[d];
+        }
+    }
+}
+
+/// Contact between a round body and an axis-aligned domain wall face
+/// (face = 2*axis + side, side 0 = lo / 1 = hi).  n points INTO the
+/// domain; depth = penetration.  Skips z walls for z-extruded circles
+/// (infinite cylinders have no cap) — and any non-round body.
+DSMC_HD inline bool contact_wall(const AnalyticBody& b, int face,
+                                 float lo, float hi,
+                                 float n[3], float& depth, float xc[3]) {
+    if (!round(b)) return false;
+    const int ax = face / 2, side = face & 1;
+    if (static_cast<SurfShape>(b.shape) == SurfShape::Circle && ax == 2)
+        return false;                       // extruded: no z end-cap
+    const float dist = side == 0 ? b.center[ax] - lo : hi - b.center[ax];
+    if (dist >= b.max_axis) return false;
+    n[0] = n[1] = n[2] = 0.f;
+    n[ax] = side == 0 ? 1.f : -1.f;
+    depth = b.max_axis - dist;
+    for (int d = 0; d < 3; ++d) xc[d] = b.center[d] - n[d] * b.max_axis;
+    return true;
+}
+
+/// Resolve a body-wall contact with the body's own restitution/friction;
+/// the wall is immovable.  Position is clamped to a grazing distance.
+DSMC_HD inline void resolve_wall(AnalyticBody& b, int ax, int side,
+                                 float lo, float hi,
+                                 const float n[3], float depth,
+                                 const float xc[3]) {
+    const float lever[3] = {xc[0]-b.center[0], xc[1]-b.center[1],
+                            xc[2]-b.center[2]};
+    float vc[3];
+    for (int d = 0; d < 3; ++d)
+        vc[d] = b.vel[d] +
+            b.omega[(d+1)%3]*lever[(d+2)%3] -
+            b.omega[(d+2)%3]*lever[(d+1)%3];
+    const float vn = vc[0]*n[0] + vc[1]*n[1] + vc[2]*n[2];
+    const float w = inv_mass_dir(b, n);
+    if (vn < 0.f && w > 0.f) {
+        const float jn = -(1.f + b.rest) * vn / w;
+        const float J[3] = {jn*n[0], jn*n[1], jn*n[2]};
+        apply_impulse(b, J, lever);
+    }
+    float vt[3];
+    for (int d = 0; d < 3; ++d) vt[d] = vc[d] - vn*n[d];
+    const float vtm = sqrtf(vt[0]*vt[0] + vt[1]*vt[1] + vt[2]*vt[2]);
+    if (vtm > 1e-30f && b.mu > 0.f) {
+        const float t[3] = {vt[0]/vtm, vt[1]/vtm, vt[2]/vtm};
+        const float wt = inv_mass_dir(b, t) + inv_mass_rot(b);
+        if (wt > 0.f) {
+            const float jt = -b.mu * vtm / wt;
+            const float J[3] = {jt*t[0], jt*t[1], jt*t[2]};
+            apply_impulse(b, J, lever);
+        }
+    }
+    // clamp the centre to grazing distance along the wall normal
+    b.center[ax] = side == 0 ? lo + b.max_axis : hi - b.max_axis;
 }
 
 } // namespace surf

@@ -131,8 +131,23 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   scale positions in float need a physical, not absolute-eps, tolerance.
 - YAML: `surfaces:` sequence of {type, center, radius|axes,
   quaternion|angle, T, alpha, vel, omega, mass, inertia, free_trans,
-  free_rot}.  `vel` is the centre-of-mass velocity [m/s], `omega` the
-  world-frame angular velocity [rad/s]; `mass > 0` makes the body free.
+  free_rot, restitution, friction}.  `vel` is the centre-of-mass
+  velocity [m/s], `omega` the world-frame angular velocity [rad/s];
+  `mass > 0` makes the body free.
+- Body-body / body-wall contacts (round shapes only — `Sphere` 3-D,
+  `Circle` measured in the xy plane; ellipse/ellipsoid deferred):
+  `advance_bodies` ends with a contact pass on the replicated table —
+  pairwise `surf::contact_pair`/`resolve_pair` (restitution impulse
+  along the normal + `mu` tangential slip damping that spins the body,
+  then inverse-mass-weighted de-penetration) and `contact_wall`/
+  `resolve_wall` against `is_wall` faces only (inlet/outlet/periodic
+  let the body leave/wrap).  Impulses go through `surf::apply_impulse`
+  (`lever x J` into `omega`, DOF masks gate every direction); static
+  bodies have inv-mass 0 and act as immovable constraints.  YAML knobs
+  per surface: `restitution` e in [0,1] (default 0.9, pair uses
+  sqrt(eA*eB)) and `friction` beta in [0,1] (default 0.3, pair uses
+  min).  All contact math is deterministic host code, so the replicated
+  body state stays consistent across ranks without communication.
 
 ## Layout
 
