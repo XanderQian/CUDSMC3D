@@ -312,9 +312,32 @@ __device__ void surface_response(Particle& q, const float n[3], float alpha,
     }
 }
 
+/// Gas->body momentum tally for two-way coupling: adds the impulse
+/// dp = m*fn*(v_before - v_after) delivered TO the body and the
+/// corresponding angular impulse lever x dp into body_ft[6b..6b+5]
+/// (Ns and N m s, accumulated in double; a no-op when body_ft is null).
+__device__ void tally_impulse(double* body_ft, int b, float pm,
+                              const float v0[3], const float v1[3],
+                              const float lever[3]) {
+    if (!body_ft) return;
+    const double dp[3] = {pm * (v0[0] - v1[0]),
+                          pm * (v0[1] - v1[1]),
+                          pm * (v0[2] - v1[2])};
+    atomicAdd(body_ft + 6*b + 0, dp[0]);
+    atomicAdd(body_ft + 6*b + 1, dp[1]);
+    atomicAdd(body_ft + 6*b + 2, dp[2]);
+    atomicAdd(body_ft + 6*b + 3,
+              lever[1]*dp[2] - lever[2]*dp[1]);
+    atomicAdd(body_ft + 6*b + 4,
+              lever[2]*dp[0] - lever[0]*dp[2]);
+    atomicAdd(body_ft + 6*b + 5,
+              lever[0]*dp[1] - lever[1]*dp[0]);
+}
+
 __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                        BCParams bc, std::array<BCKind,6> kinds,
                        SpeciesTable gas, SurfTable surf,
+                       float fn, double* body_ft,
                        std::uint64_t seed, Index step) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -378,6 +401,7 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                     if (!seeded) { rng.seed(seed, i,
                         0xBEEF + static_cast<std::uint64_t>(step));
                         seeded = true; }
+                    const float v0[3] = {v[0], v[1], v[2]};
                     const float sig_w = sqrtf(static_cast<float>(kBoltzmann)*
                         surf.body[b].T / static_cast<float>(
                             gas.sp[q.species].mass));
@@ -386,6 +410,9 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                     v[0]=static_cast<float>(q.v[0]);
                     v[1]=static_cast<float>(q.v[1]);
                     v[2]=static_cast<float>(q.v[2]);
+                    const float pm = static_cast<float>(
+                        gas.sp[q.species].mass) * fn;
+                    tally_impulse(body_ft, b, pm, v0, v, lever);
                 }
             }
         }
@@ -528,11 +555,14 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
             float vwall[3]; surf::wall_velocity(body, lever, vwall);
             if (!seeded) { rng.seed(seed, i, 0xBEEF +
                 static_cast<std::uint64_t>(step)); seeded = true; }
+            const float v0[3] = {v[0], v[1], v[2]};
             const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
                 body.T / static_cast<float>(gas.sp[q.species].mass));
             surface_response(q, nrm, body.alpha, vwall, sig_w, rng);
             v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
             v[2]=static_cast<float>(q.v[2]);
+            const float pm = static_cast<float>(gas.sp[q.species].mass) * fn;
+            tally_impulse(body_ft, h_body, pm, v0, v, lever);
             exclude = h_body;
             // nudge off the surface so the next segment cannot re-hit
             x[0] += nrm[0]*geom_tol; x[1] += nrm[1]*geom_tol;
@@ -829,9 +859,12 @@ void DeviceOps<Coll>::move(Particle* p, Index n, Real dt,
                            const Grid& g, const BCParams& bc,
                            const std::array<BCKind,6>& kinds,
                            const SpeciesTable& gas, const SurfTable& surf,
+                           Real fn, double* body_ft,
                            std::uint64_t seed, Index step, cudaStream_t s) {
     k_move<<<blocks(n), 256, 0, s>>>(p, n, static_cast<float>(dt), g, bc,
-                                   kinds, gas, surf, seed, step);
+                                   kinds, gas, surf,
+                                   static_cast<float>(fn), body_ft,
+                                   seed, step);
 }
 
 template <class Coll>

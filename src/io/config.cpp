@@ -93,6 +93,11 @@ SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
 /// circle/ellipse are extruded along z (inv_axes2[2] = 0).
 /// Optional prescribed rigid motion: `vel` = centre-of-mass velocity [m/s]
 /// and `omega` = world-frame angular velocity [rad/s], both constant.
+/// Two-way coupling: `mass` > 0 turns the body into a FREE rigid body —
+/// vel/omega become state variables updated by the gas impulse each step.
+/// `inertia` (scalar or [I0,I1,I2]) gives principal moments; when omitted
+/// a uniform-solid default is derived from the axes.  `free_trans` and
+/// `free_rot` are 0/1 masks gating each DOF (default all free).
 AnalyticBody parse_surface(const YAML::Node& s) {
     AnalyticBody b{};
     const std::string type =
@@ -110,11 +115,14 @@ AnalyticBody parse_surface(const YAML::Node& s) {
     if (b.alpha < 0.f || b.alpha > 1.f)
         throw std::runtime_error("surfaces: alpha must be in [0,1]");
 
+    Real pax[3] = {0, 0, 0};        // principal axes (INF = extruded)
     auto set_axes = [&](Real a0, Real a1, Real a2) {
         const Real ax[3] = {a0, a1, a2};
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 3; ++i) {
+            pax[i] = ax[i];
             b.inv_axes2[i] = std::isfinite(ax[i]) && ax[i] > 0.0
                 ? static_cast<float>(1.0 / (ax[i] * ax[i])) : 0.f;
+        }
         b.max_axis = 0.f;
         for (Real a : ax)
             if (std::isfinite(a)) b.max_axis =
@@ -160,6 +168,53 @@ AnalyticBody parse_surface(const YAML::Node& s) {
     } else {
         throw std::runtime_error("surfaces: unknown type '" + type +
                                  "' (sphere|ellipsoid|circle|ellipse)");
+    }
+
+    // ---- free rigid-body dynamics (two-way gas coupling) ----
+    b.mass = static_cast<float>(get<Real>(s, "mass", 0.0));
+    if (b.mass < 0.f)
+        throw std::runtime_error("surfaces: mass must be >= 0");
+    if (b.mass > 0.f) {
+        const double m = b.mass;
+        if (const auto I = s["inertia"]) {
+            if (I.IsSequence()) {
+                for (int i = 0; i < 3; ++i)
+                    b.inertia[i] = i < static_cast<int>(I.size())
+                        ? I[i].as<float>() : 0.f;
+            } else {
+                const float Is = I.as<float>();
+                for (int i = 0; i < 3; ++i) b.inertia[i] = Is;
+            }
+        } else {   // uniform-solid defaults in principal axes
+            const Real a = pax[0], c = pax[1];
+            if (type == "sphere") {
+                const float I0 = static_cast<float>(0.4 * m * a * a);
+                b.inertia[0] = b.inertia[1] = b.inertia[2] = I0;
+            } else if (type == "ellipsoid") {
+                const Real d = pax[2];
+                b.inertia[0] = static_cast<float>(m*(c*c + d*d)/5.0);
+                b.inertia[1] = static_cast<float>(m*(a*a + d*d)/5.0);
+                b.inertia[2] = static_cast<float>(m*(a*a + c*c)/5.0);
+            } else if (type == "circle") {
+                const float I0 = static_cast<float>(0.5 * m * a * a);
+                b.inertia[0] = b.inertia[1] = b.inertia[2] = I0;
+            } else {          // ellipse: m(a^2+b^2)/4 about any axis
+                const float I0 = static_cast<float>(0.25*m*(a*a + c*c));
+                b.inertia[0] = b.inertia[1] = b.inertia[2] = I0;
+            }
+        }
+        auto mask = [&](const char* key, float out[3]) {
+            const auto mm = vec3r(s[key], {1, 1, 1});
+            for (int i = 0; i < 3; ++i)
+                out[i] = mm[i] != 0.0 ? 1.f : 0.f;
+        };
+        mask("free_trans", b.free_t);
+        mask("free_rot",   b.free_r);
+        for (int i = 0; i < 3; ++i)
+            if (b.free_r[i] > 0.f && b.inertia[i] <= 0.f)
+                throw std::runtime_error(
+                    "surfaces: free rotation on axis " +
+                    std::to_string(i) + " needs inertia > 0");
     }
     return b;
 }

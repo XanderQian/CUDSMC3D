@@ -70,7 +70,14 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   steal translational energy (measured T_tr ~ T/2, T_rot ~ 1.7T).  Leftover
   pool -> e_tr, clamped >= 0.
 - `config`: `fn: 0` auto-derives weight from `n0*V_cell/ppc`; `gas.n`
-  must be reset to 0 before the species sequence parse.
+  must be reset to 0 before the species sequence parse.  YAML keys are
+  silently ignored when misspelt — the gas drift key is `v0`, the inlet
+  density key is `n_in` (a `drift:`/`n:` typo once produced a silently
+  starving domain: no inflow, exponential N decay).
+- MPI collectives are sequence-matched — NEVER call one inside
+  `if (is_root)` or behind a rank-dependent branch: a latent
+  `allreduce_sum` inside the diagnostics fprintf once collided with the
+  next collective (MPI_ERR_TRUNCATE on every multi-rank run).
 
 ## Analytic surfaces (surf/)
 
@@ -87,7 +94,7 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   after the loop (missing this makes particles freeze at contacts).
 - `image_shifts` wraps bodies by +/- period on globally periodic axes so
   near-edge particles see the wrapped image.
-- Prescribed rigid motion (phase A — no force/torque tally yet):
+- Prescribed rigid motion (phase A):
   `center`/`quat` are the step-START anchor; `Solver::surf_` is advanced
   once per step (`advance_bodies`: centre += vel*dt, `surf::advance_quat`,
   wrap on globally periodic axes).  Inside `k_move` a body is evaluated at
@@ -102,6 +109,20 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   non-axisymmetric bodies — for ellipsoid/ellipse the per-segment
   orientation is frozen (swept-quadric solve deferred); spheres/circles
   are rotation-invariant so omega only enters through v_wall.
+- Two-way coupling (phase B — free rigid bodies): `mass > 0` turns a body
+  free — `vel`/`omega` become state variables.  Every body contact in
+  `k_move` (incl. the contact-fixup bounce) tallies the impulse
+  `dp = m*fn*(v_before - v_after)` and `lever x dp` into
+  `sc_.body_ft[6b..6b+5]` (N s / N m s, double atomicAdd — <= 8 bodies so
+  contention is bounded).  `advance_bodies` copies it down, MPI_Allreduce
+  SUMs across ranks (body state is replicated, not partitioned), kicks
+  only free bodies (`surf::kick_body`: `v += imp/m`,
+  `omega += R diag(1/I) R^T ang`, gated by `free_trans`/`free_rot` masks),
+  then advances centre+quat for every moving body.  YAML: `mass` [kg],
+  `inertia` (scalar or [I0,I1,I2]; default = uniform solid of the shape),
+  `free_trans`/`free_rot` 0/1 masks (default all free).  The tally runs
+  for prescribed bodies too — the printed F/T is the gas force, useful
+  for drag measurements; the kick just skips mass <= 0.
 - Pre-pass (`contact_fixup(0)`): `level < -tol` -> project to surface;
   `|level| <= tol` + inward relative velocity -> immediate reflect.  Both
   are the t=0 contacts ray_entry cannot see.
@@ -109,8 +130,9 @@ mismatched tags (test_exchange_mpi.cpp already does this).
 - `root_tol = geom_tol/|seg|` with `geom_tol = 1e-6 * min(dx)` — metre-
   scale positions in float need a physical, not absolute-eps, tolerance.
 - YAML: `surfaces:` sequence of {type, center, radius|axes,
-  quaternion|angle, T, alpha, vel, omega}.  `vel` is the centre-of-mass
-  velocity [m/s], `omega` the world-frame angular velocity [rad/s].
+  quaternion|angle, T, alpha, vel, omega, mass, inertia, free_trans,
+  free_rot}.  `vel` is the centre-of-mass velocity [m/s], `omega` the
+  world-frame angular velocity [rad/s]; `mass > 0` makes the body free.
 
 ## Layout
 
@@ -128,5 +150,6 @@ src/io/        config (yaml), hdf5_writer, xdmf
 src/solver.hpp src/main.cpp
 tests/         Catch2 host+GPU; MPI tests in a separate binary
 examples/      couette3d / advect3d / fourier3d / shock3d /
-               sphere3d / cylinder3d
+               sphere3d / cylinder3d / cyl_kn001_ma5 / sphere_kn001_ma5 /
+               ellipse_kn001_ma5 / cylinder_couette / free_sphere
 ```

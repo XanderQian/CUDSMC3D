@@ -166,3 +166,48 @@ TEST_CASE("inlet_flux: u_n=0 gives n*sigma/sqrt(2pi)", "[config]") {
     // positive drift raises the flux
     REQUIRE(inlet_flux(n, T, m, 200.0) > expect);
 }
+
+TEST_CASE("config: free rigid-body surface fields", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: sphere, center: [0.5, 0.5, 0.5], radius: 0.1,
+     mass: 2.0, free_trans: [1,1,1], free_rot: [0,0,0]}
+  - {type: ellipsoid, center: [0.2, 0.2, 0.2], axes: [0.05, 0.1, 0.02],
+     mass: 3.0, inertia: [0.1, 0.2, 0.3]}
+  - {type: sphere, center: [0.8, 0.8, 0.8], radius: 0.1,
+     mass: -1.0}
+)yaml";
+    // negative mass must be rejected
+    REQUIRE_FALSE(Config::load(write_tmp(y)).has_value());
+
+    const std::string y2 = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: sphere, center: [0.5, 0.5, 0.5], radius: 0.1,
+     mass: 2.0, free_trans: [1,1,1], free_rot: [0,0,0]}
+  - {type: ellipsoid, center: [0.2, 0.2, 0.2], axes: [0.05, 0.1, 0.02],
+     mass: 3.0, inertia: [0.1, 0.2, 0.3]}
+  - {type: circle, center: [0.8, 0.8, 0.0], radius: 0.05,
+     mass: 1.0}
+)yaml";
+    auto r = Config::load(write_tmp(y2));
+    REQUIRE(r.has_value());
+    const auto& s = r->surf;
+    REQUIRE(s.n == 3);
+    // sphere: auto-inertia 2/5*m*r^2 = 2/5*2*0.01 = 8e-3
+    REQUIRE_THAT(s.body[0].inertia[0], WithinAbs(8e-3f, 1e-6));
+    REQUIRE(s.body[0].free_t[0] == 1.f);
+    REQUIRE(s.body[0].free_r[0] == 0.f);
+    // ellipsoid: explicit inertia vector kept verbatim
+    REQUIRE_THAT(s.body[1].inertia[1], WithinAbs(0.2f, 1e-6));
+    REQUIRE(s.body[1].free_r[1] == 1.f);           // masks default to all-1
+    // circle: auto-inertia m*r^2/2 = 1.25e-3 on all axes
+    REQUIRE_THAT(s.body[2].inertia[2], WithinAbs(1.25e-3f, 1e-6));
+    // mass <= 0 (absent) keeps the prescribed/static semantics
+    REQUIRE(s.body[0].mass == 2.f);
+}

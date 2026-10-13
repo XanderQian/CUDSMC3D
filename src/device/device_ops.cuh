@@ -42,6 +42,8 @@ struct DeviceScratch {
     Index*     emit_off   = nullptr;   ///< [6] per-face emit offsets (device)
     CellAccum* accum      = nullptr;   ///< [n_cells] sampling accumulators
     double*    d_diag     = nullptr;   ///< [7] diagnostic reduction target
+    double*    body_ft    = nullptr;   ///< [6*MaxB] per-body {force,torque}
+                                       ///< impulse accumulators (Ns, N m s)
     void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
     std::size_t cub_temp_bytes = 0;
 };
@@ -73,11 +75,15 @@ struct DeviceOps {
     /// Free-flight move as a bounded multi-bounce walk: at each segment the
     /// earliest hit among analytic bodies (all periodic images) and physical
     /// faces wins; reflection consumes the remaining sub-time-step.
-    /// Leavers get flag |= flag_dead().
+    /// Leavers get flag |= flag_dead().  When `body_ft` is non-null every
+    /// body contact atomically adds the momentum transfer
+    /// dp = m*fn*(v_before - v_after) and lever x dp into
+    /// body_ft[6b..6b+5] — the gas->body two-way-coupling tally.
     static void move(Particle* p, Index n, Real dt,
                      const Grid& g, const BCParams& bc,
                      const std::array<BCKind,6>& kinds,
                      const SpeciesTable& gas, const SurfTable& surf,
+                     Real fn, double* body_ft,
                      std::uint64_t seed,
                      Index step, cudaStream_t s);
 

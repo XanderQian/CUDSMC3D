@@ -209,3 +209,56 @@ TEST_CASE("moving entry: sphere sweeps a stationary particle", "[surf]") {
                  WithinAbs(0.2f, 1e-6));                 // approaches: same t
     REQUIRE(surf::ray_entry(bb, x0, miss, 1e-9f) > 1.f); // moving away
 }
+
+// ------------------------------------------------------ free dynamics -----
+
+TEST_CASE("kick_body: linear impulse, DOF masks, inertia", "[surf]") {
+    const float c[3] = {0.f, 0.f, 0.f}, a[3] = {0.1f, 0.1f, 0.1f};
+    auto b = make_body(SurfShape::Sphere, c, a);
+    b.mass = 2.f;
+    b.inertia[0] = b.inertia[1] = b.inertia[2] = 4.f;
+    b.free_t[0] = b.free_t[1] = b.free_t[2] = 1.f;
+    b.free_r[0] = b.free_r[1] = b.free_r[2] = 1.f;
+
+    const double imp[3] = {10.0, -4.0, 0.0};
+    const double ang[3] = {0.0, 0.0, 8.0};
+    surf::kick_body(b, imp, ang);
+    REQUIRE_THAT(b.vel[0], WithinAbs(5.f, 1e-6));
+    REQUIRE_THAT(b.vel[1], WithinAbs(-2.f, 1e-6));
+    REQUIRE_THAT(b.vel[2], WithinAbs(0.f, 1e-6));
+    REQUIRE_THAT(b.omega[2], WithinAbs(2.f, 1e-6));  // ang_z / I = 8/4
+
+    // DOF masks: lock y translation and z rotation
+    b.free_t[1] = 0.f; b.free_r[2] = 0.f;
+    surf::kick_body(b, imp, ang);
+    REQUIRE_THAT(b.vel[0], WithinAbs(10.f, 1e-6));
+    REQUIRE_THAT(b.vel[1], WithinAbs(-2.f, 1e-6));   // unchanged (locked)
+    REQUIRE_THAT(b.omega[2], WithinAbs(2.f, 1e-6));  // unchanged (locked)
+
+    // mass <= 0 -> prescribed body, kick is a no-op
+    auto fixed = make_body(SurfShape::Sphere, c, a);
+    surf::kick_body(fixed, imp, ang);
+    REQUIRE(fixed.vel[0] == 0.f);
+    REQUIRE(fixed.omega[0] == 0.f);
+}
+
+TEST_CASE("kick_body: anisotropic inertia rotates into world frame", "[surf]") {
+    const float c[3] = {0.f, 0.f, 0.f}, a[3] = {0.3f, 0.1f, 0.1f};
+    auto b = make_body(SurfShape::Ellipsoid, c, a);
+    b.mass = 1.f;
+    b.inertia[0] = 1.f; b.inertia[1] = 10.f; b.inertia[2] = 10.f;
+    b.free_r[0] = b.free_r[1] = b.free_r[2] = 1.f;
+    // rotate the body 90 deg about z: body x -> world y
+    b.quat[0] = std::cos(0.25f * 3.141592653589793f);
+    b.quat[3] = std::sin(0.25f * 3.141592653589793f);
+    // angular impulse along world +y = body +x -> omega uses I_x = 1
+    const double imp[3] = {0, 0, 0}, ang[3] = {0.0, 5.0, 0.0};
+    surf::kick_body(b, imp, ang);
+    REQUIRE_THAT(b.omega[1], WithinAbs(5.f, 1e-5));  // 5 / I_x (rotated)
+    REQUIRE_THAT(b.omega[0], WithinAbs(0.f, 1e-6));
+    REQUIRE_THAT(b.omega[2], WithinAbs(0.f, 1e-6));
+    // same impulse along world +x = body -y -> omega uses I_y = 10
+    const double ang2[3] = {5.0, 0.0, 0.0};
+    surf::kick_body(b, imp, ang2);
+    REQUIRE_THAT(b.omega[0], WithinAbs(0.5f, 1e-5)); // 5 / I_y (rotated)
+}

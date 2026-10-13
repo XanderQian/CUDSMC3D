@@ -1,0 +1,43 @@
+# free_sphere.yaml — two-way coupling demo: a FREE sphere released in a
+# Mach-5 N2 stream (Kn = 0.01 on r = 1.5 mm).  Gas momentum pushes the
+# body downstream; drag force and torque are tallied per step and the
+# body accelerates until its velocity approaches the stream velocity.
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [0.03, 0.01, 0.01]
+  cells: [150, 50, 50]
+
+gas:
+  species: {name: N2}
+  n0: 1.294e22
+  T0: 300
+  v0: [1766, 0, 0]
+
+boundaries:
+  x-: {type: inlet, T: 300, vel: [1766, 0, 0], n_in: 1.294e22}
+  x+: {type: outlet}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+surfaces:
+  - type: sphere
+    center: [0.008, 0.005, 0.005]
+    radius: 0.0015
+    T: 300
+    alpha: 1.0
+    mass: 1.0e-9          # free rigid body (kg)
+    # inertia defaults to 2/5 m r^2
+    free_trans: [1, 1, 1]
+    free_rot:   [1, 1, 1]
+
+run:
+  steps: 2000
+  dt: 4.0e-8
+  particles_per_cell: 20
+  seed: 42
+  sample_every: 20
+  output_every: 1000
+  diag_every: 200
+  output_prefix: output/free_sphere

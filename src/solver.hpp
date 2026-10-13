@@ -89,8 +89,12 @@ public:
             };
             lap_t_ = clk::now();
             emit_inlets();                    lap(0);
+            if (surf_.n)
+                cudaMemsetAsync(sc_.body_ft, 0,
+                                6 * kMaxBodies * sizeof(double), s_);
             Ops::move(cur_, n_, c.dt, g_, bc_params_, kinds_,
-                      c.gas, surf_, c.seed, step_, s_);   lap(1);
+                      c.gas, surf_, fn_, sc_.body_ft,
+                      c.seed, step_, s_);   lap(1);
             migrate();                        lap(2);
             Ops::sort_by_cell(cur_, alt_, n_, g_, sc_, s_);
             std::swap(cur_, alt_);            lap(3);
@@ -218,6 +222,7 @@ private:
         sc_.cell_cnt  = arena_->carve<Index>(g_.n_cells);
         sc_.accum     = arena_->carve<CellAccum>(g_.n_cells);
         sc_.d_diag    = arena_->carve<double>(8);
+        sc_.body_ft   = arena_->carve<double>(6 * kMaxBodies);
         fields_dev_   = arena_->carve<Real>(kFieldCount * g_.n_cells);
         sc_.cub_temp_bytes = cub_bytes;
         sc_.cub_temp = arena_->carve_bytes(cub_bytes + 256);
@@ -255,9 +260,31 @@ private:
     /// timestep (centre += vel*dt, orientation by omega), then wrap the
     /// centre on fully-periodic axes so periodic images stay consistent.
     /// Called once per step AFTER move/collide — the body state at the end
-    /// of a step is what the next step starts from.
+    /// of a step is what the next step starts from.  Free bodies
+    /// (mass > 0) first take the momentum kick: the per-step linear and
+    /// angular impulses tallied on device are reduced across ranks and
+    /// applied via surf::kick_body, so every rank integrates the same
+    /// trajectory (the body table is replicated, not partitioned).
     void advance_bodies() {
         const float dt = static_cast<float>(cfg_.dt);
+        // Gas momentum tally: always reduced so the per-body force is
+        // available for diagnostics even on prescribed bodies (drag
+        // measurement); the kick only applies to free ones (mass > 0).
+        if (surf_.n) {
+            double h_ft[6 * kMaxBodies] = {};
+            cudaMemcpyAsync(h_ft, sc_.body_ft,
+                            6 * surf_.n * sizeof(double),
+                            cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+            MPI_Allreduce(MPI_IN_PLACE, h_ft,
+                          6 * surf_.n, MPI_DOUBLE, MPI_SUM,
+                          MPI_COMM_WORLD);
+            for (std::uint8_t b = 0; b < surf_.n; ++b)
+                if (surf_.body[b].mass > 0.f)
+                    surf::kick_body(surf_.body[b],
+                                    h_ft + 6*b, h_ft + 6*b + 3);
+            last_body_ft_.assign(h_ft, h_ft + 6 * kMaxBodies);
+        }
         for (std::uint8_t b = 0; b < surf_.n; ++b) {
             AnalyticBody& bd = surf_.body[b];
             if (!surf::moves(bd)) continue;
@@ -352,6 +379,9 @@ private:
         cudaStreamSynchronize(s_);
         double gsum[7];
         MPI_Allreduce(h, gsum, 7, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        // collective: must be called on EVERY rank (never inside is_root)
+        const Count migrated_tot =
+            mpi_.allreduce_sum(static_cast<Count>(migrated_));
         const Real m = cfg_.gas.mass_avg, fn = fn_;
         const Real KE = gsum[4] * m * fn;
         const Real ER = gsum[5] * fn, EV = gsum[6] * fn;
@@ -365,11 +395,24 @@ private:
                 step_, gsum[0] * fn,
                 gsum[1] * m * fn, gsum[2] * m * fn, gsum[3] * m * fn,
                 KE + ER + EV,
-                static_cast<long long>(
-                    mpi_.allreduce_sum(static_cast<Count>(migrated_))),
+                static_cast<long long>(migrated_tot),
                 overflow_,
                 phase_ms_[0]*inv, phase_ms_[1]*inv, phase_ms_[2]*inv,
                 phase_ms_[3]*inv, phase_ms_[4]*inv, phase_ms_[5]*inv);
+            for (std::uint8_t b = 0; b < surf_.n; ++b) {
+                if (last_body_ft_.empty()) break;
+                const double* ft = last_body_ft_.data() + 6*b;
+                const AnalyticBody& bd = surf_.body[b];
+                std::fprintf(stderr,
+                    "[dsmc]   body%u  F=(%.4e %.4e %.4e) N  "
+                    "T=(%.3e %.3e %.3e) N m  c=(%.4f %.4f %.4f)  "
+                    "v=(%.2e %.2e %.2e)%s\n",
+                    b, ft[0]/cfg_.dt, ft[1]/cfg_.dt, ft[2]/cfg_.dt,
+                    ft[3]/cfg_.dt, ft[4]/cfg_.dt, ft[5]/cfg_.dt,
+                    bd.center[0], bd.center[1], bd.center[2],
+                    bd.vel[0], bd.vel[1], bd.vel[2],
+                    bd.mass > 0.f ? "  (free)" : "");
+            }
         }
         overflow_ = 0; migrated_ = 0;
         phase_ms_.fill(0.0);
@@ -438,6 +481,7 @@ private:
 
     Index cap_ = 0, n_ = 0;
     Real  fn_  = 0;
+    std::vector<double> last_body_ft_;   ///< last step's reduced {F·dt,T·dt}
     Index nsamp_ = 0;
     int   step_ = 0;
     Index overflow_ = 0;

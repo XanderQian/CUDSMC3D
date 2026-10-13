@@ -37,10 +37,12 @@ namespace dsmc {
 /// uses the unified quadric form (extruded axis has inv_axes2 = 0).
 enum class SurfShape : std::uint8_t { Sphere, Ellipsoid, Circle, Ellipse };
 
-/// One analytic wall, possibly in prescribed rigid motion.  Passed to
-/// kernels inside SurfTable (by value).  `center`/`quat` anchor the body at
-/// the step start; `vel` is the centre-of-mass velocity and `omega` the
-/// world-frame angular velocity (both constant within a step).
+/// One analytic wall, possibly in rigid motion.  Passed to kernels inside
+/// SurfTable (by value).  `center`/`quat` anchor the body at the step
+/// start; `vel` is the centre-of-mass velocity and `omega` the world-frame
+/// angular velocity.  `mass > 0` makes the body FREE: vel/omega are state
+/// variables updated by the gas impulse tally each step (two-way
+/// coupling); `mass <= 0` keeps the prescribed motion constant.
 struct AnalyticBody {
     float center[3];      ///< world-space centre c at the step start (xcm)
     float inv_axes2[3];   ///< 1/a_i^2 per principal axis (0 = extruded)
@@ -49,6 +51,10 @@ struct AnalyticBody {
     float alpha;          ///< diffuse accommodation in [0,1]
     float vel[3];         ///< centre-of-mass velocity vcm [m/s]
     float omega[3];       ///< world-frame angular velocity [rad/s]
+    float mass;           ///< [kg] >0 -> free rigid body
+    float inertia[3];     ///< principal moments I_x,I_y,I_z [kg m^2]
+    float free_t[3];      ///< translation DOF mask (0/1 per axis)
+    float free_r[3];      ///< rotation DOF mask
     float max_axis;       ///< max(a_i) — bounding radius, AABB reject
     std::uint8_t shape;   ///< SurfShape
     std::uint8_t pad[3];
@@ -219,6 +225,33 @@ DSMC_HD inline void wall_velocity(const AnalyticBody& b, const float lever[3],
 DSMC_HD inline bool moves(const AnalyticBody& b) {
     return b.vel[0] != 0.f || b.vel[1] != 0.f || b.vel[2] != 0.f ||
            b.omega[0] != 0.f || b.omega[1] != 0.f || b.omega[2] != 0.f;
+}
+
+// ------------------------------------------------------ free dynamics -----
+
+/// Apply a linear impulse `imp` [N s] and angular impulse `ang` [N m s] to
+/// a free body (mass > 0):  vcm += imp/m,  omega += I^-1_world * ang.
+/// The inertia tensor is interpreted in the body's principal axes and
+/// rotated to the world frame by the current quaternion; `free_t`/`free_r`
+/// gate each channel (locked DOF keeps its current value).  Gyroscopic
+/// precession between steps is neglected — fine at DSMC time steps.
+DSMC_HD inline void kick_body(AnalyticBody& b, const double imp[3],
+                              const double ang[3]) {
+    if (b.mass <= 0.f) return;
+    for (int d = 0; d < 3; ++d)
+        b.vel[d] += static_cast<float>(b.free_t[d] * imp[d] / b.mass);
+    // world-frame inertia inverse: I^-1 = R diag(1/I_k) R^T
+    float r[9]; quat_rot(b.quat, r);
+    for (int i = 0; i < 3; ++i) {
+        float acc = 0.f;
+        for (int k = 0; k < 3; ++k) {
+            if (b.inertia[k] <= 0.f) continue;
+            const float s = r[i*3+k] / b.inertia[k];
+            acc += s * (r[0*3+k]*ang[0] + r[1*3+k]*ang[1] +
+                        r[2*3+k]*ang[2]);
+        }
+        b.omega[i] += b.free_r[i] * acc;
+    }
 }
 
 } // namespace surf

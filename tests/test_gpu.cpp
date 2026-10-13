@@ -153,7 +153,7 @@ TEST_CASE("move: specular wall reflects position and velocity", "[gpu]") {
     h[0].flag = 0;
     P.put(h);
 
-    Ops::move(P.p, 1, 1e-4, g, bc, kinds, n2_table(), SurfTable{}, 7, 0, 0);
+    Ops::move(P.p, 1, 1e-4, g, bc, kinds, n2_table(), SurfTable{}, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE(h[0].flag == 0);
@@ -175,7 +175,7 @@ TEST_CASE("move: outlet kills; interior stays", "[gpu]") {
     h[1].x = {0.50f, 0.5f, 0.f}; h[1].v = { 100.f, 0.f, 0.f}; h[1].flag = 0;
     P.put(h);
 
-    Ops::move(P.p, 2, 1e-3, g, bc, kinds, n2_table(), SurfTable{}, 7, 0, 0);
+    Ops::move(P.p, 2, 1e-3, g, bc, kinds, n2_table(), SurfTable{}, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(2);
     REQUIRE(h[0].flag == flag_dead());                    // escaped through x+
@@ -426,7 +426,7 @@ TEST_CASE("move: specular sphere reflects at the contact point", "[gpu]") {
 
     // dt = 4e-3 -> flight 0.4; contact at y=0.3 (t=0.5), then back down 0.2
     Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE(h[0].flag == 0);
@@ -447,7 +447,7 @@ TEST_CASE("move: ellipsoid specular, hit point follows the long axis",
     h[0].v = {0.f, 100.f, 0.f};
     P.put(h);
     Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE_THAT(h[0].x[1], WithinAbs(0.1, 1e-5));
@@ -460,7 +460,7 @@ TEST_CASE("move: ellipsoid specular, hit point follows the long axis",
     h[0].x = {0.5f, 0.1f, 0.5f}; h[0].v = {0.f, 100.f, 0.f};
     P.put(h);
     Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
-              surfr, 7, 0, 0);
+              surfr, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     // contact now at y = 0.5 - 0.1 = 0.4 (t = 0.75); bounce back 0.1 -> 0.3
@@ -481,7 +481,7 @@ TEST_CASE("move: circle (extruded) reflects regardless of z", "[gpu]") {
     h[1].v = {0.f, 100.f, 0.f};
     P.put(h);
     Ops::move(P.p, 2, 4e-3, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(2);
     REQUIRE_THAT(h[0].x[1], WithinAbs(0.1, 1e-5));    // bounced
@@ -501,7 +501,7 @@ TEST_CASE("move: particle starting inside a body is pushed out", "[gpu]") {
     h[0].v = {0.f, 100.f, 0.f};                  // moving outward
     P.put(h);
     Ops::move(P.p, 1, 1e-3, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     // radial push-out to y = 0.7, then free flight the full dt: y = 0.8
@@ -527,7 +527,7 @@ TEST_CASE("move: multi-bounce sphere -> wall -> sphere bound", "[gpu]") {
     P.put(h);
     // travel budget 1.0: sphere at y=0.7 (0.05) -> wall y=1 (0.3) ->
     // sphere y=0.7 (0.3) -> wall y=1 (0.3) -> down 0.05 -> ends y = 0.95
-    Ops::move(P.p, 1, 1e-2, g, bc, kinds, n2_table(), surf, 7, 0, 0);
+    Ops::move(P.p, 1, 1e-2, g, bc, kinds, n2_table(), surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE(h[0].flag == 0);
@@ -552,7 +552,7 @@ TEST_CASE("move: moving sphere sweeps a stationary particle", "[gpu]") {
     // at -500 gives v' = 2*vcm - v = -1000; the remaining 1e-4 s carries it
     // -0.1 -> y = 0.1.
     Ops::move(P.p, 1, 3e-4, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE(h[0].flag == 0);
@@ -576,7 +576,7 @@ TEST_CASE("move: engulfed particle is pushed out, no kick when wall recedes",
     // radial push-out to the +x surface point 0.32+0.2 = 0.52; the wall
     // recedes so the relative velocity is outward -> push only, no kick.
     Ops::move(P.p, 1, 1e-3, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE(h[0].flag == 0);
@@ -599,7 +599,7 @@ TEST_CASE("move: on-surface contact with an advancing wall kicks to 2*vcm",
     P.put(h);
     // t=0 contact handled in the fix-up: v' = 2*vcm = 800; dt=5e-4 -> +0.4
     Ops::move(P.p, 1, 5e-4, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE(h[0].flag == 0);
@@ -626,7 +626,7 @@ TEST_CASE("move: spinning cylinder — specular keeps tangential, "
     // tangential — specular flips only the normal component:
     // v' = (100, 0, 0), then flies +0.05 -> x = 0.75.
     Ops::move(P.p, 1, 1e-3, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(1);
     REQUIRE_THAT(h[0].v[0], WithinAbs(100.0, 1e-2));
@@ -646,7 +646,7 @@ TEST_CASE("move: spinning cylinder — specular keeps tangential, "
     }
     Q.put(hh);
     Ops::move(Q.p, N, 1e-3, g, bc_300(), no_phys, n2_table(),
-              surf, 7, 0, 0);
+              surf, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     hh = Q.get(N);
     double mvx = 0, mvy = 0;
@@ -655,4 +655,110 @@ TEST_CASE("move: spinning cylinder — specular keeps tangential, "
     // sigma_w ~ 298 m/s -> ensemble error ~3.3; keep generous bounds
     REQUIRE(mvy > 170.0); REQUIRE(mvy < 230.0);      // ~ omega*r = 200
     REQUIRE(mvx > 300.0); REQUIRE(mvx < 450.0);      // ~ sigma*sqrt(pi/2)
+}
+
+// ------------------------------------------------------- two-way coupling --
+
+/// Device body-impulse accumulator [6*MaxB], zeroed on construction.
+struct DevBodyFt {
+    double* p = nullptr;
+    DevBodyFt() {
+        CK(cudaMalloc(&p, 6 * kMaxBodies * sizeof(double)));
+        CK(cudaMemset(p, 0, 6 * kMaxBodies * sizeof(double)));
+    }
+    ~DevBodyFt() { cudaFree(p); }
+    DevBodyFt(const DevBodyFt&) = delete;
+    DevBodyFt& operator=(const DevBodyFt&) = delete;
+    std::vector<double> get() const {
+        std::vector<double> h(6 * kMaxBodies);
+        CK(cudaMemcpy(h.data(), p, h.size() * sizeof(double),
+                      cudaMemcpyDeviceToHost));
+        return h;
+    }
+};
+
+TEST_CASE("coupling: specular head-on bounce transfers 2*m*v impulse", "[gpu]") {
+    const auto g = unit_grid();
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    const auto surf = one_body(SurfShape::Sphere, c, a);   // alpha = 0
+    DevBodyFt ft;
+    const double m = preset::N2.mass, fn = 10.0;
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.9f, 0.5f};
+    h[0].v = {0.f, -100.f, 0.f};
+    P.put(h);
+    Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
+              surf, fn, ft.p, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    const auto J = ft.get();
+    // v_before - v_after = (0,-200,0) -> body pushed in -y, torque ~0
+    REQUIRE_THAT(J[0], WithinAbs(0.0, 1e-30));
+    REQUIRE_THAT(J[1], WithinRel(-200.0 * m * fn, 1e-6));
+    REQUIRE_THAT(J[2], WithinAbs(0.0, 1e-30));
+    for (int d = 3; d < 6; ++d)
+        REQUIRE_THAT(J[d], WithinAbs(0.0, 1e-30));   // head-on: no torque
+}
+
+TEST_CASE("coupling: tally is self-consistent with v_before-v_after", "[gpu]") {
+    // Off-centre specular hit on an ellipse -> nonzero torque.  The exact
+    // contact point is solved on the host; the tally must equal
+    // m*fn*(v0-v1) and lever x dp for the READ-BACK post-hit velocity —
+    // self-consistent regardless of the response law details.
+    const auto g = unit_grid();
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.3f, 0.1f, 0.f};
+    const auto surf = one_body(SurfShape::Ellipse, c, a);  // alpha = 0
+    DevBodyFt ft;
+    const double m = preset::N2.mass, fn = 5.0;
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.62f, 0.9f, 0.5f};                  // dive onto the ellipse
+    h[0].v = {0.f, -100.f, 0.f};
+    P.put(h);
+    Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
+              surf, fn, ft.p, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE(h[0].v[1] > 0.0);                      // reflected
+    const auto J = ft.get();
+    const double v0[3] = {0.0, -100.0, 0.0};
+    for (int d = 0; d < 3; ++d)
+        REQUIRE_THAT(J[d], WithinAbs(m * fn * (v0[d] - h[0].v[d]),
+                                     m * fn * 3.0));
+    REQUIRE(J[1] < 0.0);                           // body pushed in -y
+    // contact point: entry on (x-0.5)^2/0.09 + (y-0.5)^2/0.01 = 1, x = 0.62
+    const double yc = 0.5 + 0.1 *
+        std::sqrt(1.0 - (0.12*0.12)/(0.3*0.3));
+    const double lever[3] = {0.62 - 0.5, yc - 0.5, 0.0};
+    const double tz = lever[0]*J[1] - lever[1]*J[0];
+    REQUIRE_THAT(J[5], WithinRel(tz, 1e-4));
+    REQUIRE(J[5] != 0.0);                          // off-centre -> torque
+}
+
+TEST_CASE("coupling: two bounces in one step tally twice", "[gpu]") {
+    auto g = unit_grid();
+    g.phys_face[3] = 1;                            // y+ specular wall
+    std::array<BCKind,6> kinds{};
+    kinds[3] = BCKind::WallSpecular;
+    auto bc = bc_300();
+
+    const float cc[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    const auto surf = one_body(SurfShape::Sphere, cc, a);
+    DevBodyFt ft;
+    const double m = preset::N2.mass, fn = 1.0;
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.75f, 0.5f};
+    h[0].v = {0.f, -100.f, 0.f};
+    P.put(h);
+    // same ping-pong as the multi-bounce test: two sphere contacts
+    Ops::move(P.p, 1, 1e-2, g, bc, kinds, n2_table(),
+              surf, fn, ft.p, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    const auto J = ft.get();
+    REQUIRE_THAT(J[1], WithinRel(-400.0 * m * fn, 1e-6));
 }
