@@ -193,5 +193,6 @@ tests/         Catch2 host+GPU; MPI tests in a separate binary
 examples/      couette3d / advect3d / fourier3d / shock3d /
                sphere3d / cylinder3d / cyl_kn001_ma5 / sphere_kn001_ma5 /
                ellipse_kn001_ma5 / cylinder_couette / free_sphere /
-               sphere_stl_ma5 (STL body + cut cells) + sphere.stl
+               sphere_stl_ma5 + apollo_kn001_ma5 (STL bodies)
+               + sphere.stl / apollo_cm.stl / gen_apollo_stl.py
 ```
