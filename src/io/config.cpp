@@ -88,9 +88,11 @@ SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
 
 /// One immersed analytic surface.  YAML:
 ///   - {type: sphere|circle, center: [x,y,z], radius: r, T, alpha}
-///   - {type: ellipsoid, center, axes: [a,b,c], quaternion: [w,x,y,z], T, alpha, vel}
+///   - {type: ellipsoid, center, axes: [a,b,c], quaternion: [w,x,y,z], T, alpha}
 ///   - {type: ellipse, center, axes: [a,b], angle: deg, T, alpha}
 /// circle/ellipse are extruded along z (inv_axes2[2] = 0).
+/// Optional prescribed rigid motion: `vel` = centre-of-mass velocity [m/s]
+/// and `omega` = world-frame angular velocity [rad/s], both constant.
 AnalyticBody parse_surface(const YAML::Node& s) {
     AnalyticBody b{};
     const std::string type =
@@ -103,6 +105,8 @@ AnalyticBody parse_surface(const YAML::Node& s) {
     b.alpha = static_cast<float>(get<Real>(s, "alpha", 1.0));
     const auto v = vec3r(s["vel"], {0, 0, 0});
     for (int i = 0; i < 3; ++i) b.vel[i] = static_cast<float>(v[i]);
+    const auto w = vec3r(s["omega"], {0, 0, 0});
+    for (int i = 0; i < 3; ++i) b.omega[i] = static_cast<float>(w[i]);
     if (b.alpha < 0.f || b.alpha > 1.f)
         throw std::runtime_error("surfaces: alpha must be in [0,1]");
 

@@ -147,3 +147,65 @@ TEST_CASE("ray_entry: ellipse is z-extruded", "[surf]") {
     REQUIRE_THAT(surf::ray_entry(b, x0, d, 1e-9f),
                  WithinAbs(0.75f, 1e-6));
 }
+
+TEST_CASE("surf::at translates the centre by vel*tau", "[surf]") {
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    auto b = make_body(SurfShape::Sphere, c, a);
+    b.vel[0] = 100.f; b.vel[1] = -50.f;
+    const auto bb = surf::at(b, 2e-3f);
+    REQUIRE_THAT(bb.center[0], WithinAbs(0.7f, 1e-7));
+    REQUIRE_THAT(bb.center[1], WithinAbs(0.4f, 1e-7));
+    REQUIRE_THAT(bb.center[2], WithinAbs(0.5f, 1e-7));
+    // anchor unchanged on the source body
+    REQUIRE_THAT(b.center[0], WithinAbs(0.5f, 1e-7));
+}
+
+TEST_CASE("advance_quat: 90 deg about z maps body x to world y", "[surf]") {
+    const float c[3] = {0.f, 0.f, 0.f}, a[3] = {2.f, 1.f, 1.f};
+    auto b = make_body(SurfShape::Ellipsoid, c, a);
+    b.omega[2] = 1.f;
+    surf::advance_quat(b, 1.5707963267948966f);      // pi/2 rad about z
+    // body x-axis now points along world +y: (0,2,0) is on the surface
+    const float on[3]  = {0.f, 2.f, 0.f};
+    const float off[3] = {2.f, 0.f, 0.f};
+    REQUIRE_THAT(surf::level_set(b, on), WithinAbs(0.f, 1e-6));
+    REQUIRE(surf::level_set(b, off) > 0.f);
+}
+
+TEST_CASE("wall_velocity: vcm + omega x lever", "[surf]") {
+    const float c[3] = {0.f, 0.f, 0.f}, a[3] = {0.2f, 0.2f, 0.f};
+    auto b = make_body(SurfShape::Circle, c, a);
+    b.vel[0] = 10.f;
+    b.omega[2] = 1000.f;                             // spin about z
+    const float lever[3] = {0.2f, 0.f, 0.f};
+    float vw[3];
+    surf::wall_velocity(b, lever, vw);
+    REQUIRE_THAT(vw[0], WithinAbs(10.f, 1e-6));
+    REQUIRE_THAT(vw[1], WithinAbs(200.f, 1e-4));     // omega_z * r
+    REQUIRE_THAT(vw[2], WithinAbs(0.f, 1e-6));
+}
+
+TEST_CASE("moving entry: sphere sweeps a stationary particle", "[surf]") {
+    // kernel path: entry of the RELATIVE segment drel = seg - vel*t_rem
+    // against the body at its segment-start centre.
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    auto b = make_body(SurfShape::Sphere, c, a);
+    b.vel[1] = -500.f;                               // descending at 500 m/s
+    const float t_rem = 1e-3f;
+    const float x0[3]  = {0.5f, 0.2f, 0.5f};         // particle at rest
+    const float seg[3] = {0.f, 0.f, 0.f};
+    const float drel[3] = {seg[0]-b.vel[0]*t_rem,
+                           seg[1]-b.vel[1]*t_rem,
+                           seg[2]-b.vel[2]*t_rem};   // = (0, +0.5, 0)
+    const auto bb = surf::at(b, 0.f);
+    // |m + s*drel| = r: |0.3 - 0.5 s| = 0.2 -> s = 0.2 (entry), 1.0 (exit)
+    REQUIRE_THAT(surf::ray_entry(bb, x0, drel, 1e-9f),
+                 WithinAbs(0.2f, 1e-6));
+    // static-body path unchanged: with vel=0 drel = seg
+    b.vel[1] = 0.f;
+    const float d2[3]   = {0.f,  0.5f, 0.f};             // toward the sphere
+    const float miss[3] = {0.f, -0.5f, 0.f};             // receding from it
+    REQUIRE_THAT(surf::ray_entry(bb, x0, d2, 1e-9f),
+                 WithinAbs(0.2f, 1e-6));                 // approaches: same t
+    REQUIRE(surf::ray_entry(bb, x0, miss, 1e-9f) > 1.f); // moving away
+}

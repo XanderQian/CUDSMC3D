@@ -113,7 +113,8 @@ surfaces:
   - {type: sphere,    center: [0.5, 0.5, 0.5], radius: 0.1, T: 500, alpha: 0.7}
   - {type: ellipsoid, center: [0.2, 0.2, 0.2], axes: [0.05, 0.1, 0.02],
      quaternion: [0.7071, 0, 0, 0.7071]}
-  - {type: circle,    center: [0.8, 0.8, 0.0], radius: 0.05}
+  - {type: circle,    center: [0.8, 0.8, 0.0], radius: 0.05,
+     vel: [10, 0, 0], omega: [0, 0, 1000]}
   - {type: ellipse,   center: [0.3, 0.7, 0.0], axes: [0.1, 0.02], angle: 45}
 )yaml";
     auto r = Config::load(write_tmp(y));
@@ -132,6 +133,10 @@ surfaces:
     REQUIRE_THAT(s.body[3].quat[0], WithinAbs(0.92388f, 1e-4));
     REQUIRE_THAT(s.body[3].quat[3], WithinAbs(0.38268f, 1e-4));
     REQUIRE_THAT(s.body[1].max_axis, WithinAbs(0.1f, 1e-6));
+    // prescribed rigid motion: vel / omega on the circle body
+    REQUIRE_THAT(s.body[2].vel[0], WithinAbs(10.f, 1e-6));
+    REQUIRE_THAT(s.body[2].omega[2], WithinAbs(1000.f, 1e-3));
+    REQUIRE_THAT(s.body[0].omega[0], WithinAbs(0.f, 1e-9));   // default zero
 }
 
 TEST_CASE("config: bad surfaces are rejected", "[config]") {

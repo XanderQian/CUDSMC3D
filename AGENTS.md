@@ -87,14 +87,30 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   after the loop (missing this makes particles freeze at contacts).
 - `image_shifts` wraps bodies by +/- period on globally periodic axes so
   near-edge particles see the wrapped image.
-- Pre-pass at step start: `level < -tol` -> project to surface;
-  `|level| <= tol` + inward velocity -> immediate reflect.  Both are the
-  t=0 contacts ray_entry cannot see.
+- Prescribed rigid motion (phase A — no force/torque tally yet):
+  `center`/`quat` are the step-START anchor; `Solver::surf_` is advanced
+  once per step (`advance_bodies`: centre += vel*dt, `surf::advance_quat`,
+  wrap on globally periodic axes).  Inside `k_move` a body is evaluated at
+  `surf::at(b, tau)` for the step-local time tau; the segment entry solves
+  `ray_entry(at(b,tau), x, seg - vel*t_rem)` — the moving-boundary
+  quadratic stays exact for translation.  `contact_fixup(tau)` re-runs the
+  t=0 contact check each bounce so a moving body that engulfs the particle
+  mid-step is corrected (exclude applies only when level >= 0, SPARTA
+  semantics); `any_moving` skips this when all bodies are static.  Wall
+  model acts in the moving frame: `v_wall = vel + omega x lever` at the
+  contact instant tau_c.  Rotation changes the level set only for
+  non-axisymmetric bodies — for ellipsoid/ellipse the per-segment
+  orientation is frozen (swept-quadric solve deferred); spheres/circles
+  are rotation-invariant so omega only enters through v_wall.
+- Pre-pass (`contact_fixup(0)`): `level < -tol` -> project to surface;
+  `|level| <= tol` + inward relative velocity -> immediate reflect.  Both
+  are the t=0 contacts ray_entry cannot see.
 - init/emit cull particles born inside a body via `inside_any_body`.
 - `root_tol = geom_tol/|seg|` with `geom_tol = 1e-6 * min(dx)` — metre-
   scale positions in float need a physical, not absolute-eps, tolerance.
 - YAML: `surfaces:` sequence of {type, center, radius|axes,
-  quaternion|angle, T, alpha, vel}.
+  quaternion|angle, T, alpha, vel, omega}.  `vel` is the centre-of-mass
+  velocity [m/s], `omega` the world-frame angular velocity [rad/s].
 
 ## Layout
 

@@ -274,16 +274,14 @@ __device__ void interact_face(Particle& q, std::size_t f, BCKind kind,
     }
 }
 
-/// Maxwellian half-flux response at an arbitrary surface normal.
+/// Maxwellian half-flux response at an arbitrary surface normal, in the
+/// frame of the moving wall (`vwall` = surface velocity at the contact).
 /// diffuse (fraction alpha): resample from a wall-T Maxwellian biased into
 /// the +n hemisphere; specular (fraction 1-alpha): mirror reflection.
-__device__ void surface_response(Particle& q, const float n[3],
-                                 const AnalyticBody& b, float sig_w,
+__device__ void surface_response(Particle& q, const float n[3], float alpha,
+                                 const float vwall[3], float sig_w,
                                  Pcg& rng) {
-    const float rvx = q.v[0] - b.vel[0],
-                rvy = q.v[1] - b.vel[1],
-                rvz = q.v[2] - b.vel[2];
-    if (rng.uniform() < b.alpha) {
+    if (rng.uniform() < alpha) {
         // diffuse: tangent components ~ N(0, sigma_w), normal ~ half-flux
         float t1[3], t2[3];
         const float ax = fabsf(n[0]), ay = fabsf(n[1]), az = fabsf(n[2]);
@@ -299,10 +297,14 @@ __device__ void surface_response(Particle& q, const float n[3],
         const float vn = half_flux_speed(rng, sig_w);
         const float g1 = gauss(rng)*sig_w, g2 = gauss(rng)*sig_w;
         for (int d = 0; d < 3; ++d)
-            q.v[d] = static_cast<VReal>(b.vel[d] + vn*n[d] + g1*t1[d] +
+            q.v[d] = static_cast<VReal>(vwall[d] + vn*n[d] + g1*t1[d] +
                                         g2*t2[d]);
     } else {
-        // specular: v' = v - 2 (v.n) n  (n outward from the body surface)
+        // specular: reflect the wall-frame relative velocity about n
+        // (n outward from the body surface)
+        const float rvx = q.v[0] - vwall[0],
+                    rvy = q.v[1] - vwall[1],
+                    rvz = q.v[2] - vwall[2];
         const float vn = rvx*n[0] + rvy*n[1] + rvz*n[2];
         for (int d = 0; d < 3; ++d)
             q.v[d] = static_cast<VReal>(static_cast<float>(q.v[d]) -
@@ -338,44 +340,70 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
     const int ny = image_shifts(g, 1, ys);
     const int nz = image_shifts(g, 2, zs);
 
-    // start-position fix-up: inside a body -> project to the surface; on the
-    // surface (within tol) moving inward -> reflect immediately.  Both cases
-    // are t=0 contacts that ray_entry's root_tol would otherwise miss.
-    for (std::uint8_t b = 0; b < surf.n; ++b) {
-        for (int ix = 0; ix < nx; ++ix)
-        for (int iy = 0; iy < ny; ++iy)
-        for (int iz = 0; iz < nz; ++iz) {
-            const float xc[3] = {x[0]-xs[ix], x[1]-ys[iy], x[2]-zs[iz]};
-            const float lv = surf::level_set(surf.body[b], xc);
-            if (lv >= geom_tol) continue;             // cleanly outside
-            if (lv < -geom_tol) {                     // inside: push out
-                float sp[3];
-                surf::project_to_surface(surf.body[b], xc, sp);
-                x[0]=sp[0]+xs[ix]; x[1]=sp[1]+ys[iy]; x[2]=sp[2]+zs[iz];
-            }
-            float nrm[3]; surf::normal(surf.body[b], xc, nrm);
-            const float rv = (v[0]-surf.body[b].vel[0])*nrm[0] +
-                             (v[1]-surf.body[b].vel[1])*nrm[1] +
-                             (v[2]-surf.body[b].vel[2])*nrm[2];
-            if (rv < 0.f) {                    // moving inward -> bounce now
-                if (!seeded) { rng.seed(seed, i,
-                    0xBEEF + static_cast<std::uint64_t>(step));
-                    seeded = true; }
-                const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
-                    surf.body[b].T / static_cast<float>(
-                        gas.sp[q.species].mass));
-                surface_response(q, nrm, surf.body[b], sig_w, rng);
-                v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
-                v[2]=static_cast<float>(q.v[2]);
+    // t=0 contact fix-up at step-local time tau: inside a body -> project
+    // to the surface; on the surface (within tol) moving inward relative to
+    // the wall -> respond immediately.  Both cases are t=0 contacts that
+    // ray_entry's root_tol would otherwise miss.  Re-run at each bounce so
+    // a moving body that engulfs the particle mid-step is corrected — the
+    // body last bounced off (`exclude`) is only handled when strictly
+    // inside, matching SPARTA's fix_rigid semantics.
+    int exclude = -1;
+    auto contact_fixup = [&](float tau) {
+        for (std::uint8_t b = 0; b < surf.n; ++b) {
+            const AnalyticBody bb = surf::at(surf.body[b], tau);
+            for (int ix = 0; ix < nx; ++ix)
+            for (int iy = 0; iy < ny; ++iy)
+            for (int iz = 0; iz < nz; ++iz) {
+                const float xc[3] = {x[0]-xs[ix], x[1]-ys[iy], x[2]-zs[iz]};
+                const float lv = surf::level_set(bb, xc);
+                if (lv >= geom_tol) continue;            // cleanly outside
+                if (static_cast<int>(b) == exclude && lv >= 0.f) continue;
+                float xq[3] = {xc[0], xc[1], xc[2]};
+                if (lv < -geom_tol) {                    // inside: push out
+                    float sp[3];
+                    surf::project_to_surface(bb, xc, sp);
+                    x[0]=sp[0]+xs[ix]; x[1]=sp[1]+ys[iy]; x[2]=sp[2]+zs[iz];
+                    xq[0]=sp[0]; xq[1]=sp[1]; xq[2]=sp[2];
+                }
+                float nrm[3]; surf::normal(bb, xq, nrm);
+                const float lever[3] = {xq[0]-bb.center[0],
+                                        xq[1]-bb.center[1],
+                                        xq[2]-bb.center[2]};
+                float vwall[3]; surf::wall_velocity(surf.body[b], lever,
+                                                    vwall);
+                const float rv = (v[0]-vwall[0])*nrm[0] +
+                                 (v[1]-vwall[1])*nrm[1] +
+                                 (v[2]-vwall[2])*nrm[2];
+                if (rv < 0.f) {               // inward rel. wall -> bounce
+                    if (!seeded) { rng.seed(seed, i,
+                        0xBEEF + static_cast<std::uint64_t>(step));
+                        seeded = true; }
+                    const float sig_w = sqrtf(static_cast<float>(kBoltzmann)*
+                        surf.body[b].T / static_cast<float>(
+                            gas.sp[q.species].mass));
+                    surface_response(q, nrm, surf.body[b].alpha, vwall,
+                                     sig_w, rng);
+                    v[0]=static_cast<float>(q.v[0]);
+                    v[1]=static_cast<float>(q.v[1]);
+                    v[2]=static_cast<float>(q.v[2]);
+                }
             }
         }
-    }
+    };
+    contact_fixup(0.f);
+
+    // does any body move?  Static bodies cannot newly engulf a particle,
+    // so the per-iteration fix-up is only needed when one does.
+    bool any_moving = false;
+    for (std::uint8_t b = 0; b < surf.n; ++b)
+        if (surf::moves(surf.body[b])) { any_moving = true; break; }
 
     // bounded multi-bounce walk: faces and bodies compete by hit param.
     // Each iteration consumes seg*t_hit; whatever remains flies free.
-    int exclude = -1;
     float t_rem = dt;
     for (int iter = 0; iter < 8 && t_rem > 0.f; ++iter) {
+        const float tau = dt - t_rem;        // step-local segment start
+        if (any_moving) contact_fixup(tau);  // engulf re-check (moving only)
         const float seg[3] = {v[0]*t_rem, v[1]*t_rem, v[2]*t_rem};
 
         float    t_hit  = 2.f;
@@ -403,26 +431,47 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
         }
 
         // ---- analytic bodies over all periodic images -------------------
-        if (seg[0] != 0.f || seg[1] != 0.f || seg[2] != 0.f) {
-            const float segn2 = seg[0]*seg[0]+seg[1]*seg[1]+seg[2]*seg[2];
-            const float root_tol =
-                fmaxf(1e-12f, geom_tol / sqrtf(segn2 + 1e-30f));
+        // A stationary particle can still be hit by a moving body (drel is
+        // then -vel*t_rem), so the scan runs whenever anything moves.
+        if (any_moving || seg[0] != 0.f || seg[1] != 0.f || seg[2] != 0.f) {
             for (std::uint8_t b = 0; b < surf.n; ++b) {
                 if (static_cast<int>(b) == exclude) continue;
                 const AnalyticBody& body = surf.body[b];
+                // moving-boundary entry (Zhang et al. 2019): the centre at
+                // the segment start is c(tau); the relative displacement
+                // over the remaining segment is seg - vel*t_rem, so the
+                // entry problem stays quadratic.  Rotation only alters the
+                // level set of non-axisymmetric bodies — for them omega's
+                // sweep is added to the reach bound (orientation is frozen
+                // per segment: the rigorous swept-quadric solve is a later
+                // phase); for spheres/circles it only matters via v_wall.
+                const float drel[3] = {seg[0]-body.vel[0]*t_rem,
+                                       seg[1]-body.vel[1]*t_rem,
+                                       seg[2]-body.vel[2]*t_rem};
+                const float drel2 = drel[0]*drel[0]+drel[1]*drel[1]+
+                                    drel[2]*drel[2];
+                const float omag = sqrtf(body.omega[0]*body.omega[0] +
+                                         body.omega[1]*body.omega[1] +
+                                         body.omega[2]*body.omega[2]);
+                const float sweep = sqrtf(drel2) +
+                    omag * body.max_axis * t_rem;
+                if (sweep == 0.f) continue;
+                const float root_tol =
+                    fmaxf(1e-12f, geom_tol / sweep);
+                const AnalyticBody bb = surf::at(body, tau);
                 for (int ix = 0; ix < nx; ++ix)
                 for (int iy = 0; iy < ny; ++iy)
                 for (int iz = 0; iz < nz; ++iz) {
                     const float xc[3] = {x[0]-xs[ix], x[1]-ys[iy],
                                          x[2]-zs[iz]};
                     // cheap reject: centre further than reach + radius
-                    const float m[3] = {xc[0]-body.center[0],
-                                        xc[1]-body.center[1],
-                                        xc[2]-body.center[2]};
-                    const float reach = sqrtf(segn2) + 2.f*body.max_axis;
+                    const float m[3] = {xc[0]-bb.center[0],
+                                        xc[1]-bb.center[1],
+                                        xc[2]-bb.center[2]};
+                    const float reach = sweep + 2.f*body.max_axis;
                     if (m[0]*m[0]+m[1]*m[1]+m[2]*m[2] > reach*reach) continue;
                     const float t =
-                        surf::ray_entry(body, xc, seg, root_tol);
+                        surf::ray_entry(bb, xc, drel, root_tol);
                     if (t < t_hit) {
                         t_hit = t; h_body = b; h_face = -1;
                         h_shift[0]=xs[ix]; h_shift[1]=ys[iy];
@@ -464,17 +513,24 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
             v[2]=static_cast<float>(q.v[2]);
             exclude = -1;             // wall contact re-arms all bodies
         } else {
-            // body contact: normal at the contact point, then wall model
+            // body contact at tau_c = dt - t_rem (after the update above):
+            // centre/normal/lever are evaluated on the body state at the
+            // impact instant, and the wall model acts in the moving frame.
+            const AnalyticBody& body = surf.body[h_body];
+            const AnalyticBody bb = surf::at(body, dt - t_rem);
             const float xc[3] = {x[0]-h_shift[0], x[1]-h_shift[1],
                                  x[2]-h_shift[2]};
             float nrm[3];
-            surf::normal(surf.body[h_body], xc, nrm);
+            surf::normal(bb, xc, nrm);
+            const float lever[3] = {xc[0]-bb.center[0],
+                                    xc[1]-bb.center[1],
+                                    xc[2]-bb.center[2]};
+            float vwall[3]; surf::wall_velocity(body, lever, vwall);
             if (!seeded) { rng.seed(seed, i, 0xBEEF +
                 static_cast<std::uint64_t>(step)); seeded = true; }
             const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
-                surf.body[h_body].T /
-                static_cast<float>(gas.sp[q.species].mass));
-            surface_response(q, nrm, surf.body[h_body], sig_w, rng);
+                body.T / static_cast<float>(gas.sp[q.species].mass));
+            surface_response(q, nrm, body.alpha, vwall, sig_w, rng);
             v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
             v[2]=static_cast<float>(q.v[2]);
             exclude = h_body;

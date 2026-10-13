@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <format>
@@ -64,6 +65,7 @@ public:
            const std::array<int,3>& coords,
            Ex& exch, cudaStream_t stream)
         : cfg_(cfg), mpi_(mpi), cart_(cart), ex_(exch), s_(stream) {
+        surf_ = cfg.surf;
         build_grid(dims, coords);
         allocate();
         init_particles();
@@ -88,7 +90,7 @@ public:
             lap_t_ = clk::now();
             emit_inlets();                    lap(0);
             Ops::move(cur_, n_, c.dt, g_, bc_params_, kinds_,
-                      c.gas, c.surf, c.seed, step_, s_);  lap(1);
+                      c.gas, surf_, c.seed, step_, s_);   lap(1);
             migrate();                        lap(2);
             Ops::sort_by_cell(cur_, alt_, n_, g_, sc_, s_);
             std::swap(cur_, alt_);            lap(3);
@@ -102,6 +104,7 @@ public:
             lap(5);
             if (step_ % c.diag_every == 0)    diagnostics();
             if (step_ % c.output_every == 0)  write_output();
+            advance_bodies();
         }
         // final output if the cadence missed the last step
         if (c.steps % c.output_every != 0) write_output();
@@ -243,11 +246,35 @@ private:
             n_ = cap_;
         }
         DeviceOps<Coll>::init(cur_, n_, cfg_.ppc, g_, cfg_.gas, cfg_.t0,
-                              cfg_.v0, cfg_.surf, cfg_.seed, s_);
+                              cfg_.v0, surf_, cfg_.seed, s_);
         cudaStreamSynchronize(s_);
     }
 
     // ------------------------------------------------------------ pipeline --
+    /// Prescribed rigid drift: advance each body's step-start anchor by one
+    /// timestep (centre += vel*dt, orientation by omega), then wrap the
+    /// centre on fully-periodic axes so periodic images stay consistent.
+    /// Called once per step AFTER move/collide — the body state at the end
+    /// of a step is what the next step starts from.
+    void advance_bodies() {
+        const float dt = static_cast<float>(cfg_.dt);
+        for (std::uint8_t b = 0; b < surf_.n; ++b) {
+            AnalyticBody& bd = surf_.body[b];
+            if (!surf::moves(bd)) continue;
+            for (int d = 0; d < 3; ++d) bd.center[d] += bd.vel[d] * dt;
+            surf::advance_quat(bd, dt);
+            for (int a = 0; a < 3; ++a) {
+                if (cfg_.bc_kind[2*a] != BCKind::Periodic ||
+                    cfg_.bc_kind[2*a+1] != BCKind::Periodic) continue;
+                const float lo = static_cast<float>(cfg_.lo[a]);
+                const float L  = static_cast<float>(cfg_.hi[a] - cfg_.lo[a]);
+                float c = bd.center[a] - lo;
+                c -= std::floor(c / L) * L;          // wrap into [lo, lo+L)
+                bd.center[a] = lo + c;
+            }
+        }
+    }
+
     void emit_inlets() {
         using Ops = DeviceOps<Coll>;
         const auto& gas = cfg_.gas;
@@ -274,7 +301,7 @@ private:
         cudaMemcpyAsync(sc_.emit_off, off, 6 * sizeof(Index),
                         cudaMemcpyHostToDevice, s_);
         Ops::emit(cur_, n_, total, sc_.emit_cnt, sc_.emit_off, g_,
-                  bc_params_, gas, cfg_.surf, cfg_.dt, cfg_.seed, step_, s_);
+                  bc_params_, gas, surf_, cfg_.dt, cfg_.seed, step_, s_);
         n_ += total;
     }
 
@@ -398,6 +425,7 @@ private:
     std::array<BCKind,6>   kinds_{};
     BCParams    bc_params_{};
     Real        emit_frac_[6] = {};
+    SurfTable   surf_{};     ///< body state; center/quat = step-start anchor
 
     std::unique_ptr<Arena> arena_;
     Particle*   p_[2] = {nullptr, nullptr};

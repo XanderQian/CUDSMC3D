@@ -1,0 +1,45 @@
+# Rotating cylinder in still gas (prescribed rigid motion, phase A).
+# A z-extruded circle spins about z at omega = 1e5 rad/s -> wall speed
+# omega*R = 300 m/s.  Diffuse reflection off the moving wall injects
+# tangential momentum: a Couette-like swirl develops between the cylinder
+# and the outer diffuse walls.  Checks the v_wall = vcm + omega x lever
+# path end to end.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.02, 0.02, 0.004]
+  cells: [100, 100, 10]
+
+surfaces:
+  - type: circle                # cylinder along z, spinning
+    center: [0.01, 0.01, 0.0]
+    radius: 0.003
+    T: 300.0
+    alpha: 1.0                  # diffuse wall carries the rotation
+    omega: [0.0, 0.0, 1.0e5]    # world-frame angular velocity [rad/s]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e22
+  v0: [0.0, 0.0, 0.0]           # still gas
+
+boundaries:
+  x-: {type: wall_diffuse, T: 300.0, alpha: 1.0}
+  x+: {type: wall_diffuse, T: 300.0, alpha: 1.0}
+  y-: {type: wall_diffuse, T: 300.0, alpha: 1.0}
+  y+: {type: wall_diffuse, T: 300.0, alpha: 1.0}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 3000
+  dt: 4.0e-8
+  ppc: 20
+  sample_every: 5
+  diag_every: 500
+  output_every: 1500
+  seed: 20261103
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/cylinder_couette

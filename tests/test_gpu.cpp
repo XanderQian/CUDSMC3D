@@ -534,3 +534,125 @@ TEST_CASE("move: multi-bounce sphere -> wall -> sphere bound", "[gpu]") {
     REQUIRE_THAT(h[0].x[1], WithinAbs(0.95, 1e-4));
     REQUIRE_THAT(h[0].v[1], WithinAbs(-100.0, 1e-3));
 }
+
+TEST_CASE("move: moving sphere sweeps a stationary particle", "[gpu]") {
+    const auto g = unit_grid();
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    auto surf = one_body(SurfShape::Sphere, c, a);
+    surf.body[0].vel[1] = -500.f;                    // descending at 500 m/s
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.2f, 0.5f};                     // outside, at rest
+    h[0].v = {0.f, 0.f, 0.f};
+    h[0].flag = 0;
+    P.put(h);
+    // dt = 3e-4: south pole (y=0.3) descends 0.15; it reaches the particle
+    // at tau = (0.3-0.2)/500 = 2e-4 (s = 2/3).  Specular off a wall moving
+    // at -500 gives v' = 2*vcm - v = -1000; the remaining 1e-4 s carries it
+    // -0.1 -> y = 0.1.
+    Ops::move(P.p, 1, 3e-4, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE(h[0].flag == 0);
+    REQUIRE_THAT(h[0].v[1], WithinAbs(-1000.0, 1.0));
+    REQUIRE_THAT(h[0].x[1], WithinAbs(0.1, 1e-3));
+}
+
+TEST_CASE("move: engulfed particle is pushed out, no kick when wall recedes",
+          "[gpu]") {
+    const auto g = unit_grid();
+    const float c[3] = {0.32f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    auto surf = one_body(SurfShape::Sphere, c, a);
+    surf.body[0].vel[0] = -400.f;                    // receding in -x
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.5f, 0.5f};                     // inside (0.18 < r)
+    h[0].v = {0.f, 0.f, 0.f};
+    h[0].flag = 0;
+    P.put(h);
+    // radial push-out to the +x surface point 0.32+0.2 = 0.52; the wall
+    // recedes so the relative velocity is outward -> push only, no kick.
+    Ops::move(P.p, 1, 1e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE(h[0].flag == 0);
+    REQUIRE_THAT(h[0].x[0], WithinAbs(0.52, 1e-4));
+    REQUIRE_THAT(h[0].v[0], WithinAbs(0.0, 1e-3));
+}
+
+TEST_CASE("move: on-surface contact with an advancing wall kicks to 2*vcm",
+          "[gpu]") {
+    const auto g = unit_grid();
+    const float c[3] = {0.3f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
+    auto surf = one_body(SurfShape::Sphere, c, a);
+    surf.body[0].vel[0] = 400.f;                     // advancing in +x
+
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.5f, 0.5f, 0.5f};                     // on the +x pole at t=0
+    h[0].v = {0.f, 0.f, 0.f};
+    h[0].flag = 0;
+    P.put(h);
+    // t=0 contact handled in the fix-up: v' = 2*vcm = 800; dt=5e-4 -> +0.4
+    Ops::move(P.p, 1, 5e-4, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE(h[0].flag == 0);
+    REQUIRE_THAT(h[0].v[0], WithinAbs(800.0, 1.0));
+    REQUIRE_THAT(h[0].x[0], WithinAbs(0.9, 1e-3));
+}
+
+TEST_CASE("move: spinning cylinder — specular keeps tangential, "
+          "diffuse picks up omega x r", "[gpu]") {
+    const auto g = unit_grid();
+    const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.f};
+    auto surf = one_body(SurfShape::Circle, c, a);
+    surf.body[0].omega[2] = 1000.f;                  // spin about z: |vwall|=200
+
+    // specular (alpha=0): tangential relative component is preserved, so
+    // the reflected particle does NOT pick up the wall's rotation.
+    DevParticles P(4);
+    std::vector<Particle> h(1);
+    h[0].x = {0.75f, 0.5f, 0.5f};                    // 0.05 out from the pole
+    h[0].v = {-100.f, 0.f, 0.f};
+    h[0].flag = 0;
+    P.put(h);
+    // travel 0.1: contact at x=0.7 (s=0.5); vwall=(0,200,0) is purely
+    // tangential — specular flips only the normal component:
+    // v' = (100, 0, 0), then flies +0.05 -> x = 0.75.
+    Ops::move(P.p, 1, 1e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    REQUIRE_THAT(h[0].v[0], WithinAbs(100.0, 1e-2));
+    REQUIRE_THAT(h[0].v[1], WithinAbs(0.0, 1e-2));
+    REQUIRE_THAT(h[0].x[0], WithinAbs(0.75, 1e-3));
+
+    // diffuse (alpha=1): post-hit velocity ~ wall frame Maxwellian —
+    // ensemble mean tangential component = omega x r = (0, 200, 0).
+    surf.body[0].alpha = 1.f;
+    constexpr Index N = 8192;
+    DevParticles Q(N);
+    std::vector<Particle> hh(N);
+    for (auto& q : hh) {
+        q.x = {0.71f, 0.5f, 0.5f};
+        q.v = {-100.f, 0.f, 0.f};
+        q.flag = 0;
+    }
+    Q.put(hh);
+    Ops::move(Q.p, N, 1e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    hh = Q.get(N);
+    double mvx = 0, mvy = 0;
+    for (const auto& q : hh) { mvx += q.v[0]; mvy += q.v[1]; }
+    mvx /= N; mvy /= N;
+    // sigma_w ~ 298 m/s -> ensemble error ~3.3; keep generous bounds
+    REQUIRE(mvy > 170.0); REQUIRE(mvy < 230.0);      // ~ omega*r = 200
+    REQUIRE(mvx > 300.0); REQUIRE(mvx < 450.0);      // ~ sigma*sqrt(pi/2)
+}

@@ -7,8 +7,8 @@
 //   ellipsoid : a = (a,b,c) + optional quaternion
 //   circle    : a = (r,r,inf) — extruded along z (2-D geometry in a 3-D run)
 //   ellipse   : a = (a,b,inf) + rotation about z (`angle`)
-// (port of sparta_V2.0 fix_rigid/rigid_ellipsoid analytic-body machinery,
-//  static bodies only — no motion, no force tally yet)
+// (port of sparta_V2.0 fix_rigid/rigid_ellipsoid analytic-body machinery —
+//  prescribed rigid motion: vel/omega are constant per step, no force tally)
 //
 // A particle's timestep is a segment walk: find the earliest surface hit in
 // (root_tol, 1], move to the contact point, apply the wall model, continue
@@ -16,6 +16,14 @@
 // root_tol rejects t~0 self-rehits — together they prevent micro-bounce
 // loops.  Particles starting a step inside a body are pushed to the
 // surface (reflecting v only when it points inward).
+//
+// Moving bodies: `center`/`quat` are the step-START anchor; a body is
+// evaluated at surf::at(b, tau) with tau in [0, dt].  Translation is exact
+// (the entry problem stays quadratic in the relative frame); rotation is
+// advanced by a constant world-frame omega but the level set of a rotating
+// non-axisymmetric body is only correct when the step is short — for
+// spheres/circles rotation is irrelevant to the level set and omega only
+// enters through the wall velocity v_wall = vel + omega x lever.
 #pragma once
 
 #include <array>
@@ -29,14 +37,18 @@ namespace dsmc {
 /// uses the unified quadric form (extruded axis has inv_axes2 = 0).
 enum class SurfShape : std::uint8_t { Sphere, Ellipsoid, Circle, Ellipse };
 
-/// One static analytic wall.  Passed to kernels inside SurfTable (by value).
+/// One analytic wall, possibly in prescribed rigid motion.  Passed to
+/// kernels inside SurfTable (by value).  `center`/`quat` anchor the body at
+/// the step start; `vel` is the centre-of-mass velocity and `omega` the
+/// world-frame angular velocity (both constant within a step).
 struct AnalyticBody {
-    float center[3];      ///< world-space centre c
+    float center[3];      ///< world-space centre c at the step start (xcm)
     float inv_axes2[3];   ///< 1/a_i^2 per principal axis (0 = extruded)
     float quat[4];        ///< unit quaternion (w,x,y,z), identity = {1,0,0,0}
     float T;              ///< surface temperature [K]
     float alpha;          ///< diffuse accommodation in [0,1]
-    float vel[3];         ///< wall velocity (static bodies -> {0,0,0})
+    float vel[3];         ///< centre-of-mass velocity vcm [m/s]
+    float omega[3];       ///< world-frame angular velocity [rad/s]
     float max_axis;       ///< max(a_i) — bounding radius, AABB reject
     std::uint8_t shape;   ///< SurfShape
     std::uint8_t pad[3];
@@ -153,6 +165,60 @@ DSMC_HD inline float ray_entry(const AnalyticBody& b, const float x0[3],
     const float sq = sqrtf(disc);
     const float t = (-B - sq) / (2.f * A);     // entry = smaller root
     return (t > root_tol && t <= 1.f) ? t : kNoHit;
+}
+
+// ------------------------------------------------------ rigid kinematics --
+
+/// Advance the orientation by a constant world-frame angular velocity over
+/// `dt` seconds: quat <- q_omega x quat with q_omega = exp(omega*dt/2).
+/// Exact for constant omega; for spheres/circles the level set is
+/// rotation-invariant so this only affects the (unused) frame.
+DSMC_HD inline void advance_quat(AnalyticBody& b, float dt) {
+    const float w2 = b.omega[0]*b.omega[0] + b.omega[1]*b.omega[1] +
+                     b.omega[2]*b.omega[2];
+    if (w2 <= 0.f) return;
+    const float wmag = sqrtf(w2);
+    const float ha = 0.5f * wmag * dt;
+    const float s  = sinf(ha) / wmag;
+    const float qw[4] = {cosf(ha), s*b.omega[0], s*b.omega[1], s*b.omega[2]};
+    const float q[4]  = {b.quat[0], b.quat[1], b.quat[2], b.quat[3]};
+    // Hamilton product q_omega x q
+    b.quat[0] = qw[0]*q[0] - qw[1]*q[1] - qw[2]*q[2] - qw[3]*q[3];
+    b.quat[1] = qw[0]*q[1] + qw[1]*q[0] + qw[2]*q[3] - qw[3]*q[2];
+    b.quat[2] = qw[0]*q[2] - qw[1]*q[3] + qw[2]*q[0] + qw[3]*q[1];
+    b.quat[3] = qw[0]*q[3] + qw[1]*q[2] - qw[2]*q[1] + qw[3]*q[0];
+    const float n = 1.f / sqrtf(b.quat[0]*b.quat[0] + b.quat[1]*b.quat[1] +
+                                b.quat[2]*b.quat[2] + b.quat[3]*b.quat[3]);
+    for (int i = 0; i < 4; ++i) b.quat[i] *= n;
+}
+
+/// The body state at step-local time `tau` [s] since the step-start anchor:
+/// centre advected by vel, orientation rotated by omega.  Translation is
+/// exact; for a rotating non-axisymmetric body the orientation at tau is
+/// correct but the segment-entry problem is still solved against the
+/// state at the segment start (per-segment frozen orientation — the
+/// rigorous swept-quadric solve is a later-phase feature).
+DSMC_HD inline AnalyticBody at(const AnalyticBody& b, float tau) {
+    AnalyticBody r = b;
+    for (int i = 0; i < 3; ++i) r.center[i] += b.vel[i] * tau;
+    advance_quat(r, tau);
+    return r;
+}
+
+/// Wall velocity at a contact point: v_wall = vcm + omega x lever,
+/// where lever is the contact point relative to the centre.
+DSMC_HD inline void wall_velocity(const AnalyticBody& b, const float lever[3],
+                                  float vw[3]) {
+    vw[0] = b.vel[0] + b.omega[1]*lever[2] - b.omega[2]*lever[1];
+    vw[1] = b.vel[1] + b.omega[2]*lever[0] - b.omega[0]*lever[2];
+    vw[2] = b.vel[2] + b.omega[0]*lever[1] - b.omega[1]*lever[0];
+}
+
+/// True when the body moves within a step (used to decide whether the
+/// per-iteration engulf fix-up and the moving-frame entry are needed).
+DSMC_HD inline bool moves(const AnalyticBody& b) {
+    return b.vel[0] != 0.f || b.vel[1] != 0.f || b.vel[2] != 0.f ||
+           b.omega[0] != 0.f || b.omega[1] != 0.f || b.omega[2] != 0.f;
 }
 
 } // namespace surf
