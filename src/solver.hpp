@@ -67,8 +67,11 @@ public:
         : cfg_(cfg), mpi_(mpi), cart_(cart), ex_(exch), s_(stream) {
         surf_ = cfg.surf;
         build_grid(dims, coords);
+        upload_stl();            // device copies + pointer patch into surf_
         allocate();
         init_particles();
+        using Ops = DeviceOps<Coll>;
+        Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
     }
     Solver(const Solver&) = delete;
     Solver& operator=(const Solver&) = delete;
@@ -109,6 +112,12 @@ public:
             if (step_ % c.diag_every == 0)    diagnostics();
             if (step_ % c.output_every == 0)  write_output();
             advance_bodies();
+            // cut-cell volumes follow any body that actually moved
+            for (std::uint8_t b = 0; b < surf_.n; ++b)
+                if (surf::moves(surf_.body[b])) {
+                    Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
+                    break;
+                }
         }
         // final output if the cadence missed the last step
         if (c.steps % c.output_every != 0) write_output();
@@ -116,6 +125,44 @@ public:
 
 private:
     // -------------------------------------------------------------- setup --
+
+    /// Upload every Stl body's mesh arrays to the device and patch the
+    /// device pointers into surf_.body[b] (the table is passed to kernels
+    /// by value, so the pointers must already be device-side).  Called
+    /// once — STL fields are immutable even for moving bodies (the rigid
+    /// transform lives in to_local).
+    void upload_stl() {
+        for (std::uint8_t b = 0; b < surf_.n; ++b) {
+            AnalyticBody& bd = surf_.body[b];
+            if (static_cast<SurfShape>(bd.shape) != SurfShape::Stl) continue;
+            const surf::StlMesh& m = cfg_.stl[bd.mesh];
+            StlDevice d;
+            const std::size_t noff = m.vox_off.size() * sizeof(int);
+            const std::size_t ntr  = m.vox_tris.size() * sizeof(int);
+            cudaMalloc(reinterpret_cast<void**>(&d.sdf),
+                       m.sdf.size() * sizeof(float));
+            cudaMemcpy(d.sdf, m.sdf.data(),
+                       m.sdf.size() * sizeof(float),
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.vox_off), noff);
+            cudaMemcpy(d.vox_off, m.vox_off.data(), noff,
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.vox_tris), ntr);
+            cudaMemcpy(d.vox_tris, m.vox_tris.data(), ntr,
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.tris),
+                       m.tris.size() * sizeof(float));
+            cudaMemcpy(d.tris, m.tris.data(),
+                       m.tris.size() * sizeof(float),
+                       cudaMemcpyHostToDevice);
+            bd.sdf      = d.sdf;
+            bd.vox_off  = d.vox_off;
+            bd.vox_tris = d.vox_tris;
+            bd.tris     = d.tris;
+            stl_dev_.push_back(std::move(d));
+        }
+    }
+
     void build_grid(const std::array<int,3>& dims,
                     const std::array<int,3>& coords) {
         const auto& c = cfg_;
@@ -175,7 +222,7 @@ private:
 
         const std::size_t cell_bytes =
             g_.n_cells * (sizeof(CellAccum) + sizeof(Index) * 2
-                          + sizeof(Real) * kFieldCount);
+                          + sizeof(Real) * kFieldCount + sizeof(float));
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
         budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
 
@@ -223,6 +270,7 @@ private:
         sc_.accum     = arena_->carve<CellAccum>(g_.n_cells);
         sc_.d_diag    = arena_->carve<double>(8);
         sc_.body_ft   = arena_->carve<double>(6 * kMaxBodies);
+        sc_.flow_frac = arena_->carve<float>(g_.n_cells);
         fields_dev_   = arena_->carve<Real>(kFieldCount * g_.n_cells);
         sc_.cub_temp_bytes = cub_bytes;
         sc_.cub_temp = arena_->carve_bytes(cub_bytes + 256);
@@ -455,7 +503,7 @@ private:
         using Ops = DeviceOps<Coll>;
         if (nsamp_ == 0) nsamp_ = 1;
         Ops::macro(sc_.accum, fields_dev_, g_.n_cells, fn_, g_.cell_vol,
-                   cfg_.gas, nsamp_, s_);
+                   cfg_.gas, nsamp_, sc_.flow_frac, s_);
         nsamp_ = 0;
         cudaStreamSynchronize(s_);
 
@@ -501,7 +549,27 @@ private:
     std::array<BCKind,6>   kinds_{};
     BCParams    bc_params_{};
     Real        emit_frac_[6] = {};
+    /// Owning device copies of an Stl body's mesh/SDF/CSR arrays.
+    struct StlDevice {
+        float* sdf = nullptr;
+        int*   vox_off = nullptr;
+        int*   vox_tris = nullptr;
+        float* tris = nullptr;
+        StlDevice() = default;
+        StlDevice(const StlDevice&) = delete;
+        StlDevice& operator=(const StlDevice&) = delete;
+        StlDevice(StlDevice&& o) noexcept
+            : sdf(o.sdf), vox_off(o.vox_off), vox_tris(o.vox_tris),
+              tris(o.tris) {
+            o.sdf = o.tris = nullptr;
+            o.vox_off = o.vox_tris = nullptr;
+        }
+        ~StlDevice() { cudaFree(sdf); cudaFree(vox_off);
+                       cudaFree(vox_tris); cudaFree(tris); }
+    };
+
     SurfTable   surf_{};     ///< body state; center/quat = step-start anchor
+    std::vector<StlDevice> stl_dev_;   ///< Stl mesh device arrays
 
     std::unique_ptr<Arena> arena_;
     Particle*   p_[2] = {nullptr, nullptr};

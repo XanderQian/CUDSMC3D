@@ -148,6 +148,31 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   sqrt(eA*eB)) and `friction` beta in [0,1] (default 0.3, pair uses
   min).  All contact math is deterministic host code, so the replicated
   body state stays consistent across ranks without communication.
+- STL surfaces (`type: stl`, `surf/stl_mesh.hpp`): route C — the SDF
+  decides inside/outside everywhere (level_set/normal/project/volume),
+  while particle-surface hits use the exact triangle lists.
+  `build_sdf(load_stl(file), sdf_dx)` makes a node-centred SDF on the
+  body-local AABB (1-voxel pad) + per-voxel CSR triangle lists; sign is
+  +x ray parity with edge/vertex-hit detection and deterministic jitter
+  retries (a ray through a shared edge counts 2 and flips the sign —
+  always jitter, always scan a 3x3 slab of voxel rows since the jittered
+  ray drifts).  `sdf_at` trilerps inside the box and returns the
+  clamped-point value + gap distance outside so gradients stay outward.
+  `ray_entry_stl` clips the segment to the SDF box, walks voxels with a
+  3D DDA testing `tri_hit` (Moller-Trumbore), then falls back to SDF
+  sign-change bisection.  The solver uploads the four arrays once
+  (`upload_stl`) and patches device pointers into `surf_.body[b]` —
+  `mesh` indexes `Config::stl`.  Free stl bodies need explicit
+  `inertia`; `sdf_dx` defaults to the gas cell size.
+- Cut-cell flow volume (`sc_.flow_frac`, `k_flow_frac`): 3x3x3 sub-point
+  sampling per gas cell against every body's level set; recomputed after
+  any body move.  `k_collide` uses `inv_vol / flow_frac` (skips ff=0
+  cells), `k_macro` divides by `vol * flow_frac` — cut cells with a
+  handful of particles show noisy density spikes at the surface; that's
+  expected (the volume really is tiny), not a bug.  When adding a new
+  per-cell device buffer also add its bytes to `cell_bytes` in
+  `allocate()` — the arena budget undercounts otherwise and `carve`
+  throws std::bad_alloc at larger grids.
 
 ## Layout
 
@@ -158,7 +183,8 @@ src/particle/  particle.hpp (AoS Particle POD), flags
 src/gas/       species.hpp (SpeciesTable + presets), collision.hpp
                (VHS/VSS x Mono/LB policy product), ntc
 src/bc/        boundary.hpp (BCKind, BCParams, face_axis/side)
-src/surf/      analytic_body.hpp (quadric bodies, SurfTable, surf::*)
+src/surf/      analytic_body.hpp (quadric+stl bodies, SurfTable, surf::*)
+               stl_mesh.hpp (STL parse, SDF builder, host only)
 src/device/    kernels.cu + device_ops.cuh (DeviceOps<Coll> facade)
 src/parallel/  mpi_env, nccl_comm, route_table, exchange (hybrid)
 src/io/        config (yaml), hdf5_writer, xdmf
@@ -166,5 +192,6 @@ src/solver.hpp src/main.cpp
 tests/         Catch2 host+GPU; MPI tests in a separate binary
 examples/      couette3d / advect3d / fourier3d / shock3d /
                sphere3d / cylinder3d / cyl_kn001_ma5 / sphere_kn001_ma5 /
-               ellipse_kn001_ma5 / cylinder_couette / free_sphere
+               ellipse_kn001_ma5 / cylinder_couette / free_sphere /
+               sphere_stl_ma5 (STL body + cut cells) + sphere.stl
 ```

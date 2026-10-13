@@ -98,7 +98,7 @@ SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
 /// `inertia` (scalar or [I0,I1,I2]) gives principal moments; when omitted
 /// a uniform-solid default is derived from the axes.  `free_trans` and
 /// `free_rot` are 0/1 masks gating each DOF (default all free).
-AnalyticBody parse_surface(const YAML::Node& s) {
+AnalyticBody parse_surface(const YAML::Node& s, Config& c, Real min_dx) {
     AnalyticBody b{};
     const std::string type =
         s["type"] ? s["type"].as<std::string>() : "";
@@ -171,9 +171,43 @@ AnalyticBody parse_surface(const YAML::Node& s) {
             b.quat[0] = std::cos(0.5f * th);
             b.quat[3] = std::sin(0.5f * th);
         }
+    } else if (type == "stl") {
+        const std::string file =
+            s["file"] ? s["file"].as<std::string>() : "";
+        if (file.empty())
+            throw std::runtime_error("surfaces: stl needs 'file'");
+        const float scale =
+            static_cast<float>(get<Real>(s, "scale", 1.0));
+        const float sdx =
+            static_cast<float>(get<Real>(s, "sdf_dx", min_dx));
+        c.stl.push_back(surf::build_sdf(surf::load_stl(file, scale), sdx));
+        const surf::StlMesh& m = c.stl.back();
+        b.shape = static_cast<std::uint8_t>(SurfShape::Stl);
+        b.mesh  = static_cast<std::uint8_t>(c.stl.size() - 1);
+        b.max_axis = m.max_axis;
+        b.ntris = m.ntris;
+        for (int i = 0; i < 3; ++i) {
+            b.sdf_n[i]  = m.n[i];
+            b.sdf_lo[i] = m.lo[i];
+        }
+        b.sdf_dx = m.dx;
+        if (const auto q = s["quaternion"]) {   // same convention as quadrics
+            for (int i = 0; i < 4 && i < static_cast<int>(q.size()); ++i)
+                b.quat[i] = q[i].as<float>();
+            const float nq = std::sqrt(b.quat[0]*b.quat[0] +
+                b.quat[1]*b.quat[1] + b.quat[2]*b.quat[2] + b.quat[3]*b.quat[3]);
+            if (nq <= 0.f)
+                throw std::runtime_error("surfaces: zero quaternion");
+            for (int i = 0; i < 4; ++i) b.quat[i] /= nq;
+        } else if (s["angle"]) {
+            const float th = get<Real>(s, "angle", 0.0) *
+                             0.017453292519943295f;
+            b.quat[0] = std::cos(0.5f * th);
+            b.quat[3] = std::sin(0.5f * th);
+        }
     } else {
         throw std::runtime_error("surfaces: unknown type '" + type +
-                                 "' (sphere|ellipsoid|circle|ellipse)");
+                                 "' (sphere|ellipsoid|circle|ellipse|stl)");
     }
 
     // ---- free rigid-body dynamics (two-way gas coupling) ----
@@ -192,6 +226,10 @@ AnalyticBody parse_surface(const YAML::Node& s) {
                 for (int i = 0; i < 3; ++i) b.inertia[i] = Is;
             }
         } else {   // uniform-solid defaults in principal axes
+            if (type == "stl")
+                throw std::runtime_error(
+                    "surfaces: free stl body needs an explicit 'inertia' "
+                    "(no analytic default for arbitrary meshes)");
             const Real a = pax[0], c = pax[1];
             if (type == "sphere") {
                 const float I0 = static_cast<float>(0.4 * m * a * a);
@@ -328,7 +366,11 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
                 if (c.surf.n >= kMaxBodies)
                     return std::unexpected("surfaces: too many bodies (max "
                                            + std::to_string(kMaxBodies) + ")");
-                c.surf.body[c.surf.n] = parse_surface(item);
+                const Real min_dx = std::min({
+                    (c.hi[0]-c.lo[0]) / c.cells[0],
+                    (c.hi[1]-c.lo[1]) / c.cells[1],
+                    (c.hi[2]-c.lo[2]) / c.cells[2]});
+                c.surf.body[c.surf.n] = parse_surface(item, c, min_dx);
                 ++c.surf.n;
             }
         }

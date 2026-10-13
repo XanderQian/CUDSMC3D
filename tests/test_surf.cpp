@@ -9,6 +9,7 @@
 
 #include "core/types.hpp"
 #include "surf/analytic_body.hpp"
+#include "surf/stl_mesh.hpp"
 
 using namespace dsmc;
 using Catch::Matchers::WithinAbs;
@@ -371,4 +372,126 @@ TEST_CASE("contacts: circle ignores z walls (extruded)", "[surf]") {
     float n[3], depth, xc[3];
     CHECK_FALSE(surf::contact_wall(b, 4, 0.f, 1.f, n, depth, xc)); // z-lo
     CHECK(surf::contact_wall(b, 0, 0.f, 1.f, n, depth, xc));       // x-lo
+}
+
+// ---------------------------------------------------------------- stl --
+
+namespace {
+
+/// Cube [-0.5, 0.5]^3 as a 12-triangle soup.  Winding is irrelevant (the
+/// sign comes from +x ray parity, normals from the SDF gradient).
+std::vector<float> cube_tris() {
+    const float a = -0.5f, b = 0.5f;
+    return {
+        // x+ face
+        b,a,a, b,b,a, b,b,b,   b,a,a, b,b,b, b,a,b,
+        // x- face
+        a,a,a, a,b,b, a,b,a,   a,a,a, a,a,b, a,b,b,
+        // y+ face
+        a,b,a, a,b,b, b,b,b,   a,b,a, b,b,b, b,b,a,
+        // y- face
+        a,a,a, b,a,a, b,a,b,   a,a,a, b,a,b, a,a,b,
+        // z+ face
+        a,a,b, b,a,b, b,b,b,   a,a,b, b,b,b, a,b,b,
+        // z- face
+        a,a,a, a,b,a, b,b,a,   a,a,a, b,b,a, b,a,a,
+    };
+}
+
+/// Wire an AnalyticBody to host-side StlMesh arrays (DSMC_HD functions run
+/// identically on host; the solver patches device pointers instead).
+AnalyticBody stl_body(const surf::StlMesh& m, const float c[3]) {
+    AnalyticBody b{};
+    b.shape = static_cast<std::uint8_t>(SurfShape::Stl);
+    for (int i = 0; i < 3; ++i) {
+        b.center[i] = c[i];
+        b.sdf_n[i]  = m.n[i];
+        b.sdf_lo[i] = m.lo[i];
+    }
+    b.sdf_dx   = m.dx;
+    b.sdf      = m.sdf.data();
+    b.vox_off  = m.vox_off.data();
+    b.vox_tris = m.vox_tris.data();
+    b.tris     = m.tris.data();
+    b.ntris    = m.ntris;
+    b.max_axis = m.max_axis;
+    b.quat[0]  = 1.f;
+    b.T = 300.f; b.alpha = 0.f;
+    return b;
+}
+
+} // namespace
+
+TEST_CASE("stl: cube SDF node distances and parity sign", "[surf][stl]") {
+    // dx=0.25 on a unit cube -> nodes at -0.75..0.75 step 0.25 (7 per axis)
+    const auto m = surf::build_sdf(cube_tris(), 0.25f);
+    REQUIRE(m.ntris == 12);
+    CHECK(m.n[0] == 7);
+    CHECK_THAT(m.lo[0], WithinAbs(-0.75f, 1e-6f));
+    const float cin[3] = {0.f, 0.f, 0.f};
+    const float face[3] = {0.5f, 0.f, 0.f};
+    const float out[3] = {0.6f, 0.f, 0.f};
+    const float corner[3] = {-0.75f, -0.75f, -0.75f};
+    CHECK_THAT(m.level(cin),    WithinAbs(-0.5f, 1e-6f));       // inside
+    CHECK_THAT(m.level(face),   WithinAbs(0.f, 1e-5f));         // on face
+    CHECK_THAT(m.level(out),    WithinAbs(0.1f, 0.02f));        // outside
+    CHECK_THAT(m.level(corner), WithinAbs(std::sqrt(3.f)*0.25f, 0.02f));
+    CHECK(m.vox_off.back() > 0);                 // CSR lists non-empty
+}
+
+TEST_CASE("stl: level_set + normal dispatch on cube", "[surf][stl]") {
+    const auto m = surf::build_sdf(cube_tris(), 0.25f);
+    const float c[3] = {0.f, 0.f, 0.f};
+    const auto b = stl_body(m, c);
+
+    const float pin[3]  = {0.f, 0.f, 0.f};
+    const float pout[3] = {0.9f, 0.f, 0.f};      // beyond the SDF box
+    CHECK(surf::level_set(b, pin) < 0.f);
+    CHECK(surf::level_set(b, pout) > 0.f);
+
+    // inside, near +x face -> outward normal +x
+    const float nearx[3] = {0.4f, 0.f, 0.f};
+    float n[3]; surf::normal(b, nearx, n);
+    CHECK_THAT(n[0], WithinAbs(1.f, 0.05f));
+    CHECK_THAT(n[1], WithinAbs(0.f, 0.05f));
+    CHECK_THAT(n[2], WithinAbs(0.f, 0.05f));
+
+    // outside the box near +x -> gradient still points +x-ish
+    const float farx[3] = {0.7f, 0.f, 0.f};
+    surf::normal(b, farx, n);
+    CHECK(n[0] > 0.9f);
+}
+
+TEST_CASE("stl: ray_entry hits the face, misses above the cube",
+          "[surf][stl]") {
+    const auto m = surf::build_sdf(cube_tris(), 0.25f);
+    const float c[3] = {0.f, 0.f, 0.f};
+    const auto b = stl_body(m, c);
+
+    // from x=-1 to x=+0.5: enters the x- face at x=-0.5 -> t = 1/3
+    const float o[3] = {-1.f, 0.f, 0.f}, d[3] = {1.5f, 0.f, 0.f};
+    CHECK_THAT(surf::ray_entry(b, o, d, 1e-6f),
+               WithinAbs(1.f/3.f, 0.02f));
+
+    // parallel ray above the cube (y=0.6): inside the AABB band but no hit
+    const float om[3] = {-1.f, 0.6f, 0.f};
+    CHECK(surf::ray_entry(b, om, d, 1e-6f) > 1.f);
+
+    // segment ending before the surface: no entry
+    const float ds[3] = {0.3f, 0.f, 0.f};
+    CHECK(surf::ray_entry(b, o, ds, 1e-6f) > 1.f);
+}
+
+TEST_CASE("stl: project_to_surface pushes an inside point to the face",
+          "[surf][stl]") {
+    const auto m = surf::build_sdf(cube_tris(), 0.25f);
+    const float c[3] = {0.f, 0.f, 0.f};
+    const auto b = stl_body(m, c);
+
+    const float pin[3] = {0.2f, 0.f, 0.f};       // inside, closest to +x
+    float out[3]; surf::project_to_surface(b, pin, out);
+    CHECK_THAT(out[0], WithinAbs(0.5f, 0.04f));
+    CHECK_THAT(out[1], WithinAbs(0.f, 0.04f));
+    CHECK_THAT(out[2], WithinAbs(0.f, 0.04f));
+    CHECK(std::fabs(surf::level_set(b, out)) < 0.05f);
 }

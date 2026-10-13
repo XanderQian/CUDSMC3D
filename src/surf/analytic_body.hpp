@@ -34,8 +34,10 @@
 namespace dsmc {
 
 /// Shape tag — kept for config validation & diagnostics; the maths only
-/// uses the unified quadric form (extruded axis has inv_axes2 = 0).
-enum class SurfShape : std::uint8_t { Sphere, Ellipsoid, Circle, Ellipse };
+/// uses the unified quadric form (extruded axis has inv_axes2 = 0), plus
+/// Stl for triangle-mesh bodies sampled through a body-local SDF.
+enum class SurfShape : std::uint8_t { Sphere, Ellipsoid, Circle, Ellipse,
+                                      Stl };
 
 /// One analytic wall, possibly in rigid motion.  Passed to kernels inside
 /// SurfTable (by value).  `center`/`quat` anchor the body at the step
@@ -59,7 +61,21 @@ struct AnalyticBody {
     float mu;             ///< tangential contact damping beta in [0,1]
     float max_axis;       ///< max(a_i) — bounding radius, AABB reject
     std::uint8_t shape;   ///< SurfShape
-    std::uint8_t pad[3];
+    std::uint8_t mesh;    ///< index into Config::stl (shape == Stl)
+    std::uint8_t pad[2];
+    // ---- STL body fields (shape == SurfShape::Stl) -----------------------
+    // All pointers are DEVICE pointers, patched by the solver at init.
+    // The SDF is a node-centred grid on the body-local AABB; voxels =
+    // (sdf_n-1)^3 cells, each carrying a CSR list of overlapping tris.
+    const float* sdf;       ///< [n0*n1*n2] signed distance [m], <0 inside
+    const int*   vox_off;   ///< [nvox+1] CSR offsets into vox_tris
+    const int*   vox_tris;  ///< triangle indices per voxel
+    const float* tris;      ///< [9*ntris] local-frame vertex coords
+    int   ntris;
+    int   sdf_n[3];         ///< node counts per axis
+    float sdf_lo[3];        ///< local coords of node (0,0,0)
+    float sdf_dx;           ///< node spacing [m]
+    float pad3;
 };
 
 /// Fixed-capacity body list; small enough to pass BY VALUE to kernels.
@@ -100,8 +116,75 @@ DSMC_HD inline void from_local(const AnalyticBody& b, const float l[3],
 }
 
 /// Signed level set: negative inside, zero on the surface.
+DSMC_HD inline float level_set(const AnalyticBody& b, const float x[3]);
+
+// ------------------------------------------------------ STL / SDF ------
+
+/// Trilinear SDF sample at body-local point `l`.  Points outside the SDF
+/// AABB evaluate the field at the box-clamped point plus the gap distance
+/// — the field keeps increasing outward so gradients stay outward too.
+DSMC_HD inline float sdf_at(const AnalyticBody& b, const float l[3]) {
+    const float hi[3] = {
+        b.sdf_lo[0] + (b.sdf_n[0] - 1) * b.sdf_dx,
+        b.sdf_lo[1] + (b.sdf_n[1] - 1) * b.sdf_dx,
+        b.sdf_lo[2] + (b.sdf_n[2] - 1) * b.sdf_dx};
+    float cl[3];
+    float db2 = 0.f;                     // squared distance to the box
+    for (int d = 0; d < 3; ++d) {
+        cl[d] = l[d];
+        if (l[d] < b.sdf_lo[d]) { db2 += (b.sdf_lo[d] - l[d]) *
+                                       (b.sdf_lo[d] - l[d]);
+                                  cl[d] = b.sdf_lo[d]; }
+        else if (l[d] > hi[d])  { db2 += (l[d] - hi[d]) * (l[d] - hi[d]);
+                                  cl[d] = hi[d]; }
+    }
+    float g[3]; int iv[3];
+    for (int d = 0; d < 3; ++d) {
+        g[d] = (cl[d] - b.sdf_lo[d]) / b.sdf_dx;
+        iv[d] = static_cast<int>(g[d]);
+        if (iv[d] < 0) iv[d] = 0;
+        if (iv[d] > b.sdf_n[d] - 2) iv[d] = b.sdf_n[d] - 2;
+        g[d] -= static_cast<float>(iv[d]);       // fractional part in [0,1]
+    }
+    const int nx = b.sdf_n[0], nxy = b.sdf_n[0] * b.sdf_n[1];
+    const int base = iv[0] + nx * (iv[1] + b.sdf_n[1] * iv[2]);
+    float c[2][2][2];
+    for (int k = 0; k < 2; ++k)
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 2; ++i)
+                c[k][j][i] = b.sdf[base + i + nx * j + nxy * k];
+    const float fx = g[0], fy = g[1], fz = g[2];
+    float acc = 0.f;
+    for (int k = 0; k < 2; ++k) {
+        const float wz = k ? fz : 1.f - fz;
+        for (int j = 0; j < 2; ++j) {
+            const float wy = j ? fy : 1.f - fy;
+            for (int i = 0; i < 2; ++i) {
+                const float wx = i ? fx : 1.f - fx;
+                acc += c[k][j][i] * wx * wy * wz;
+            }
+        }
+    }
+    return acc + sqrtf(db2);             // + gap distance when off-box
+}
+
+/// SDF gradient at body-local point `l` via central differences.
+DSMC_HD inline void sdf_grad_local(const AnalyticBody& b, const float l[3],
+                                   float g[3]) {
+    const float h = 0.25f * b.sdf_dx;
+    for (int d = 0; d < 3; ++d) {
+        float lp[3] = {l[0], l[1], l[2]};
+        float lm[3] = {l[0], l[1], l[2]};
+        lp[d] += h; lm[d] -= h;
+        g[d] = (sdf_at(b, lp) - sdf_at(b, lm)) / (2.f * h);
+    }
+}
+
+/// Signed level set: negative inside, zero on the surface.
 DSMC_HD inline float level_set(const AnalyticBody& b, const float x[3]) {
     float l[3]; to_local(b, x, l);
+    if (static_cast<SurfShape>(b.shape) == SurfShape::Stl)
+        return sdf_at(b, l);
     return l[0]*l[0]*b.inv_axes2[0] + l[1]*l[1]*b.inv_axes2[1] +
            l[2]*l[2]*b.inv_axes2[2] - 1.f;
 }
@@ -111,12 +194,21 @@ DSMC_HD inline float level_set(const AnalyticBody& b, const float x[3]) {
 DSMC_HD inline void normal(const AnalyticBody& b, const float x[3],
                            float n[3]) {
     float l[3]; to_local(b, x, l);
-    float gl[3] = {l[0]*b.inv_axes2[0], l[1]*b.inv_axes2[1],
-                   l[2]*b.inv_axes2[2]};
-    const float len2 = gl[0]*gl[0] + gl[1]*gl[1] + gl[2]*gl[2];
-    if (len2 <= 0.f) gl[0] = 1.f;          // degenerate centre
-    const float inv = 1.f / sqrtf(gl[0]*gl[0] + gl[1]*gl[1] + gl[2]*gl[2]);
-    gl[0] *= inv; gl[1] *= inv; gl[2] *= inv;
+    float gl[3];
+    if (static_cast<SurfShape>(b.shape) == SurfShape::Stl) {
+        sdf_grad_local(b, l, gl);
+        const float gm = sqrtf(gl[0]*gl[0] + gl[1]*gl[1] + gl[2]*gl[2]);
+        if (gm > 1e-30f) { gl[0]/=gm; gl[1]/=gm; gl[2]/=gm; }
+        else gl[0] = 1.f, gl[1] = gl[2] = 0.f;
+    } else {
+        gl[0] = l[0]*b.inv_axes2[0]; gl[1] = l[1]*b.inv_axes2[1];
+        gl[2] = l[2]*b.inv_axes2[2];
+        const float len2 = gl[0]*gl[0] + gl[1]*gl[1] + gl[2]*gl[2];
+        if (len2 <= 0.f) gl[0] = 1.f;          // degenerate centre
+        const float inv = 1.f / sqrtf(gl[0]*gl[0] + gl[1]*gl[1] +
+                                      gl[2]*gl[2]);
+        gl[0] *= inv; gl[1] *= inv; gl[2] *= inv;
+    }
     float r[9]; quat_rot(b.quat, r);
     for (int i = 0; i < 3; ++i)
         n[i] = r[i*3+0]*gl[0] + r[i*3+1]*gl[1] + r[i*3+2]*gl[2];
@@ -127,6 +219,27 @@ DSMC_HD inline void normal(const AnalyticBody& b, const float x[3],
 DSMC_HD inline void project_to_surface(const AnalyticBody& b,
                                        const float x[3], float out[3]) {
     float l[3]; to_local(b, x, l);
+    if (static_cast<SurfShape>(b.shape) == SurfShape::Stl) {
+        // Newton along the SDF gradient: phi is ~distance so the step
+        // l -= phi*g/|g|^2 lands on the surface in a few iterations.
+        const float hix = b.sdf_lo[0] + (b.sdf_n[0]-1)*b.sdf_dx;
+        const float hiy = b.sdf_lo[1] + (b.sdf_n[1]-1)*b.sdf_dx;
+        const float hiz = b.sdf_lo[2] + (b.sdf_n[2]-1)*b.sdf_dx;
+        for (int it = 0; it < 8; ++it) {
+            const float phi = sdf_at(b, l);
+            if (fabsf(phi) < 1e-4f * b.sdf_dx) break;
+            float g[3]; sdf_grad_local(b, l, g);
+            const float g2 = g[0]*g[0] + g[1]*g[1] + g[2]*g[2];
+            if (g2 < 1e-12f) break;
+            const float s = phi / g2;
+            l[0] -= s*g[0]; l[1] -= s*g[1]; l[2] -= s*g[2];
+            l[0] = fminf(fmaxf(l[0], b.sdf_lo[0]), hix);
+            l[1] = fminf(fmaxf(l[1], b.sdf_lo[1]), hiy);
+            l[2] = fminf(fmaxf(l[2], b.sdf_lo[2]), hiz);
+        }
+        from_local(b, l, out);
+        return;
+    }
     // scaled coordinates s_i = l_i * sqrt(inv_axes2_i); norm over active axes
     float n2 = 0.f;
     float s[3];
@@ -149,8 +262,132 @@ DSMC_HD inline void project_to_surface(const AnalyticBody& b,
 /// p(t) = x0 + t*d against the quadric, or NO_HIT (> 1).  Caller handles
 /// the t=0 / inside-start case first.
 inline constexpr float kNoHit = 2.0f;
+
+/// Möller–Trumbore segment/triangle test in the body-local frame.
+/// T = 9 flat vertex coords (v0,v1,v2); the hit must fall in (t_lo,t_hi].
+/// Two-sided: DSMC treats both faces as wall.
+DSMC_HD inline float tri_hit(const float* T, const float o[3],
+                             const float d[3], float t_lo, float t_hi) {
+    const float e1[3] = {T[3]-T[0], T[4]-T[1], T[5]-T[2]};
+    const float e2[3] = {T[6]-T[0], T[7]-T[1], T[8]-T[2]};
+    const float px = d[1]*e2[2] - d[2]*e2[1];
+    const float py = d[2]*e2[0] - d[0]*e2[2];
+    const float pz = d[0]*e2[1] - d[1]*e2[0];
+    const float det = e1[0]*px + e1[1]*py + e1[2]*pz;
+    if (det > -1e-12f && det < 1e-12f) return kNoHit;
+    const float inv = 1.f / det;
+    const float tv[3] = {o[0]-T[0], o[1]-T[1], o[2]-T[2]};
+    const float u = (tv[0]*px + tv[1]*py + tv[2]*pz) * inv;
+    if (u < -1e-6f || u > 1.f + 1e-6f) return kNoHit;
+    const float qx = tv[1]*e1[2] - tv[2]*e1[1];
+    const float qy = tv[2]*e1[0] - tv[0]*e1[2];
+    const float qz = tv[0]*e1[1] - tv[1]*e1[0];
+    const float v = (d[0]*qx + d[1]*qy + d[2]*qz) * inv;
+    if (v < -1e-6f || u + v > 1.f + 1e-6f) return kNoHit;
+    const float t = (e2[0]*qx + e2[1]*qy + e2[2]*qz) * inv;
+    return (t > t_lo && t <= t_hi) ? t : kNoHit;
+}
+
+/// STL body entry: transform the segment to the body-local frame, clip it
+/// against the SDF AABB, then voxel-walk (3D DDA) the triangle lists with
+/// Möller–Trumbore tests.  Falls back to an SDF bisection when the tri
+/// test misses a sign change (thin features / degenerate indexing).
+DSMC_HD inline float ray_entry_stl(const AnalyticBody& b, const float x0[3],
+                                   const float d[3], float root_tol) {
+    float l[3], dl[3], r[9];
+    to_local(b, x0, l);
+    quat_rot(b.quat, r);
+    for (int i = 0; i < 3; ++i)
+        dl[i] = r[0*3+i]*d[0] + r[1*3+i]*d[1] + r[2*3+i]*d[2];
+    // clip the segment against the SDF AABB -> [t0, t1]
+    float t0 = 0.f, t1 = 1.f;
+    float hi[3];
+    for (int i = 0; i < 3; ++i) {
+        hi[i] = b.sdf_lo[i] + (b.sdf_n[i] - 1) * b.sdf_dx;
+        if (dl[i] > -1e-30f && dl[i] < 1e-30f) {
+            if (l[i] < b.sdf_lo[i] || l[i] > hi[i]) return kNoHit;
+        } else {
+            float ta = (b.sdf_lo[i] - l[i]) / dl[i];
+            float tb = (hi[i] - l[i]) / dl[i];
+            if (ta > tb) { const float s = ta; ta = tb; tb = s; }
+            if (ta > t0) t0 = ta;
+            if (tb < t1) t1 = tb;
+            if (t0 > t1) return kNoHit;
+        }
+    }
+    if (t1 <= root_tol) return kNoHit;
+    // 3D-DDA over the (n-1)^3 voxels between SDF nodes
+    const int m[3] = {b.sdf_n[0]-1, b.sdf_n[1]-1, b.sdf_n[2]-1};
+    const float t = fmaxf(t0, 0.f);
+    int iv[3];
+    for (int i = 0; i < 3; ++i) {
+        const float g = (l[i] + t*dl[i] - b.sdf_lo[i]) / b.sdf_dx;
+        iv[i] = static_cast<int>(g);
+        if (iv[i] < 0) iv[i] = 0;
+        if (iv[i] >= m[i]) iv[i] = m[i] - 1;
+    }
+    float tn[3], td[3];
+    int st[3];
+    for (int i = 0; i < 3; ++i) {
+        st[i] = dl[i] > 0.f ? 1 : (dl[i] < 0.f ? -1 : 0);
+        if (st[i] > 0)
+            tn[i] = (b.sdf_lo[i] + (iv[i]+1)*b.sdf_dx - l[i]) / dl[i];
+        else if (st[i] < 0)
+            tn[i] = (b.sdf_lo[i] + iv[i]*b.sdf_dx - l[i]) / dl[i];
+        else tn[i] = 1e30f;
+        td[i] = st[i] != 0 ? b.sdf_dx / fabsf(dl[i]) : 1e30f;
+    }
+    float best = kNoHit;
+    const int max_iter = m[0] + m[1] + m[2] + 2;
+    for (int it = 0; it < max_iter; ++it) {
+        const float t_exit = fminf(tn[0], fminf(tn[1], tn[2]));
+        const float t_lim  = fminf(t_exit, t1);
+        const int v = iv[0] + m[0] * (iv[1] + m[1] * iv[2]);
+        for (int q = b.vox_off[v]; q < b.vox_off[v+1]; ++q) {
+            const float th = tri_hit(b.tris + 9 * b.vox_tris[q],
+                                     l, dl, root_tol, t_lim);
+            if (th < best) best = th;
+        }
+        if (best <= t_exit || t_exit >= t1) break;
+        int ax = 0;
+        if (tn[1] < tn[0]) ax = 1;
+        if (tn[2] < tn[ax]) ax = 2;
+        iv[ax] += st[ax];
+        tn[ax] += td[ax];
+        if (iv[ax] < 0 || iv[ax] >= m[ax]) break;
+    }
+    if (best <= 1.f) return best;
+    // SDF fallback: locate the first sign change on [t0, t1], bisect.
+    float lp[3] = {l[0] + t0*dl[0], l[1] + t0*dl[1], l[2] + t0*dl[2]};
+    float pa = sdf_at(b, lp);
+    if (pa < 0.f) return kNoHit;              // starts inside -> not entry
+    float ta = t0;
+    for (int s = 1; s <= 8; ++s) {
+        const float tb = t0 + (t1 - t0) * s * 0.125f;
+        const float pb[3] = {l[0] + tb*dl[0], l[1] + tb*dl[1],
+                             l[2] + tb*dl[2]};
+        if (sdf_at(b, pb) >= 0.f) { ta = tb; continue; }
+        // bisect on [ta, tb]
+        float lo_t = ta, hi_t = tb;
+        for (int it = 0; it < 14; ++it) {
+            const float tm = 0.5f * (lo_t + hi_t);
+            const float pm[3] = {l[0] + tm*dl[0], l[1] + tm*dl[1],
+                                 l[2] + tm*dl[2]};
+            if (sdf_at(b, pm) >= 0.f) lo_t = tm; else hi_t = tm;
+        }
+        const float t = hi_t;
+        return (t > root_tol && t <= 1.f) ? t : kNoHit;
+    }
+    return kNoHit;
+}
+
+/// Earliest entry parameter t in (root_tol, 1] of the segment
+/// p(t) = x0 + t*d against the quadric, or NO_HIT (> 1).  Caller handles
+/// the t=0 / inside-start case first.
 DSMC_HD inline float ray_entry(const AnalyticBody& b, const float x0[3],
                                const float d[3], float root_tol) {
+    if (static_cast<SurfShape>(b.shape) == SurfShape::Stl)
+        return ray_entry_stl(b, x0, d, root_tol);
     // transform to scaled unit space: u_i = local_i * sqrt(inv_axes2_i)
     float l[3], dl[3], r[9];
     to_local(b, x0, l);

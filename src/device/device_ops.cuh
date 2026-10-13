@@ -44,6 +44,7 @@ struct DeviceScratch {
     double*    d_diag     = nullptr;   ///< [7] diagnostic reduction target
     double*    body_ft    = nullptr;   ///< [6*MaxB] per-body {force,torque}
                                        ///< impulse accumulators (Ns, N m s)
+    float*     flow_frac  = nullptr;   ///< [n_cells] cut-cell flow fraction
     void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
     std::size_t cub_temp_bytes = 0;
 };
@@ -133,10 +134,17 @@ struct DeviceOps {
     /// Fold accumulators into macroscopic fields [n_cells][kFieldCount]:
     /// {n, T_tr, ux, uy, uz, T_rot, T_vib, ncoll}, then reset the accumulators
     /// (sigcrmax is kept — it is a running estimate, not a sample).
+    /// Density uses the cut-cell flow volume vol*flow_frac[c].
     static void macro(CellAccum* accum, Real* fields,
                       Index n_cells, Real fn, Real vol,
                       const SpeciesTable& gas, Index nsamples,
-                      cudaStream_t s);
+                      const float* flow_frac, cudaStream_t s);
+
+    /// Cut-cell flow fraction per cell: 3^3 sub-samples outside every
+    /// surface body (1.0 when the table is empty).  Recompute after any
+    /// body moves.
+    static void flow_frac(float* ff, const Grid& g, const SurfTable& surf,
+                          cudaStream_t s);
 
     /// Reduce alive-particle sums into out[7] on host (synchronous):
     /// {N, svx, svy, svz, sum 0.5|v|^2, sum e_rot, sum e_vib}.

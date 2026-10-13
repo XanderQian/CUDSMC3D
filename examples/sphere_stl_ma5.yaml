@@ -1,0 +1,40 @@
+# 3-D sphere (STL) cross-flow, Kn = 0.01, Mach 5 — first STL smoke case.
+#
+#   sphere.stl: UV sphere r = 2.5 mm, 2976 tris, SDF sampled at sdf_dx =
+#   50 um (= gas dx); Kn convention on D = 5 mm -> n0 = 2.588e22.
+#   Domain 128^3 @ dx=50um (6.4 mm cube), ppc=8 -> ~16.8M particle slots.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.0064, 0.0064, 0.0064]
+  cells: [128, 128, 128]
+
+surfaces:
+  - type: stl
+    file: examples/sphere.stl
+    center: [0.0032, 0.0032, 0.0032]
+    sdf_dx: 50e-6
+    T: 300.0
+    alpha: 1.0
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 2.588e22
+  v0: [1766.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [1766.0, 0.0, 0.0], n_in: 2.588e22}
+  x+: {type: outlet}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  dt: 2.0e-9
+  steps: 600
+  ppc: 8
+  output_every: 300
+  diag_every: 100
+  output_prefix: output/sphere_stl_ma5

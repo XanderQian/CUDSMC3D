@@ -97,6 +97,12 @@ struct DevScratch {
         sc.sbuf_hi   = alloc<Particle>(cap);
         sc.accum     = alloc<CellAccum>(n_cells);
         sc.d_diag    = alloc<double>(8);
+        sc.flow_frac = alloc<float>(n_cells);
+        {
+            std::vector<float> ones(static_cast<std::size_t>(n_cells), 1.f);
+            CK(cudaMemcpy(sc.flow_frac, ones.data(),
+                          n_cells * sizeof(float), cudaMemcpyHostToDevice));
+        }
         CK(cudaMemset(sc.accum, 0, n_cells * sizeof(CellAccum)));
         sc.cub_temp_bytes = Ops::cub_temp_bytes(cap, n_cells, sc, 0);
         sc.cub_temp = alloc<std::byte>(sc.cub_temp_bytes + 256);
@@ -358,7 +364,7 @@ TEST_CASE("sample + macro produce sane fields", "[gpu]") {
     for (int k = 0; k < 10; ++k)
         Ops::sample(ALT.p, S.sc, g.n_cells, 0);
     Ops::macro(S.sc.accum, fields, g.n_cells, 1e10, g.cell_vol,
-               gas, 10, 0);
+               gas, 10, S.sc.flow_frac, 0);
     CK(cudaDeviceSynchronize());
 
     std::vector<Real> F(kFieldCount * g.n_cells);
@@ -761,4 +767,27 @@ TEST_CASE("coupling: two bounces in one step tally twice", "[gpu]") {
     CK(cudaDeviceSynchronize());
     const auto J = ft.get();
     REQUIRE_THAT(J[1], WithinRel(-400.0 * m * fn, 1e-6));
+}
+
+TEST_CASE("flow_frac: sphere cuts the containing cell only", "[gpu]") {
+    const auto g = unit_grid();          // 4^3 cells, dx = 0.25 over [0,1]
+    // r = 0.10 centred in cell (0,0,0): the 3x3x3 subpoints sit at
+    // {1/6, 1/2, 5/6}*dx = {0.0417, 0.125, 0.2083}; centre + 6 axis
+    // neighbours are inside (7/27), edges/corners are out.
+    const float c[3] = {0.125f, 0.125f, 0.125f};
+    const float a[3] = {0.10f, 0.10f, 0.10f};
+    const auto surf = one_body(SurfShape::Sphere, c, a);
+
+    float* ff;
+    CK(cudaMalloc(&ff, g.n_cells * sizeof(float)));
+    Ops::flow_frac(ff, g, surf, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> h(static_cast<std::size_t>(g.n_cells));
+    CK(cudaMemcpy(h.data(), ff, h.size() * sizeof(float),
+                  cudaMemcpyDeviceToHost));
+    cudaFree(ff);
+
+    CHECK_THAT(h[0], WithinAbs(20.f / 27.f, 1e-6f));
+    for (Index i = 1; i < g.n_cells; ++i)
+        CHECK(h[i] == 1.f);
 }

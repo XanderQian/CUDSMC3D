@@ -674,6 +674,7 @@ template <class Coll>
 __global__ void k_collide(Particle* p, const Index* cell_off, Index n_cells,
                           CellAccum* accum, SpeciesTable gas, float fn,
                           float dt, float inv_vol, float sigcr_floor,
+                          const float* flow_frac,
                           std::uint64_t seed, Index step) {
     const Index cell = blockIdx.x * blockDim.x + threadIdx.x;
     if (cell >= n_cells) return;
@@ -681,13 +682,16 @@ __global__ void k_collide(Particle* p, const Index* cell_off, Index n_cells,
     const Index beg = cell_off[cell];
     const Index N   = cell_off[cell + 1] - beg;
     if (N < 2) return;
+    const float ff = flow_frac[cell];
+    if (ff <= 0.f) return;                 // fully inside a body
+    const float inv_v = inv_vol / ff;      // NTC uses the FLOW volume
 
     Pcg rng; rng.seed(seed, cell, 0xC011 + static_cast<std::uint64_t>(step));
 
     float emax = static_cast<float>(accum[cell].sigcrmax);
     if (emax <= 0.f) emax = sigcr_floor;
 
-    const float nsel_f = 0.5f * N * N * fn * emax * dt * inv_vol;
+    const float nsel_f = 0.5f * N * N * fn * emax * dt * inv_v;
     Index nsel = static_cast<Index>(nsel_f);
     if (rng.uniform() < nsel_f - nsel) ++nsel;              // stochastic round
 
@@ -777,17 +781,49 @@ __global__ void k_sample(const Particle* p, const Index* cell_off,
     a.v2sum += s2; a.esum_rot += er; a.esum_vib += ev;
 }
 
+/// Cut-cell flow fraction: per cell, the fraction of 3^3 sub-samples lying
+/// OUTSIDE every surface body.  Written once at init and again after any
+/// body moves; k_collide/k_macro consume it as the effective cell volume.
+__global__ void k_flow_frac(float* ff, Grid g, SurfTable surf) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= g.n_cells) return;
+    if (surf.n == 0) { ff[c] = 1.f; return; }
+    Index cc[3]; g.cell_coords(c, cc);
+    const float x0[3] = {
+        static_cast<float>(g.lo[0]) + cc[0] * static_cast<float>(g.dx[0]),
+        static_cast<float>(g.lo[1]) + cc[1] * static_cast<float>(g.dx[1]),
+        static_cast<float>(g.lo[2]) + cc[2] * static_cast<float>(g.dx[2])};
+    int inside = 0;
+    for (int k = 0; k < 3; ++k)
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i) {
+                const float p[3] = {
+                    x0[0] + (i + 0.5f) * static_cast<float>(g.dx[0]) / 3.f,
+                    x0[1] + (j + 0.5f) * static_cast<float>(g.dx[1]) / 3.f,
+                    x0[2] + (k + 0.5f) * static_cast<float>(g.dx[2]) / 3.f};
+                for (std::uint8_t b = 0; b < surf.n; ++b)
+                    if (surf::level_set(surf.body[b], p) < 0.f) {
+                        ++inside;
+                        goto next_sample;
+                    }
+                next_sample:;
+            }
+    ff[c] = 1.f - static_cast<float>(inside) / 27.f;
+}
+
 __global__ void k_macro(CellAccum* accum, Real* fields, Index n_cells,
                         float fn, float vol, float mass, float zr, float zv,
-                        Index nsamp) {
+                        Index nsamp, const float* flow_frac) {
     const Index c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n_cells) return;
     CellAccum& a = accum[c];
     const Real nb = a.n / static_cast<Real>(nsamp);   // mean sim-particle count
     Real* F = fields + static_cast<std::size_t>(c) * kFieldCount;
-    if (nb < 1e-9) { for (int k = 0; k < kFieldCount; ++k) F[k] = 0; }
-    else {
-        const Real dens = nb * fn / vol;
+    const Real v_eff = vol * static_cast<Real>(flow_frac[c]);
+    if (nb < 1e-9 || v_eff <= 0.0) {
+        for (int k = 0; k < kFieldCount; ++k) F[k] = 0;
+    } else {
+        const Real dens = nb * fn / v_eff;
         const Real ux = a.vsum[0] / a.n, uy = a.vsum[1] / a.n,
                    uz = a.vsum[2] / a.n;
         const Real u2 = ux * ux + uy * uy + uz * uz;
@@ -944,7 +980,7 @@ void DeviceOps<Coll>::collide(Particle* p, const DeviceScratch& sc,
     k_collide<Coll><<<blocks(g.n_cells), 256, 0, s>>>(
         p, sc.cell_off, g.n_cells, sc.accum, gas, static_cast<float>(fn),
         static_cast<float>(dt), static_cast<float>(1.0 / g.cell_vol),
-        floor_val, seed, step);
+        floor_val, sc.flow_frac, seed, step);
 }
 
 template <class Coll>
@@ -959,12 +995,20 @@ template <class Coll>
 void DeviceOps<Coll>::macro(CellAccum* accum, Real* fields,
                             Index n_cells, Real fn, Real vol,
                             const SpeciesTable& gas, Index nsamp,
-                            cudaStream_t s) {
+                            const float* flow_frac, cudaStream_t s) {
     k_macro<<<blocks(n_cells), 256, 0, s>>>(accum, fields, n_cells,
         static_cast<float>(fn), static_cast<float>(vol),
         static_cast<float>(gas.mass_avg),
         static_cast<float>(gas.zeta_rot_avg),
-        static_cast<float>(gas.zeta_vib_avg), nsamp);
+        static_cast<float>(gas.zeta_vib_avg), nsamp, flow_frac);
+}
+
+/// Cut-cell flow fraction per cell (3^3 sub-sample count outside all
+/// bodies); 1.0 everywhere when the surface table is empty.
+template <class Coll>
+void DeviceOps<Coll>::flow_frac(float* ff, const Grid& g,
+                                const SurfTable& surf, cudaStream_t s) {
+    k_flow_frac<<<blocks(g.n_cells), 256, 0, s>>>(ff, g, surf);
 }
 
 template <class Coll>

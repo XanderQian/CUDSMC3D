@@ -238,3 +238,63 @@ surfaces:
 )yaml";
     REQUIRE_FALSE(Config::load(write_tmp(bad)).has_value());
 }
+
+TEST_CASE("config: stl surface parses and builds its SDF", "[config]") {
+    // unit cube [-0.5,0.5]^3, 12 facets, ascii STL
+    const std::string stl_path = "/tmp/dsmc_test_cube.stl";
+    {
+        std::ofstream o(stl_path);
+        o << "solid cube\n";
+        const float a = -0.5f, b = 0.5f;
+        const float T[36][3] = {
+            {b,a,a},{b,b,a},{b,b,b}, {b,a,a},{b,b,b},{b,a,b},
+            {a,a,a},{a,b,b},{a,b,a}, {a,a,a},{a,a,b},{a,b,b},
+            {a,b,a},{a,b,b},{b,b,b}, {a,b,a},{b,b,b},{b,b,a},
+            {a,a,a},{b,a,a},{b,a,b}, {a,a,a},{b,a,b},{a,a,b},
+            {a,a,b},{b,a,b},{b,b,b}, {a,a,b},{b,b,b},{a,b,b},
+            {a,a,a},{a,b,a},{b,b,a}, {a,a,a},{b,b,a},{b,a,a}};
+        for (int f = 0; f < 12; ++f) {
+            o << "facet normal 0 0 0\n outer loop\n";
+            for (int v = 0; v < 3; ++v)
+                o << "  vertex " << T[3*f+v][0] << " " << T[3*f+v][1]
+                  << " " << T[3*f+v][2] << "\n";
+            o << " endloop\nendfacet\n";
+        }
+        o << "endsolid cube\n";
+    }
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: stl, file: /tmp/dsmc_test_cube.stl, sdf_dx: 0.25,
+     center: [0.5, 0.5, 0.5], T: 400, alpha: 1.0}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE(r.has_value());
+    REQUIRE(r->surf.n == 1);
+    const auto& b = r->surf.body[0];
+    REQUIRE(b.shape == static_cast<std::uint8_t>(SurfShape::Stl));
+    REQUIRE(b.mesh == 0);
+    REQUIRE(r->stl.size() == 1);
+    REQUIRE(b.ntris == 12);
+    REQUIRE(b.sdf_n[0] == 7);                    // 1.0/0.25 + 2 pad + 1
+    REQUIRE_THAT(b.sdf_dx, WithinAbs(0.25f, 1e-7));
+    REQUIRE_THAT(b.max_axis, WithinAbs(0.86603f, 1e-4));
+    REQUIRE_THAT(b.T, WithinAbs(400.f, 1e-6));
+    // centre of the cube must be inside (negative SDF)
+    const float mid[3] = {0.f, 0.f, 0.f};
+    CHECK(r->stl[0].level(mid) < 0.f);
+}
+
+TEST_CASE("config: free stl body needs explicit inertia", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+surfaces:
+  - {type: stl, file: /tmp/dsmc_test_cube.stl, center: [0.5, 0.5, 0.5],
+     mass: 1e-12}
+)yaml";
+    REQUIRE_FALSE(Config::load(write_tmp(y)).has_value());
+}

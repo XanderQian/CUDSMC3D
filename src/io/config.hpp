@@ -10,6 +10,7 @@
 #include "bc/boundary.hpp"
 #include "gas/species.hpp"
 #include "surf/analytic_body.hpp"
+#include "surf/stl_mesh.hpp"
 
 namespace dsmc {
 
@@ -21,8 +22,9 @@ struct Config {
     std::array<BCKind,6> bc_kind{};          ///< face kinds, 2*axis+side
     std::array<FaceParams,6> bc{};
 
-    // --- immersed analytic surfaces -------------------------------------
-    SurfTable surf{};                        ///< static level-set bodies
+    // --- immersed surfaces ---------------------------------------------
+    SurfTable surf{};                        ///< level-set bodies (analytic+STL)
+    std::vector<surf::StlMesh> stl{};        ///< host meshes for Stl bodies
 
     // --- gas ----------------------------------------------------------
     SpeciesTable gas{};                      ///< species table + fractions
