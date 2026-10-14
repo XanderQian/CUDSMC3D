@@ -497,6 +497,46 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
                     "thermostat.tau must be >0 for berendsen");
             if (T.T0 <= 0) T.T0 = c.t0;
         }
+
+        // ---- physical-space velocity forcing ---------------------------
+        // forcing:
+        //   nmodes: 64          # cap on modes drawn from the band
+        //   kmin: 1.0           # |k| shell, multiples of 2*pi/L_min
+        //   kmax: 2.0
+        //   chi: 0.0            # dilatational fraction in [0,1]
+        //   eps: 1e8            # injection per unit mass [m^2/s^3]
+        //   tau: 4e-5           # phase correlation time [s], 0=static
+        //   amax: 0             # optional |A| cap [m/s^2]
+        //   every: 1            # kick cadence [steps]
+        //   seed: 0             # wave-table seed (0 -> run.seed)
+        if (const auto fn = root["forcing"]) {
+            if (!fn.IsMap())
+                return std::unexpected("forcing: expected a map");
+            auto& F = c.fc;
+            F.on     = true;
+            F.nmodes = get<int>(fn, "nmodes", 64);
+            F.kmin   = get<double>(fn, "kmin", 1.0);
+            F.kmax   = get<double>(fn, "kmax", 2.0);
+            F.chi    = get<double>(fn, "chi", 0.0);
+            F.eps    = get<double>(fn, "eps", 0.0);
+            F.tau    = get<double>(fn, "tau", 0.0);
+            F.amax   = get<double>(fn, "amax", 0.0);
+            F.every  = get<int>(fn, "every", 1);
+            F.seed   = get<std::uint64_t>(fn, "seed", 0);
+            if (F.kmin <= 0 || F.kmax <= F.kmin)
+                return std::unexpected(
+                    "forcing: needs 0 < kmin < kmax");
+            if (F.chi < 0 || F.chi > 1)
+                return std::unexpected("forcing.chi must be in [0,1]");
+            if (F.eps <= 0)
+                return std::unexpected("forcing.eps must be >0");
+            if (F.tau < 0)
+                return std::unexpected("forcing.tau must be >=0");
+            if (F.every <= 0)
+                return std::unexpected("forcing.every must be >0");
+            if (F.nmodes <= 0)
+                return std::unexpected("forcing.nmodes must be >0");
+        }
     } catch (const std::exception& e) {
         return std::unexpected(std::string("config: ") + e.what());
     }

@@ -22,6 +22,7 @@
 #include "bc/boundary.hpp"
 #include "surf/analytic_body.hpp"
 #include "pp/pp_types.hpp"
+#include "fc/forcing.hpp"
 #include "core/concepts.hpp"
 
 namespace dsmc {
@@ -54,6 +55,9 @@ struct DeviceScratch {
     // --- isothermal bath (allocated only when thermostat is enabled) ---
     double*    th_u     = nullptr;   ///< [3*n_cells] per-cell bulk velocity
     double*    th_acc   = nullptr;   ///< [4] {N, S_pec, E_rot, Z_rot} sums
+    // --- mode-sum forcing (allocated only when forcing is enabled) ---
+    fc::Mode*  fc_modes = nullptr;   ///< [nmodes] wave table, uploaded per kick
+    double*    fc_acc   = nullptr;   ///< [4] {M, Q=sum m v.F, R=sum m F^2}
     void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
     std::size_t cub_temp_bytes = 0;
 };
@@ -197,6 +201,14 @@ struct DeviceOps {
     static void th_apply(Particle* p_sorted, Index n,
                          const DeviceScratch& sc,
                          double lam, double r_int, cudaStream_t s);
+
+    /// Mode-sum forcing kick + injection measurement: per particle,
+    /// F(x) = sum e_i cos(k_i.x + phi_i); accumulate {sum m, sum m v.F,
+    /// sum m F^2} into fc_acc[0..2] (pre-kick v), then v += Adt*F.
+    /// Works on the live array — no sorting needed, F is analytic in x.
+    static void force_kick(Particle* p, Index n, const DeviceScratch& sc,
+                           const SpeciesTable& gas, Index nmodes,
+                           float Adt, cudaStream_t s);
 
     /// Reduce alive-particle sums into out[7] on host (synchronous):
     /// {N, svx, svy, svz, sum 0.5|v|^2, sum e_rot, sum e_vib}.

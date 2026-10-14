@@ -240,8 +240,11 @@ mismatched tags (test_exchange_mpi.cpp already does this).
 - `type: rescale` => lam = sqrt(T0/Tbar) (pins exactly);
   `type: berendsen` => lam = sqrt(1 + dt_eff/tau * (T0/Tbar - 1)),
   gentler, needed when T fluctuations are the observable.
-- Energy bookkeeping: `th_erm_ += (lam^2-1)*S*fn + (r_int-1)*ER*fn`;
-  at statistical stationarity its rate P_th = dE_rm/dt equals the
+- Energy bookkeeping: the removed heat uses the UNCORRECTED sum
+  `th_erm_ += 0.5*(lam^2-1)*S_raw*fn + (r_int-1)*ER*fn` — the Bessel-
+  corrected S_corr (th_acc[1]) is for the T estimate only; booking it
+  directly double-counts the removal by ~2*n/(n-1) (S is sum m|c|^2 =
+  2*KE).  At statistical stationarity P_th = dE_rm/dt equals the
   forcing injection = dissipation rate — printed in diagnostics, use
   it as the dissipation measurement and a conservation check.
 - YAML `thermostat:` {T0 (default gas.t0), type: rescale|berendsen,
@@ -249,6 +252,48 @@ mismatched tags (test_exchange_mpi.cpp already does this).
 - Test gotcha: WithinRel margins are eps*|target| — on ~1e-20 sums
   (e_rot reservoirs) that is below float ULP, so normalise sums to
   O(1) before matching.
+
+## Velocity forcing (forcing:)
+
+- Physical-space mode-sum forcing for driven / statistically
+  stationary turbulence (Bassenne 2016 constant-energetics):
+  `F(x) = sum_i e_i cos(k_i . x + phi_i)`, `v_p += A*dt_eff*F(x_p)`.
+  F is analytic in x — evaluated per particle in `k_force_kick`,
+  no sorted order, no grid interpolation, and it does NOT amplify
+  cell sampling noise (unlike `f ~ u_cell` linear forcing).
+- `src/fc/forcing.hpp`: `build_modes` draws `nmodes` wavevectors
+  commensurate with the periodic box (integer harmonics of
+  k0 = 2*pi/L_min) inside the shell [kmin,kmax]*k0, picks
+  solenoidal (e perp k) vs dilatational (e || k) polarization by
+  fraction `chi`, random phase phi in [0,2pi).  Table is replicated
+  on every rank from the same seed (identical mode sets).
+- Constant energetics: the kick measures {M, Q=sum m v.F,
+  R=sum m F^2} with pre-kick v; next-step amplitude solves
+  `A*Q + (dt_eff/2)*R*A^2 = eps*M` (`fc::solve_A`, guarded against
+  Q<=0 / R=0 cold start via the Q=0 root; `amax` is a hard cap).
+  A lags the measurement by one coupling step — injection converges
+  to eps*M on average, not per step.  `fc_ein_` books the exact
+  increment `A*dt*Q + 0.5*A^2*dt^2*R` (measured Q,R, so the ledger
+  is exact regardless of the lag).
+- OU phase decorrelation: `fc::ou_advance` drifts every phi by
+  `sqrt(2*dt_eff/tau)*N(0,1)` on host each coupling step (tau=0
+  keeps static phases); the ~KB table is re-uploaded — cheap.
+- Pipeline: `collide -> pp_step -> thermo_step -> force_step`
+  (forcing AFTER the bath so the kick's coherent energy is not
+  immediately rescaled; the bath sees the injected heat one
+  coupling step later).  Kick kernel: block-shared reduction of
+  {M,Q,R}, one atomicAdd set per block; `force_step` does
+  memcpy + Allreduce{4} — unconditional, all ranks.
+- Momentum: commensurate modes integrate to exactly zero over the
+  box; the discrete particle sample leaves ~|F|rms/sqrt(N) residual,
+  negligible at production ppc.
+- Pair with `thermostat:` — forcing without a bath warns at start-up
+  (T drifts, no stationary state).  At stationarity:
+  P_in = eps*M = |P_th| = dissipation.
+- YAML `forcing:` {nmodes, kmin, kmax (units of k0=2*pi/L_min),
+  chi in [0,1], eps [m^2/s^3 per unit mass], tau [s] (0=static),
+  amax [m/s^2] (0=off), every, seed}.  Smoke:
+  examples/hit_forced.yaml (HIT from rest, solenoidal shell).
 
 ## Layout
 
@@ -267,6 +312,8 @@ src/io/        config (yaml), hdf5_writer, xdmf
 src/pp/        pp_types.hpp (PointParticle/CellState/Deposit POD),
                point_particle.hpp (host Sys: load, EMA, drag, walk,
                migrate, traj) — unresolved two-phase coupling
+src/fc/        forcing.hpp (Mode POD, wave-table build, OU phases,
+               constant-energetics amplitude) — velocity forcing
 src/solver.hpp src/main.cpp
 tests/         Catch2 host+GPU; MPI tests in a separate binary
 examples/      couette3d / advect3d / fourier3d / shock3d /
@@ -276,4 +323,5 @@ examples/      couette3d / advect3d / fourier3d / shock3d /
                + sphere.stl / apollo_cm.stl / gen_apollo_stl.py
                + pp_drag (point-particle coupling smoke)
                + tgv_thermostat (isothermal bath smoke)
+               + hit_forced (forced HIT + thermostat smoke)
 ```

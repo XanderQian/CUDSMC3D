@@ -85,6 +85,26 @@ struct Config {
         int   every = 10;    ///< application cadence [steps]
     } th{};
 
+    /// Physical-space mode-sum velocity forcing for statistically
+    /// stationary homogeneous turbulence (see fc/forcing.hpp):
+    /// F(x) = sum e_i cos(k_i.x + phi_i), v_p += A*dt*F — commensurate
+    /// integer wave vectors in a low-k shell, Helmholtz-split
+    /// polarisation set at synthesis (chi = dilatational fraction),
+    /// OU-diffused phases, constant-energetics amplitude injecting
+    /// exactly eps per unit mass per step.
+    struct FcCfg {
+        bool   on     = false;
+        int    nmodes = 64;    ///< cap on modes drawn from the band
+        double kmin   = 1.0;   ///< |k| band, multiples of 2*pi/L_min
+        double kmax   = 2.0;
+        double chi    = 0.0;   ///< dilatational fraction [0,1]
+        double eps    = 0.0;   ///< injection per unit mass [m^2/s^3]
+        double tau    = 0.0;   ///< phase correlation time [s], 0=static
+        double amax   = 0.0;   ///< optional |A| cap [m/s^2], 0 = off
+        int    every  = 1;     ///< kick cadence [steps]
+        std::uint64_t seed = 0;///< wave-table seed (0 -> run.seed)
+    } fc{};
+
     static std::expected<Config, std::string> load(const std::string& path);
 };
 

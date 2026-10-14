@@ -102,6 +102,10 @@ struct DevScratch {
         sc.pp_gather = alloc<pp::CellState>(256);
         sc.pp_idx    = alloc<Index>(256);
         sc.pp_dep    = alloc<pp::Deposit>(256);
+        sc.th_u      = alloc<double>(3 * n_cells);
+        sc.th_acc    = alloc<double>(5);
+        sc.fc_modes  = alloc<fc::Mode>(512);
+        sc.fc_acc    = alloc<double>(4);
         {
             std::vector<float> ones(static_cast<std::size_t>(n_cells), 1.f);
             CK(cudaMemcpy(sc.flow_frac, ones.data(),
@@ -968,14 +972,14 @@ TEST_CASE("thermostat: rescale pins T, bulk field invariant", "[gpu]") {
     DevParticles P(n), Q(n);
     DevScratch S(n, g.n_cells);
     S.sc.th_u   = S.alloc<double>(3 * g.n_cells);
-    S.sc.th_acc = S.alloc<double>(4);
+    S.sc.th_acc = S.alloc<double>(5);
     Ops::init(P.p, n, ppc, g, gas, 800.0, {100.f, 0.f, 0.f}, 0.0,
               SurfTable{}, 7, 0);
     Ops::sort_by_cell(P.p, Q.p, n, g, S.sc, 0);
     CK(cudaDeviceSynchronize());
 
     auto measure = [&]() {
-        double acc[4];
+        double acc[5];
         Ops::th_state(Q.p, S.sc, g, gas, 0);
         CK(cudaMemcpy(acc, S.sc.th_acc, 4 * sizeof(double),
                       cudaMemcpyDeviceToHost));
@@ -1015,13 +1019,13 @@ TEST_CASE("thermostat: berendsen partial step toward T0", "[gpu]") {
     DevParticles P(n), Q(n);
     DevScratch S(n, g.n_cells);
     S.sc.th_u   = S.alloc<double>(3 * g.n_cells);
-    S.sc.th_acc = S.alloc<double>(4);
+    S.sc.th_acc = S.alloc<double>(5);
     Ops::init(P.p, n, ppc, g, gas, 800.0, {0.f, 0.f, 0.f}, 0.0,
               SurfTable{}, 5, 0);
     Ops::sort_by_cell(P.p, Q.p, n, g, S.sc, 0);
     CK(cudaDeviceSynchronize());
 
-    double acc[4];
+    double acc[5];
     Ops::th_state(Q.p, S.sc, g, gas, 0);
     CK(cudaMemcpy(acc, S.sc.th_acc, 4 * sizeof(double),
                   cudaMemcpyDeviceToHost));
@@ -1049,7 +1053,7 @@ TEST_CASE("thermostat: per-cell momentum + internal factor", "[gpu]") {
     const auto gas = n2_table();                 // N2: zeta_rot = 2
     DevScratch S(8, g.n_cells);
     S.sc.th_u   = S.alloc<double>(3 * g.n_cells);
-    S.sc.th_acc = S.alloc<double>(4);
+    S.sc.th_acc = S.alloc<double>(5);
     DevParticles P(8), Q(8);
     const double m = preset::N2.mass;
     std::vector<Particle> h(8);
@@ -1068,7 +1072,7 @@ TEST_CASE("thermostat: per-cell momentum + internal factor", "[gpu]") {
     CK(cudaDeviceSynchronize());
 
     Ops::th_state(Q.p, S.sc, g, gas, 0);
-    double acc[4];
+    double acc[5];
     CK(cudaMemcpy(acc, S.sc.th_acc, 4 * sizeof(double),
                   cudaMemcpyDeviceToHost));
     CHECK(acc[0] == 8);
@@ -1100,4 +1104,140 @@ TEST_CASE("thermostat: per-cell momentum + internal factor", "[gpu]") {
         const double c = static_cast<double>(out[i].v[0]) - ubulk;
         CHECK_THAT(c, WithinRel(0.5 * pec[i % 4], 1e-6));
     }
+}
+
+// --------------------------------------------------------- forcing ----
+
+TEST_CASE("forcing modes: commensurate band + polarisation", "[gpu]") {
+    const auto g = unit_grid();               // L = 1 cube
+    const double k0 = 2.0 * M_PI;             // L_min = 1
+    // chi = 0 -> every e must be solenoidal (e.k = 0)
+    auto sol = fc::build_modes(g, 1.0, 3.0, 0.0, 64, 42);
+    REQUIRE(!sol.empty());
+    for (const auto& m : sol) {
+        const double kk = std::sqrt(
+            double(m.k[0])*m.k[0] + double(m.k[1])*m.k[1] +
+            double(m.k[2])*m.k[2]);
+        CHECK(kk >= 0.999 * k0);
+        CHECK(kk <= 3.001 * k0);
+        // commensurate: k_d * L / (2 pi) is an integer (L = 1)
+        for (int d = 0; d < 3; ++d) {
+            const double n = m.k[d] / k0;
+            CHECK_THAT(n, WithinAbs(std::round(n), 1e-6));
+        }
+        const double ke = m.k[0]*m.e[0] + m.k[1]*m.e[1] + m.k[2]*m.e[2];
+        CHECK_THAT(ke, WithinAbs(0.0, 1e-6));
+        const double en = std::sqrt(
+            double(m.e[0])*m.e[0] + double(m.e[1])*m.e[1] +
+            double(m.e[2])*m.e[2]);
+        CHECK_THAT(en, WithinRel(1.0, 1e-6));
+    }
+    // chi = 1 -> every e dilatational (e = k_hat)
+    auto dil = fc::build_modes(g, 1.0, 3.0, 1.0, 64, 42);
+    for (const auto& m : dil) {
+        const double kk = std::sqrt(
+            double(m.k[0])*m.k[0] + double(m.k[1])*m.k[1] +
+            double(m.k[2])*m.k[2]);
+        for (int d = 0; d < 3; ++d)
+            CHECK_THAT(static_cast<double>(m.e[d]),
+                       WithinRel(m.k[d] / kk, 1e-6));
+    }
+    // determinism: same seed -> identical table
+    auto a = fc::build_modes(g, 1.0, 3.0, 0.3, 32, 7);
+    auto b = fc::build_modes(g, 1.0, 3.0, 0.3, 32, 7);
+    REQUIRE(a.size() == b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        CHECK(a[i].k[0] == b[i].k[0]);
+        CHECK(a[i].phi == b[i].phi);
+    }
+}
+
+/// Single hand-made mode e=+x, k=(2pi,0,0), phi=0: F(x) = cos(2 pi x).
+/// Kick adds exactly Adt*F; ledger {M, Q, R} uses pre-kick v.
+TEST_CASE("forcing kick: impulse and energy ledger", "[gpu]") {
+    const auto g = unit_grid();
+    const auto gas = n2_table();
+    DevScratch S(4, g.n_cells);
+    DevParticles P(4);
+    const double m = preset::N2.mass;
+    fc::Mode md{};
+    md.k[0] = static_cast<float>(2.0 * M_PI);   // n=(1,0,0), L=1
+    md.e[0] = 1.0f;
+    CK(cudaMemcpy(S.sc.fc_modes, &md, sizeof(fc::Mode),
+                  cudaMemcpyHostToDevice));
+    std::vector<Particle> h(4);
+    const double xs[4] = {0.05, 0.30, 0.55, 0.80};  // cell x-idx 0..3
+    for (int i = 0; i < 4; ++i) {
+        h[i] = Particle{};
+        h[i].x = {static_cast<VReal>(xs[i]), 0.1f, 0.1f};
+        h[i].v = {0.f, 0.f, 0.f};
+        h[i].species = 0; h[i].flag = 0;
+    }
+    P.put(h);
+    // Adt = 0.1 -> v' = 0.1 cos(2 pi x); v pre-kick = 0 -> Q = 0
+    Ops::force_kick(P.p, 4, S.sc, gas, 1, 0.1f, 0);
+    CK(cudaDeviceSynchronize());
+    const auto out = P.get(4);
+    for (int i = 0; i < 4; ++i)
+        CHECK_THAT(static_cast<double>(out[i].v[0]),
+                   WithinAbs(0.1 * std::cos(2.0 * M_PI * xs[i]), 1e-4));
+    double acc[5];
+    CK(cudaMemcpy(acc, S.sc.fc_acc, 4 * sizeof(double),
+                  cudaMemcpyDeviceToHost));
+    CHECK_THAT(acc[0] / m, WithinRel(4.0, 1e-9));
+    CHECK_THAT(acc[1], WithinAbs(0.0, 1e-25));        // Q = sum m v.F = 0
+    double rcos = 0;
+    for (int i = 0; i < 4; ++i) {
+        const double c = std::cos(2.0 * M_PI * xs[i]);
+        rcos += m * c * c;
+    }
+    CHECK_THAT(acc[2], WithinRel(rcos, 1e-6));         // R = sum m F^2
+    // injected KE this kick = 0.5*R*Adt^2 (Q term vanishes)
+    double ke = 0;
+    for (const auto& q : out)
+        ke += 0.5 * m * double(q.v[0]) * q.v[0];
+    CHECK_THAT(ke, WithinRel(0.5 * rcos * 0.01, 1e-4));
+    // second kick: now Q = sum m v.F = sum m * 0.1*cos * cos = 0.1*R
+    Ops::force_kick(P.p, 4, S.sc, gas, 1, 0.1f, 0);
+    CK(cudaMemcpy(acc, S.sc.fc_acc, 4 * sizeof(double),
+                  cudaMemcpyDeviceToHost));
+    CHECK_THAT(acc[1], WithinRel(0.1 * rcos, 1e-4));
+}
+
+/// Constant-energetics amplitude: returned A satisfies
+/// A*Q + (dt/2)*R*A^2 = eps*M exactly, incl. the cold-start Q ~ 0 limit.
+TEST_CASE("forcing solve_A constant energetics", "[gpu]") {
+    const double eps = 1e8, dt = 1e-7;
+    const double Q = 1e-22, R = 2e-22, M = 4e-22;
+    const double A = fc::solve_A(Q, R, M, eps, dt);
+    CHECK(A > 0);
+    CHECK_THAT(A * Q + 0.5 * dt * R * A * A, WithinRel(eps * M, 1e-12));
+    // cold start: Q = 0 -> A = sqrt(2 eps M / (R dt))
+    const double A0 = fc::solve_A(0.0, R, M, eps, dt);
+    CHECK_THAT(A0, WithinRel(std::sqrt(2.0 * eps * M / (R * dt)), 1e-12));
+    // degenerate guards
+    CHECK(fc::solve_A(Q, 0.0, M, eps, dt) == 0.0);
+    CHECK(fc::solve_A(Q, R, M, 0.0, dt) == 0.0);
+}
+
+/// OU phase diffusion: deterministic with the same rng seed, moves
+/// phases, and leaves the field static at tau <= 0.
+TEST_CASE("forcing OU phases", "[gpu]") {
+    const auto g = unit_grid();
+    auto modes = fc::build_modes(g, 1.0, 3.0, 0.0, 32, 7);
+    auto keep = modes;
+    std::mt19937_64 r1(99), r2(99);
+    fc::ou_advance(modes, 1e-6, 1e-4, r1);
+    bool moved = false;
+    for (std::size_t i = 0; i < modes.size(); ++i)
+        if (modes[i].phi != keep[i].phi) moved = true;
+    CHECK(moved);
+    // determinism: replay from the same table + rng -> same phases
+    fc::ou_advance(keep, 1e-6, 1e-4, r2);
+    for (std::size_t i = 0; i < modes.size(); ++i)
+        CHECK(modes[i].phi == keep[i].phi);
+    // tau <= 0: static
+    fc::ou_advance(modes, 1e-6, 0.0, r1);
+    for (std::size_t i = 0; i < modes.size(); ++i)
+        CHECK(modes[i].phi == keep[i].phi);
 }

@@ -26,6 +26,7 @@
 #include <fstream>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -43,6 +44,7 @@
 #include "io/config.hpp"
 #include "io/hdf5_writer.hpp"
 #include "pp/point_particle.hpp"
+#include "fc/forcing.hpp"
 
 namespace dsmc {
 
@@ -69,6 +71,16 @@ public:
         : cfg_(cfg), mpi_(mpi), cart_(cart), ex_(exch), s_(stream) {
         surf_ = cfg.surf;
         build_grid(dims, coords);
+        if (cfg_.fc.on) {
+            const std::uint64_t fs =
+                cfg_.fc.seed ? cfg_.fc.seed : cfg_.seed;
+            fc_modes_ = fc::build_modes(g_, cfg_.fc.kmin, cfg_.fc.kmax,
+                                        cfg_.fc.chi, cfg_.fc.nmodes, fs);
+            fc_rng_.seed(fs + 0x9e3779b9ULL);
+            if (fc_modes_.empty())
+                throw std::runtime_error(
+                    "forcing: no commensurate modes in the k band");
+        }
         upload_stl();            // device copies + pointer patch into surf_
         allocate();
         init_particles();
@@ -112,6 +124,18 @@ public:
                     "every=%d\n",
                     cfg_.th.T0, cfg_.th.every);
         }
+        if (cfg_.fc.on && mpi_.is_root()) {
+            std::fprintf(stderr,
+                "[dsmc] forcing on: %zu modes k/k0 in [%.2f,%.2f] "
+                "chi=%.2f eps=%.3e m^2/s^3 every=%d%s\n",
+                fc_modes_.size(), cfg_.fc.kmin, cfg_.fc.kmax,
+                cfg_.fc.chi, cfg_.fc.eps, cfg_.fc.every,
+                cfg_.fc.tau > 0 ? " (OU phases)" : " (static field)");
+            if (!cfg_.th.on)
+                std::fprintf(stderr,
+                    "[dsmc] WARNING: forcing without thermostat — T will "
+                    "drift, no statistically stationary state\n");
+        }
     }
     Solver(const Solver&) = delete;
     Solver& operator=(const Solver&) = delete;
@@ -152,6 +176,9 @@ public:
             // bath also absorbs the feedback's thermal bookkeeping
             if (cfg_.th.on && step_ % cfg_.th.every == 0)
                 thermo_step();
+            // velocity forcing — analytic in x, does not need sorted order
+            if (cfg_.fc.on && step_ % cfg_.fc.every == 0)
+                force_step();
 
             if (step_ % c.sample_every == 0) {
                 Ops::sample(cur_, sc_, g_.n_cells, s_);
@@ -282,6 +309,9 @@ private:
         if (cfg_.th.on)
             cell_bytes += g_.n_cells * 3 * sizeof(double)
                           + 4 * sizeof(double);
+        if (cfg_.fc.on)
+            cell_bytes += fc_modes_.size() * sizeof(fc::Mode)
+                          + 4 * sizeof(double);
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
         budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
 
@@ -338,7 +368,11 @@ private:
         }
         if (cfg_.th.on) {
             sc_.th_u   = arena_->carve<double>(3 * g_.n_cells);
-            sc_.th_acc = arena_->carve<double>(4);
+            sc_.th_acc = arena_->carve<double>(5);
+        }
+        if (cfg_.fc.on) {
+            sc_.fc_modes = arena_->carve<fc::Mode>(fc_modes_.size());
+            sc_.fc_acc   = arena_->carve<double>(4);
         }
         fields_dev_   = arena_->carve<Real>(kFieldCount * g_.n_cells);
         sc_.cub_temp_bytes = cub_bytes;
@@ -540,18 +574,19 @@ private:
     ///   3. k_th_apply — v = u + lam*(v-u), e_rot/e_vib *= r_int
     /// lam = sqrt(T0/T) for rescale, sqrt(1+dt_eff/tau*(T0/T-1)) for
     /// berendsen; r_int is the linear energy factor T0/T_rot.
-    /// The removed heat (lam^2-1)*S*fn + (r_int-1)*ER*fn is booked in
-    /// th_erm_ — at statistical stationarity its rate equals the forcing
-    /// injection = dissipation rate.
+    /// Removed heat: translational peculiar KE is S_raw/2 (the Bessel-
+    /// corrected S_corr in g[1] is only for the T estimate — using it
+    /// here would over-book the removal by ~2*n/(n-1)); the internal
+    /// reservoirs take the linear factor, (r_int-1)*ER.
     void thermo_step() {
         using Ops = DeviceOps<Coll>;
         Ops::th_state(cur_, sc_, g_, cfg_.gas, s_);
-        double h[4];
-        cudaMemcpyAsync(h, sc_.th_acc, 4 * sizeof(double),
+        double h[5];
+        cudaMemcpyAsync(h, sc_.th_acc, 5 * sizeof(double),
                         cudaMemcpyDeviceToHost, s_);
         cudaStreamSynchronize(s_);
-        double g[4];
-        MPI_Allreduce(h, g, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double g[5];
+        MPI_Allreduce(h, g, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
         const double T0 = cfg_.th.T0;
         const double dt_eff = cfg_.th.every * cfg_.dt;
@@ -571,9 +606,48 @@ private:
             r_int = 1.0 + w * (T0 / Trot - 1.0);
         }
         Ops::th_apply(cur_, n_, sc_, lam, r_int, s_);
-        th_erm_ += (lam * lam - 1.0) * g[1] * fn_
+        th_erm_ += 0.5 * (lam * lam - 1.0) * g[4] * fn_
                    + (r_int - 1.0) * g[2] * fn_;
         th_last_T_ = Ttr;
+    }
+
+    /// Physical-space velocity forcing (mode-sum, constant energetics):
+    ///   1. host: OU-diffuse the wave-table phases, upload (a few KB)
+    ///   2. k_force_kick — per particle F(x) = sum e cos(k.x+phi),
+    ///      block-reduce {M, Q=sum m v.F, R=sum m F^2} with the pre-kick
+    ///      velocity, then v += A_prev*dt_eff*F
+    ///   3. Allreduce -> exact injected energy for the bookkeeping,
+    ///      and next-step amplitude via the constant-energetics
+    ///      quadratic A*Q + (dt/2)R*A^2 = eps*M (Bassenne 2016).
+    /// A is applied one step after its Q,R were measured — a lag of one
+    /// coupling step, so the injection converges to eps on average
+    /// rather than exactly per step (the variance is O(dt)).
+    void force_step() {
+        using Ops = DeviceOps<Coll>;
+        const double dt_eff = cfg_.fc.every * cfg_.dt;
+        fc::ou_advance(fc_modes_, dt_eff, cfg_.fc.tau, fc_rng_);
+        cudaMemcpyAsync(sc_.fc_modes, fc_modes_.data(),
+                        fc_modes_.size() * sizeof(fc::Mode),
+                        cudaMemcpyHostToDevice, s_);
+        Ops::force_kick(cur_, n_, sc_, cfg_.gas,
+                        static_cast<Index>(fc_modes_.size()),
+                        static_cast<float>(fc_A_ * dt_eff), s_);
+        double h[4];
+        cudaMemcpyAsync(h, sc_.fc_acc, 4 * sizeof(double),
+                        cudaMemcpyDeviceToHost, s_);
+        cudaStreamSynchronize(s_);
+        double g[4];
+        MPI_Allreduce(h, g, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+        // real injected energy this step (bookkeeping uses THIS step's
+        // measured Q,R, so it is exact regardless of A's lag)
+        fc_ein_ += (fc_A_ * dt_eff * g[1]
+                    + 0.5 * fc_A_ * fc_A_ * dt_eff * dt_eff * g[2]) * fn_;
+        fc_Q_ = g[1];
+        fc_A_ = cfg_.fc.amax > 0
+            ? std::min(fc::solve_A(g[1], g[2], g[0], cfg_.fc.eps, dt_eff),
+                       cfg_.fc.amax)
+            : fc::solve_A(g[1], g[2], g[0], cfg_.fc.eps, dt_eff);
     }
 
     void migrate() {
@@ -668,6 +742,15 @@ private:
                 th_last_T_, th_erm_,
                 dE / (cfg_.diag_every * cfg_.dt));
             th_erm_pv_ = th_erm_;
+        }
+        if (cfg_.fc.on && mpi_.is_root()) {
+            const double dE = fc_ein_ - fc_ein_pv_;
+            std::fprintf(stderr,
+                "[dsmc]   forcing: A=%.3e m/s^2  E_in=%.4e J  "
+                "P_in=%.4e W  Q=%.4e\n",
+                fc_A_, fc_ein_,
+                dE / (cfg_.diag_every * cfg_.dt), fc_Q_);
+            fc_ein_pv_ = fc_ein_;
         }
         overflow_ = 0; migrated_ = 0;
         phase_ms_.fill(0.0);
@@ -777,6 +860,14 @@ private:
     double th_erm_    = 0.0;   ///< cumulative removed heat [J]
     double th_erm_pv_ = 0.0;   ///< value at previous diagnostics print
     double th_last_T_ = 0.0;   ///< last measured global T_tr [K]
+
+    // --- mode-sum forcing state ---
+    std::vector<fc::Mode> fc_modes_;   ///< wave table (replicated, seeded)
+    std::mt19937_64       fc_rng_;     ///< OU phase-diffusion stream
+    double fc_A_    = 0.0;  ///< current kick amplitude [m/s^2]
+    double fc_ein_  = 0.0;  ///< cumulative injected energy [J]
+    double fc_ein_pv_ = 0.0;
+    double fc_Q_    = 0.0;  ///< last measured sum m v.F
 };
 
 } // namespace dsmc

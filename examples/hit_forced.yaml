@@ -1,0 +1,53 @@
+# Smoke: forced homogeneous isotropic turbulence from rest.
+#
+# Uniform N2 in a periodic box, mode-sum forcing in the k0..2k0 shell
+# (solenoidal only), isothermal bath holding T0.  Expected: u_rms grows
+# for a few eddy turnover times, then statistically stationary with
+# P_in ~ eps*M ~ P_th (bath removes exactly what forcing injects).
+#
+# eps estimate: u' ~ 100 m/s over lambda_int ~ L/4 = 6.4 mm ->
+# eps ~ u'^3 / lambda ~ 1.6e8 m^2/s^3.  tau_corr ~ L/(2 pi u') ~ 4e-5 s.
+
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.0256, 0.0256, 0.0256]
+  cells: [32, 32, 32]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.06e21
+  ic: uniform
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+forcing:
+  nmodes: 64
+  kmin: 1.0
+  kmax: 2.0
+  chi: 0.0
+  eps: 1.6e8
+  tau: 4.0e-5
+  every: 1
+
+thermostat:
+  T0: 300.0
+  type: rescale
+  every: 10
+
+run:
+  dt: 2.0e-7
+  steps: 3000
+  ppc: 20
+  sample_every: 10
+  diag_every: 250
+  output_every: 1000
+  seed: 20261013
+  output_prefix: output/hit_forced

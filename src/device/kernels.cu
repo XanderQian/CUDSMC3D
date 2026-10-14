@@ -1072,8 +1072,11 @@ __global__ void k_pp_feedback(Particle* p, const Index* cell_off,
 /// weighted by n/(n-1) — the bulk velocity is estimated from the same n
 /// particles, so the raw sum is biased low by (n-1)/n (sample-variance /
 /// Bessel correction); cells with n < 2 carry no measurable peculiar
-/// energy and are skipped.  acc = {N, S, E_rot, Z_rot} via atomicAdd —
-/// a handful of doubles, one add per cell, no contention concern.
+/// energy and are skipped.  acc = {N, S_corr, E_rot, Z_rot, S_raw}:
+/// S_corr feeds the T estimate, S_raw is the unccorrected sum used for
+/// the removed-heat bookkeeping — the real peculiar KE is S_raw/2, and
+/// neither the 1/2 nor the Bessel factor can be recovered downstream.
+/// atomicAdd per cell: a handful of doubles, no contention concern.
 __global__ void k_th_state(const Particle* p, const Index* cell_off,
                            Index n_cells, SpeciesTable gas,
                            double* th_u, double* acc) {
@@ -1110,6 +1113,7 @@ __global__ void k_th_state(const Particle* p, const Index* cell_off,
         atomicAdd(acc + 1, et2 * cnt / static_cast<double>(cnt - 1));
     atomicAdd(acc + 2, ser);
     atomicAdd(acc + 3, szr);
+    atomicAdd(acc + 4, et2);
 }
 
 /// Pass 2: one thread per sorted particle.  v' = u + lam*(v - u) scales
@@ -1126,6 +1130,62 @@ __global__ void k_th_apply(Particle* p, Index n, const Index* cell_s,
     if (r_int != 1.0) {
         p[i].e_rot = static_cast<VReal>(p[i].e_rot * r_int);
         p[i].e_vib = static_cast<VReal>(p[i].e_vib * r_int);
+    }
+}
+
+// -------------------------------------------------------------- forcing ---
+
+/// Physical-space mode-sum forcing: per particle, evaluate
+///   F(x) = sum_i  e_i cos(k_i . x + phi_i)
+/// accumulate {M, Q, R} = {sum m, sum m v.F, sum m F^2} with the
+/// pre-kick velocity, then v += Adt*F.  The mode field is analytic in
+/// x, so this kernel does not need the sorted order or cell offsets.
+/// Block-tree reduction keeps the three global atomicAdds to one per
+/// block (a per-particle atomic on 3 doubles would serialize the whole
+/// device at 1e8 particles).
+__global__ void k_force_kick(Particle* p, Index n, const fc::Mode* modes,
+                             int nmodes, float Adt, SpeciesTable gas,
+                             double* acc) {
+    __shared__ double sm[256], sq[256], sr[256];
+    const int t = threadIdx.x;
+    const Index i = blockIdx.x * blockDim.x + t;
+    double am = 0, aq = 0, ar = 0;
+    if (i < n && !p[i].flag) {
+        Particle& q = p[i];
+        const float x = q.x[0], y = q.x[1], z = q.x[2];
+        float fx = 0.f, fy = 0.f, fz = 0.f;
+        for (int m2 = 0; m2 < nmodes; ++m2) {
+            const fc::Mode md = modes[m2];
+            const float c = cosf(md.k[0] * x + md.k[1] * y +
+                                 md.k[2] * z + md.phi);
+            fx += md.e[0] * c; fy += md.e[1] * c; fz += md.e[2] * c;
+        }
+        const double mm = gas.sp[q.species].mass;
+        am = mm;
+        aq = mm * (static_cast<double>(q.v[0]) * fx +
+                   static_cast<double>(q.v[1]) * fy +
+                   static_cast<double>(q.v[2]) * fz);
+        ar = mm * (static_cast<double>(fx) * fx +
+                   static_cast<double>(fy) * fy +
+                   static_cast<double>(fz) * fz);
+        if (Adt != 0.f) {
+            q.v[0] = static_cast<VReal>(q.v[0] + Adt * fx);
+            q.v[1] = static_cast<VReal>(q.v[1] + Adt * fy);
+            q.v[2] = static_cast<VReal>(q.v[2] + Adt * fz);
+        }
+    }
+    sm[t] = am; sq[t] = aq; sr[t] = ar;
+    __syncthreads();
+    for (int w = 128; w > 0; w >>= 1) {
+        if (t < w) {
+            sm[t] += sm[t + w]; sq[t] += sq[t + w]; sr[t] += sr[t + w];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        atomicAdd(acc + 0, sm[0]);
+        atomicAdd(acc + 1, sq[0]);
+        atomicAdd(acc + 2, sr[0]);
     }
 }
 
@@ -1235,7 +1295,7 @@ template <class Coll>
 void DeviceOps<Coll>::th_state(const Particle* p_sorted,
                                const DeviceScratch& sc, const Grid& g,
                                const SpeciesTable& gas, cudaStream_t s) {
-    cudaMemsetAsync(sc.th_acc, 0, 4 * sizeof(double), s);
+    cudaMemsetAsync(sc.th_acc, 0, 5 * sizeof(double), s);
     k_th_state<<<blocks(g.n_cells), 256, 0, s>>>(
         p_sorted, sc.cell_off, g.n_cells, gas, sc.th_u, sc.th_acc);
 }
@@ -1246,6 +1306,17 @@ void DeviceOps<Coll>::th_apply(Particle* p_sorted, Index n,
                                double lam, double r_int, cudaStream_t s) {
     k_th_apply<<<blocks(n), 256, 0, s>>>(
         p_sorted, n, sc.cell_id_s, sc.th_u, lam, r_int);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::force_kick(Particle* p, Index n,
+                                 const DeviceScratch& sc,
+                                 const SpeciesTable& gas, Index nmodes,
+                                 float Adt, cudaStream_t s) {
+    cudaMemsetAsync(sc.fc_acc, 0, 4 * sizeof(double), s);
+    k_force_kick<<<blocks(n), 256, 0, s>>>(
+        p, n, sc.fc_modes, static_cast<int>(nmodes), Adt, gas,
+        sc.fc_acc);
 }
 
 template <class Coll>
