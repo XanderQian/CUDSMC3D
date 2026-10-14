@@ -750,8 +750,9 @@ __global__ void k_collide(Particle* p, const Index* cell_off, Index n_cells,
     if (emax <= 0.f) emax = sigcr_floor;
 
     const float nsel_f = 0.5f * N * N * fn * emax * dt * inv_v;
-    Index nsel = static_cast<Index>(nsel_f);
-    if (rng.uniform() < nsel_f - nsel) ++nsel;              // stochastic round
+    Index nsel = static_cast<Index>(fminf(nsel_f, static_cast<float>(4 * N)));
+    if (nsel < 4 * N && rng.uniform() < nsel_f - static_cast<float>(nsel))
+        ++nsel;                                             // stochastic round
 
     Index ncoll = 0;
     for (Index t = 0; t < nsel; ++t) {
@@ -2099,11 +2100,12 @@ __global__ void k_amr_decide(const AmrLeaf* leaves, Index n_leaves,
         if (near_surf) want_lvl = max(want_lvl, prm.surf_level);
     }
 
-    // 3. Local mean-free-path criterion (dx / lambda_mfp)
-    if (nsamp > 0 && prm.kn_split > 0.f) {
+    // 3. Local mean-free-path criterion (dx / lambda_mfp), applied only to
+    // unobstructed / mostly-fluid cells (cut cells are governed by surf_level)
+    const float vscale = prm.vol_scale(cur_lvl);
+    if (nsamp > 0 && prm.kn_split > 0.f && flow_frac[c] >= 0.5f * vscale) {
         const double nb = accum[c].n / static_cast<double>(nsamp);
-        const double v_eff = g.cell_vol *
-            static_cast<double>(fmaxf(flow_frac[c], 1e-9f));
+        const double v_eff = g.cell_vol * static_cast<double>(flow_frac[c]);
         if (nb > 0.0 && v_eff > 0.0) {
             const double dens = nb * static_cast<double>(fn) / v_eff;
             const double dref = gas.sp[0].d_ref;
@@ -2132,6 +2134,11 @@ __global__ void k_amr_decide(const AmrLeaf* leaves, Index n_leaves,
 
 /// Pass 2: resolve sibling coarsening requests and populate per-leaf counts
 /// for the CUB prefix sums (`leaf_cnt` and `node_cnt`).
+/// Race-free invariant: `k_amr_decide` marks coarsen candidates with
+/// `action[c] = -1` (< 0) and non-coarsening leaves with `>= 0`.  Here we
+/// test `action[sib_leaf] < 0` and only ever write negative outcomes
+/// (`-1` = coarsen leader, `-2` = absorbed sibling, `-3` = coarsen rejected
+/// -> keep), so the sign `action < 0` is invariant across concurrent warps.
 __global__ void k_amr_resolve_siblings(const AmrLeaf* leaves, Index n_leaves,
                                        const Index* nodes, AmrParams prm,
                                        std::int8_t* action,
@@ -2140,14 +2147,14 @@ __global__ void k_amr_resolve_siblings(const AmrLeaf* leaves, Index n_leaves,
     if (c >= n_leaves) return;
     const AmrLeaf lf = leaves[c];
     const int K = prm.n_children();
-    std::int8_t act = action[c];
+    const std::int8_t act = action[c];
 
     if (act == 1) {
         leaf_cnt[c] = K;
         node_cnt[c] = K;
         return;
     }
-    if (act == -1 && lf.parent_node >= 0) {
+    if (act < 0 && lf.parent_node >= 0) {
         const Index base = lf.node_idx - static_cast<Index>(lf.child_slot);
         bool all_coarsen = true;
         for (int oct = 0; oct < K; ++oct) {
@@ -2155,12 +2162,13 @@ __global__ void k_amr_resolve_siblings(const AmrLeaf* leaves, Index n_leaves,
             if (sval >= 0) { all_coarsen = false; break; }  // sibling is internal
             const Index sib_leaf = ~sval;
             if (sib_leaf < 0 || sib_leaf >= n_leaves ||
-                action[sib_leaf] != -1) {
+                action[sib_leaf] >= 0) {
                 all_coarsen = false; break;
             }
         }
         if (all_coarsen) {
             if (lf.child_slot == 0) {
+                action[c]   = -1;   // coarsen leader
                 leaf_cnt[c] = 1;
                 node_cnt[c] = 0;
             } else {
@@ -2170,14 +2178,14 @@ __global__ void k_amr_resolve_siblings(const AmrLeaf* leaves, Index n_leaves,
             }
             return;
         }
-        action[c] = 0;
+        action[c] = -3;             // rejected -> keep (stays < 0!)
     }
     leaf_cnt[c] = 1;
     node_cnt[c] = 0;
 }
 
 /// Pass 4: rebuild `leaves_alt`, update `nodes[]` / `node_parent[]` /
-/// `node_slot[]`, and carry over `sigcrmax` into `accum_alt`.
+/// `node_slot[]`, and carry over `CellAccum` moments into `accum_alt`.
 __global__ void k_amr_rebuild(const AmrLeaf* leaves, Index n_leaves,
                               const std::int8_t* action,
                               const Index* leaf_off, const Index* node_off,
@@ -2189,22 +2197,20 @@ __global__ void k_amr_rebuild(const AmrLeaf* leaves, Index n_leaves,
     const Index c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n_leaves) return;
     const std::int8_t act = action[c];
-    if (act == -2) return;   // absorbed sibling
+    if (act == -2) return;   // absorbed sibling in a coarsening group
 
     const AmrLeaf lf = leaves[c];
     const Index out_leaf = leaf_off[c];
     const int K = prm.n_children();
 
-    if (act == 0) {
-        leaves_alt[out_leaf]  = lf;
-        nodes[lf.node_idx]    = ~out_leaf;
-        CellAccum ac{};
-        ac.sigcrmax           = accum[c].sigcrmax;
-        accum_alt[out_leaf]   = ac;
+    if (act == 0 || act == -3) {
+        leaves_alt[out_leaf] = lf;
+        nodes[lf.node_idx]   = ~out_leaf;
+        accum_alt[out_leaf]  = accum[c];
         return;
     }
 
-    if (act == 1) {
+    if (act == 1) {   // split (1 -> K)
         const Index child_base = n_nodes_old + node_off[c];
         nodes[lf.node_idx] = child_base;
         const float cdx[3] = {
@@ -2212,6 +2218,16 @@ __global__ void k_amr_rebuild(const AmrLeaf* leaves, Index n_leaves,
             0.5f * lf.dx[1],
             prm.is_2d ? lf.dx[2] : 0.5f * lf.dx[2]
         };
+        const double invK = 1.0 / static_cast<double>(K);
+        CellAccum ch_acc = accum[c];
+        ch_acc.n        *= invK;
+        ch_acc.vsum[0]  *= invK;
+        ch_acc.vsum[1]  *= invK;
+        ch_acc.vsum[2]  *= invK;
+        ch_acc.v2sum    *= invK;
+        ch_acc.esum_rot *= invK;
+        ch_acc.esum_vib *= invK;
+        ch_acc.ncoll     = accum[c].ncoll / K;
         for (int oct = 0; oct < K; ++oct) {
             const Index cid   = out_leaf + oct;
             const Index cnode = child_base + oct;
@@ -2230,23 +2246,31 @@ __global__ void k_amr_rebuild(const AmrLeaf* leaves, Index n_leaves,
             ch.level       = static_cast<std::uint8_t>(lf.level + 1);
             ch.child_slot  = static_cast<std::uint8_t>(oct);
             leaves_alt[cid] = ch;
-
-            CellAccum ac{};
-            ac.sigcrmax    = accum[c].sigcrmax;
-            accum_alt[cid] = ac;
+            accum_alt[cid]  = ch_acc;
         }
         return;
     }
 
-    // act == -1: sibling 0 merges K siblings back into their parent node
+    // act == -1: coarsen leader merges K siblings back into their parent node
     const Index pnode = lf.parent_node;
-    double max_sigcr = accum[c].sigcrmax;
+    CellAccum par_acc = accum[c];
     for (int oct = 1; oct < K; ++oct) {
         const Index sval = nodes[lf.node_idx + oct];
         if (sval < 0) {
             const Index sib = ~sval;
-            if (sib >= 0 && sib < n_leaves && accum[sib].sigcrmax > max_sigcr)
-                max_sigcr = accum[sib].sigcrmax;
+            if (sib >= 0 && sib < n_leaves) {
+                const CellAccum& sa = accum[sib];
+                par_acc.n        += sa.n;
+                par_acc.vsum[0]  += sa.vsum[0];
+                par_acc.vsum[1]  += sa.vsum[1];
+                par_acc.vsum[2]  += sa.vsum[2];
+                par_acc.v2sum    += sa.v2sum;
+                par_acc.esum_rot += sa.esum_rot;
+                par_acc.esum_vib += sa.esum_vib;
+                par_acc.ncoll    += sa.ncoll;
+                if (sa.sigcrmax > par_acc.sigcrmax)
+                    par_acc.sigcrmax = sa.sigcrmax;
+            }
         }
     }
     nodes[pnode] = ~out_leaf;
@@ -2262,10 +2286,7 @@ __global__ void k_amr_rebuild(const AmrLeaf* leaves, Index n_leaves,
     par.level       = static_cast<std::uint8_t>(lf.level - 1);
     par.child_slot  = node_slot[pnode];
     leaves_alt[out_leaf] = par;
-
-    CellAccum ac{};
-    ac.sigcrmax         = max_sigcr;
-    accum_alt[out_leaf] = ac;
+    accum_alt[out_leaf]  = par_acc;
 }
 
 /// Fold adaptive leaf accumulators back onto the Level-0 root cells

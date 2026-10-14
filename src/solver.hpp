@@ -236,7 +236,8 @@ public:
                 ++nsamp_;
             }
             if (cfg_.amr.on && cfg_.amr.every > 0 &&
-                step_ % cfg_.amr.every == 0) {
+                step_ % cfg_.amr.every == 0 &&
+                step_ % c.output_every != 0) {
                 Ops::amr_adapt(sc_, g_, c.gas, surf_, amr_prm_, fn_,
                                std::max<Index>(nsamp_, 1), s_);
             }
@@ -915,6 +916,11 @@ private:
                 dE / (cfg_.diag_every * cfg_.dt), fc_Q_);
             fc_ein_pv_ = fc_ein_;
         }
+        if (cfg_.amr.on && mpi_.is_root()) {
+            std::fprintf(stderr,
+                "[dsmc]   amr: leaves=%d / %d (root=%d)\n",
+                sc_.amr_n_leaves, sc_.amr_max_cells, g_.n_cells);
+        }
         overflow_ = 0; migrated_ = 0;
         phase_ms_.fill(0.0);
     }
@@ -922,6 +928,26 @@ private:
     void write_output() {
         using Ops = DeviceOps<Coll>;
         if (nsamp_ == 0) nsamp_ = 1;
+        const Index nsamp_cur = nsamp_;
+        const Index n_amr = (cfg_.amr.on && sc_.amr_n_leaves > 0)
+                            ? sc_.amr_n_leaves : 0;
+        std::vector<AmrLeaf>   h_leaves;
+        std::vector<CellAccum> h_lacc;
+        std::vector<float>     h_lff;
+        if (n_amr > 0 && mpi_.size() == 1) {
+            h_leaves.resize(static_cast<std::size_t>(n_amr));
+            h_lacc.resize(static_cast<std::size_t>(n_amr));
+            h_lff.resize(static_cast<std::size_t>(n_amr));
+            cudaMemcpyAsync(h_leaves.data(), sc_.amr_leaves,
+                            n_amr * sizeof(AmrLeaf),
+                            cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(h_lacc.data(), sc_.accum,
+                            n_amr * sizeof(CellAccum),
+                            cudaMemcpyDeviceToHost, s_);
+            cudaMemcpyAsync(h_lff.data(), sc_.flow_frac,
+                            n_amr * sizeof(float),
+                            cudaMemcpyDeviceToHost, s_);
+        }
         if (cfg_.amr.on && sc_.amr_n_leaves > 0)
             Ops::amr_macro_to_root(sc_, fields_dev_, g_, fn_, cfg_.gas,
                                    nsamp_, s_);
@@ -959,6 +985,91 @@ private:
                    step_ * cfg_.dt,
                    gdims_, goff_, ldims_, g_.glo, g_.dx,
                    fields, hvel_.data());
+
+        if (n_amr > 0 && mpi_.size() == 1 && mpi_.is_root()) {
+            const std::string h5file =
+                std::format("{}_{:06d}.h5", cfg_.output_prefix, step_);
+            hid_t f = H5Fopen(h5file.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+            if (f >= 0) {
+                const hsize_t nl = static_cast<hsize_t>(n_amr);
+                std::vector<float>  lo_v(3 * nl), dx_v(3 * nl);
+                std::vector<int>    lvl_v(nl);
+                std::vector<double> nd_v(nl, 0.0), tt_v(nl, 0.0),
+                                    vel_v(3 * nl, 0.0);
+                const double mass = cfg_.gas.mass_avg;
+                for (hsize_t i = 0; i < nl; ++i) {
+                    for (int d = 0; d < 3; ++d) {
+                        lo_v[3*i + d] = h_leaves[i].lo[d];
+                        dx_v[3*i + d] = h_leaves[i].dx[d];
+                    }
+                    lvl_v[i] = h_leaves[i].level;
+                    const CellAccum& a = h_lacc[i];
+                    const double nb = a.n / static_cast<double>(nsamp_cur);
+                    const int sh = (amr_prm_.is_2d ? 2 : 3) *
+                                   static_cast<int>(h_leaves[i].level);
+                    const float vscale = 1.0f / static_cast<float>(1u << sh);
+                    const double ff = (nb >= 1e-9)
+                        ? static_cast<double>(std::max(h_lff[i], vscale / 64.f))
+                        : static_cast<double>(h_lff[i]);
+                    const double veff = g_.cell_vol * ff;
+                    if (nb >= 1e-9 && veff > 0.0) {
+                        nd_v[i] = nb * fn_ / veff;
+                        const double ux = a.vsum[0] / a.n;
+                        const double uy = a.vsum[1] / a.n;
+                        const double uz = a.vsum[2] / a.n;
+                        const double u2 = ux*ux + uy*uy + uz*uz;
+                        tt_v[i] = mass * (a.v2sum / a.n - u2) /
+                                  (3.0 * kBoltzmann);
+                        vel_v[3*i + 0] = ux;
+                        vel_v[3*i + 1] = uy;
+                        vel_v[3*i + 2] = uz;
+                    }
+                }
+                auto wr2_f32 = [&](const char* nm, const std::vector<float>& v) {
+                    hsize_t dm[2] = {nl, 3};
+                    hid_t sp = H5Screate_simple(2, dm, nullptr);
+                    hid_t ds = H5Dcreate2(f, nm, H5T_NATIVE_FLOAT, sp,
+                                          H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                    H5Dwrite(ds, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL,
+                             H5P_DEFAULT, v.data());
+                    H5Dclose(ds); H5Sclose(sp);
+                };
+                auto wr1_i32 = [&](const char* nm, const std::vector<int>& v) {
+                    hsize_t dm[1] = {nl};
+                    hid_t sp = H5Screate_simple(1, dm, nullptr);
+                    hid_t ds = H5Dcreate2(f, nm, H5T_NATIVE_INT, sp,
+                                          H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                    H5Dwrite(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL,
+                             H5P_DEFAULT, v.data());
+                    H5Dclose(ds); H5Sclose(sp);
+                };
+                auto wr1_f64 = [&](const char* nm, const std::vector<double>& v) {
+                    hsize_t dm[1] = {nl};
+                    hid_t sp = H5Screate_simple(1, dm, nullptr);
+                    hid_t ds = H5Dcreate2(f, nm, H5T_NATIVE_DOUBLE, sp,
+                                          H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                    H5Dwrite(ds, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL,
+                             H5P_DEFAULT, v.data());
+                    H5Dclose(ds); H5Sclose(sp);
+                };
+                auto wr2_f64 = [&](const char* nm, const std::vector<double>& v) {
+                    hsize_t dm[2] = {nl, 3};
+                    hid_t sp = H5Screate_simple(2, dm, nullptr);
+                    hid_t ds = H5Dcreate2(f, nm, H5T_NATIVE_DOUBLE, sp,
+                                          H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                    H5Dwrite(ds, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL,
+                             H5P_DEFAULT, v.data());
+                    H5Dclose(ds); H5Sclose(sp);
+                };
+                wr2_f32("amr_lo",             lo_v);
+                wr2_f32("amr_dx",             dx_v);
+                wr1_i32("amr_level",          lvl_v);
+                wr1_f64("amr_number_density", nd_v);
+                wr1_f64("amr_temperature_tr", tt_v);
+                wr2_f64("amr_velocity",       vel_v);
+                H5Fclose(f);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ data

@@ -1,0 +1,54 @@
+# 2-D cylinder cross-flow with GPU-native Quadtree AMR (64x64 root -> max_level 4)
+#
+#   Root grid : 64 x 64 x 1  (dx_0 = 800 um = 8 * lambda_inf)
+#   max_level : 4            (dx_4 = 50 um  = 0.5 * lambda_inf, 1024x1024 equiv.)
+#   Cylinder  : D = 10 mm at (15.0, 25.6) mm, Kn_D = 0.01, Mach 5 (1766 m/s)
+#   ppc       : 256 per root cell (~1.05M sim particles total)
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [0.0512, 0.0512, 4.0e-4]
+  cells: [64, 64, 1]
+
+surfaces:
+  - type: circle
+    center: [0.015, 0.0256, 2.0e-4]
+    radius: 0.005
+    T: 300.0
+    alpha: 1.0
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.294e22
+  v0: [1766.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [1766.0, 0.0, 0.0], n_in: 1.294e22}
+  x+: {type: outlet}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+amr:
+  max_level: 4
+  max_cells: 65536
+  every: 250
+  surf_level: 4
+  surf_band: 1.8
+  kn_split: 8.5
+  kn_merge: 3.5
+  min_ppc: 2
+
+run:
+  steps: 4000
+  dt: 2.0e-8
+  ppc: 256
+  sample_every: 5
+  diag_every: 500
+  output_every: 1000
+  seed: 20261014
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/cyl_amr_64x64_ma5
