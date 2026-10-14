@@ -174,6 +174,49 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   `allocate()` — the arena budget undercounts otherwise and `carve`
   throws std::bad_alloc at larger grids.
 
+## Point particles (src/pp/, SPARTA fix point/particle port)
+
+- UNRESOLVED two-phase coupling (Shin et al. 2024): grains feel the gas
+  through analytic drag (Singh 2022 correlation by default, or a
+  Cd(speed-ratio) `drag_table`) + gravity, and return momentum/energy to
+  the gas as a mean-field cell source.  NOT geometric — gas particles
+  never collide with them; resolved finite-size grains stay on
+  `surfaces:`.
+- Population lives on the HOST (`pp::Sys`, src/pp/point_particle.hpp),
+  partitioned by the regular cell-owner map; migration is an Alltoallv
+  of POD `PointParticle` records once per coupling step.
+- Per-coupling-step pipeline in `Solver::pp_step` (runs AFTER
+  sort+collide, needs the sorted array + `sc_.cell_off`):
+  `k_pp_cellstate` (1 thread/cell, two-pass moments + Wilke/VSS
+  transport, uses `flow_frac` for the cell volume) -> `k_pp_gather` of
+  touched cells only -> host `couple()` over `dt_eff = every*dt`
+  (EMA-smoothed state if `smooth>1`, sub-segment walk with outflow
+  kill / wall clamp / periodic wrap / specular surf bounce via
+  `surf::to_local` + level set + bisection) -> `k_pp_feedback` ->
+  `migrate()`.
+- Feedback = SPARTA Eq.(14)-(21): cell bulk shift `du = fnum_s*F*dt /
+  m_cell`, then peculiar-velocity rescale `phi = sqrt(1+de_th/etr)`
+  when |de_th| <= 1e-4*etr else scale-from-zero on total KE (single-
+  particle / huge-demand cells), `e_rot *= rotfac`.  Deposits are
+  merged per cell on the host so each cell is touched once.
+- `fnum_s` semantics: REAL grains per tracked point particle — the
+  deposit is multiplied by fnum_s before being applied to the gas.
+  Sanity bound: fnum_s * m_grain * N_pp must stay small vs the gas mass
+  in the domain (fnum_s=1e8 on 4 grains in the pp_drag box once kicked
+  cells to 1e7 m/s — check solid/gas mass ratio before scaling up).
+- YAML `point_particles:` {file, every, feedback, drag: singh|table,
+  drag_table, fnum_s, gravity, smooth, sigma, surf, surf_e, max_pp,
+  traj, traj_every}; file rows are `id type x y z vx vy vz d T rho cp`.
+  `pc.on` must be set explicitly when filling `pp::Config` — the flag
+  defaults false and silently disables the coupling loop.
+- Diagnostics: `pp | N=.. |p|=.. KE=.. cum|imp|=..` line under the step
+  line; `cum|imp|` is the total applied interphase impulse (real units,
+  fnum_s folded in) and matches the gas momentum delta in the drag
+  smoke test.
+- Deferred to later phases: GSS heat transfer + particle T evolution
+  (sigma is parsed but only enters Singh's cdfm term), DEM soft-sphere
+  contacts, HDF5 particle dump (CSV trajectory exists via traj).
+
 ## Layout
 
 ```
@@ -188,6 +231,9 @@ src/surf/      analytic_body.hpp (quadric+stl bodies, SurfTable, surf::*)
 src/device/    kernels.cu + device_ops.cuh (DeviceOps<Coll> facade)
 src/parallel/  mpi_env, nccl_comm, route_table, exchange (hybrid)
 src/io/        config (yaml), hdf5_writer, xdmf
+src/pp/        pp_types.hpp (PointParticle/CellState/Deposit POD),
+               point_particle.hpp (host Sys: load, EMA, drag, walk,
+               migrate, traj) — unresolved two-phase coupling
 src/solver.hpp src/main.cpp
 tests/         Catch2 host+GPU; MPI tests in a separate binary
 examples/      couette3d / advect3d / fourier3d / shock3d /
@@ -195,4 +241,5 @@ examples/      couette3d / advect3d / fourier3d / shock3d /
                ellipse_kn001_ma5 / cylinder_couette / free_sphere /
                sphere_stl_ma5 + apollo_kn001_ma5 (STL bodies)
                + sphere.stl / apollo_cm.stl / gen_apollo_stl.py
+               + pp_drag (point-particle coupling smoke)
 ```

@@ -70,7 +70,8 @@ include(Catch)
 
 add_executable(dsmc_tests
     tests/test_core.cpp tests/test_grid.cpp
-    tests/test_config.cpp tests/test_surf.cpp tests/test_gpu.cpp)
+    tests/test_config.cpp tests/test_surf.cpp tests/test_gpu.cpp
+    tests/test_pp.cpp)
 target_include_directories(dsmc_tests PRIVATE src ${HDF5_INCLUDE_DIRS})
 target_link_libraries(dsmc_tests PRIVATE
     dsmc_kernels dsmc_io yaml-cpp MPI::MPI_CXX CUDA::cudart

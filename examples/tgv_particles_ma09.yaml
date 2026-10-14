@@ -1,0 +1,45 @@
+# TGV + 4 finite-size free particles, McMullen PRL'22 high-Ma row:
+#   Re = rho V L/mu ~ 1500, Ma = V/a0 = 0.9, Kn = 9.71e-4 (same Ar gas/L).
+#   V = 0.9 a0 = 277 m/s;  t* = tV/L at 6000 steps x dt=1e-9 -> 16.6.
+#   4 spheres r=30 um at quadrant centres (+-pi L/2, +-pi L/2, 0), rho_p=500
+#   kg/m^3, free bodies -> two-way coupled, wrap on all periodic faces.
+domain:
+  lo:   [-3.14159e-4, -3.14159e-4, -3.14159e-4]
+  hi:   [ 3.14159e-4,  3.14159e-4,  3.14159e-4]
+  cells: [256, 256, 256]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 273.0
+  n0: 1.334e25
+  ic: tgv
+  ic_u0: 277.0
+
+surfaces:
+  - {type: sphere, center: [-1.5708e-4, -1.5708e-4, 0.0], radius: 3.0e-5,
+     T: 273.0, alpha: 1.0, mass: 5.65e-11}
+  - {type: sphere, center: [ 1.5708e-4, -1.5708e-4, 0.0], radius: 3.0e-5,
+     T: 273.0, alpha: 1.0, mass: 5.65e-11}
+  - {type: sphere, center: [-1.5708e-4,  1.5708e-4, 0.0], radius: 3.0e-5,
+     T: 273.0, alpha: 1.0, mass: 5.65e-11}
+  - {type: sphere, center: [ 1.5708e-4,  1.5708e-4, 0.0], radius: 3.0e-5,
+     T: 273.0, alpha: 1.0, mass: 5.65e-11}
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  dt: 1.0e-9
+  steps: 6000
+  ppc: 20
+  sample_every: 600
+  diag_every: 300
+  output_every: 600
+  seed: 20261114
+  output_prefix: output/tgvp

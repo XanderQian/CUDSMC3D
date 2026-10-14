@@ -27,6 +27,7 @@
 #include "mesh/structured_grid.hpp"
 #include "particle/particle.hpp"
 #include "bc/boundary.hpp"
+#include "pp/pp_types.hpp"
 #include "device/device_ops.cuh"
 
 namespace dsmc {
@@ -124,8 +125,8 @@ __device__ bool inside_any_body(const SurfTable& surf, const Grid& g,
 // ------------------------------------------------------------ init kernel --
 
 __global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
-                       SpeciesTable gas, float kT,
-                       float tx, float ty, float tz,
+                       SpeciesTable gas, float T0,
+                       float tx, float ty, float tz, float tgv_u0,
                        SurfTable surf, std::uint64_t seed) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -138,13 +139,43 @@ __global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
     const std::uint8_t sp_i = gas.draw(rng.uniform());
     q.species = sp_i;
     const SpeciesParams& sp = gas.sp[sp_i];
-    const float sigma = sqrtf(kT / static_cast<float>(sp.mass));
+    const float m = static_cast<float>(sp.mass);
+    const float kB = static_cast<float>(kBoltzmann);
 
+    float px, py, pz;
     for (int d = 0; d < 3; ++d)
         q.x[d] = static_cast<VReal>(g.lo[d] + (cc[d] + rng.uniform()) * g.dx[d]);
-    q.v[0] = gauss(rng) * sigma + tx;
-    q.v[1] = gauss(rng) * sigma + ty;
-    q.v[2] = gauss(rng) * sigma + tz;
+    px = static_cast<float>(q.x[0]); py = static_cast<float>(q.x[1]);
+    pz = static_cast<float>(q.x[2]);
+
+    float Tl = T0;
+    float dv[3] = {tx, ty, tz};
+    if (tgv_u0 > 0.f) {
+        // 3-D Taylor-Green vortex, one period per axis:
+        //   u = U0 sin(px)cos(py)cos(pz),  v = -U0 cos(px)sin(py)cos(pz)
+        // plus the compressible pressure field folded into T(x) at
+        // uniform density:  T = T0 + m u0^2/(16 kB) * [cos 2px + cos 2py]
+        //                    * [cos 2pz + 2]
+        const float kx = 6.2831853f /
+            (static_cast<float>(g.ghi[0]) - static_cast<float>(g.glo[0]));
+        const float ky = 6.2831853f /
+            (static_cast<float>(g.ghi[1]) - static_cast<float>(g.glo[1]));
+        const float kz = 6.2831853f /
+            (static_cast<float>(g.ghi[2]) - static_cast<float>(g.glo[2]));
+        const float ax = kx * (px - static_cast<float>(g.glo[0]));
+        const float ay = ky * (py - static_cast<float>(g.glo[1]));
+        const float az = kz * (pz - static_cast<float>(g.glo[2]));
+        dv[0] += tgv_u0 * sinf(ax) * cosf(ay) * cosf(az);
+        dv[1] -= tgv_u0 * cosf(ax) * sinf(ay) * cosf(az);
+        Tl += m * tgv_u0 * tgv_u0 / (16.f * kB) *
+              (cosf(2.f*ax) + cosf(2.f*ay)) * (cosf(2.f*az) + 2.f);
+    }
+    const float kT = kB * Tl;
+    const float sigma = sqrtf(kT / m);
+
+    q.v[0] = gauss(rng) * sigma + dv[0];
+    q.v[1] = gauss(rng) * sigma + dv[1];
+    q.v[2] = gauss(rng) * sigma + dv[2];
     q.e_rot = (sp.zeta_rot > 0)
               ? static_cast<VReal>(-kT * logf(fmaxf(rng.uniform(), 1e-30f)))
               : VReal(0);
@@ -840,6 +871,199 @@ __global__ void k_macro(CellAccum* accum, Real* fields, Index n_cells,
     a.v2sum = 0; a.esum_rot = 0; a.esum_vib = 0; a.ncoll = 0;
 }
 
+// ------------------------------------------------- point-particle coupling --
+
+/// Per-cell sampled gas state for the point-particle force path, one
+/// thread per cell over its CSR range (sorted array).  Mirrors SPARTA
+/// fix_point_particle::sample_gas_cell_state + compute_cell_transport:
+/// two-pass moments (peculiar T and the real-J thermal reservoir),
+/// equipartition split fractions, and Wilke-mixture VSS transport
+/// properties used by the analytic Singh/GSS closures.
+__global__ void k_pp_cellstate(const Particle* p, const Index* cell_off,
+                               Index n_cells, Grid g, SpeciesTable gas,
+                               float fn, const float* flow_frac,
+                               pp::CellState* out) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    pp::CellState s{};
+    const Index beg = cell_off[c], end = cell_off[c + 1];
+    const double vol = static_cast<double>(g.cell_vol) *
+                       static_cast<double>(flow_frac[c]);
+    double nsp[kMaxSpecies] = {};
+    double sm = 0, smv[3] = {0, 0, 0};
+    int cnt = 0;
+    for (Index i = beg; i < end; ++i) {
+        const Particle& q = p[i];
+        const double m = gas.sp[q.species].mass;
+        nsp[q.species] += 1.0;
+        sm += m;
+        smv[0] += m * q.v[0]; smv[1] += m * q.v[1]; smv[2] += m * q.v[2];
+        ++cnt;
+    }
+    if (cnt <= 0 || sm <= 0 || vol <= 0) { out[c] = s; return; }
+    s.n = cnt;
+    s.mmean = sm / cnt;
+    s.u[0] = smv[0]/sm; s.u[1] = smv[1]/sm; s.u[2] = smv[2]/sm;
+
+    // second pass: peculiar thermal energy (cancellation-safe), real-J
+    // rotational pool, equipartition split fractions
+    double et2 = 0, ser = 0, swth = 0, swrot = 0;
+    for (Index i = beg; i < end; ++i) {
+        const Particle& q = p[i];
+        const double m = gas.sp[q.species].mass;
+        const double dx = q.v[0] - s.u[0], dy = q.v[1] - s.u[1],
+                     dz = q.v[2] - s.u[2];
+        et2 += m * (dx*dx + dy*dy + dz*dz);
+        ser += q.e_rot;
+        const double kdof = gas.sp[q.species].zeta_rot;
+        swth  += 3.0 / (3.0 + kdof);
+        swrot += kdof / (3.0 + kdof);
+    }
+    s.temp   = et2 / (3.0 * cnt * kBoltzmann);
+    s.etr    = 0.5 * et2 * fn;
+    s.erot   = ser * fn;
+    s.real_mass = sm * fn;
+    s.rho    = s.real_mass / vol;
+    s.frac_th  = swth / cnt;
+    s.frac_rot = swrot / cnt;
+
+    const double T = s.temp;
+    if (T > 0) {
+        const int nsp_g = gas.n;
+        double y[kMaxSpecies], muk[kMaxSpecies], kk[kMaxSpecies],
+               nrho[kMaxSpecies];
+        double ntot = 0;
+        for (int k = 0; k < nsp_g; ++k) {
+            nrho[k] = nsp[k] * fn / vol;
+            ntot += nrho[k];
+        }
+        double wmix = 0, cpmix = 0;
+        for (int k = 0; k < nsp_g; ++k) {
+            const SpeciesParams& sp = gas.sp[k];
+            y[k] = nrho[k] / ntot;
+            const double muref =
+                15.0 * sqrt(M_PI * sp.mass * kBoltzmann * sp.t_ref) /
+                (2.0 * M_PI * sp.d_ref * sp.d_ref *
+                 (5.0 - 2.0*sp.omega) * (7.0 - 2.0*sp.omega));
+            muk[k] = muref * pow(T / sp.t_ref, sp.omega);
+            const double cpk = 0.5 * (5.0 + sp.zeta_rot) * kBoltzmann /
+                               sp.mass;
+            kk[k] = (cpk + 1.25 * kBoltzmann / sp.mass) * muk[k];
+            wmix  += y[k] * sp.omega;
+            cpmix += y[k] * sp.mass / s.mmean * cpk;
+        }
+        double mu = 0, kappa = 0;
+        for (int k = 0; k < nsp_g; ++k) {
+            double phik = 0, akk = 0;
+            for (int l = 0; l < nsp_g; ++l) {
+                const double mratio = gas.sp[l].mass / gas.sp[k].mass;
+                const double mr14 = pow(mratio, 0.25);
+                const double den = sqrt(8.0 * (1.0 + 1.0/mratio));
+                double f = (1.0 + sqrt(muk[k]/muk[l]) * mr14) / den;
+                phik += y[l] * f * f;
+                f = (1.0 + sqrt(kk[k]/kk[l]) * mr14) / den;
+                akk += y[l] * f * f;
+            }
+            mu    += y[k] * muk[k] / phik;
+            kappa += y[k] * kk[k]  / akk;
+        }
+        s.mu = mu; s.wmix = wmix; s.cpmix = cpmix;
+        s.rsp = kBoltzmann / s.mmean;
+        const double cv = cpmix - s.rsp;
+        s.gamma_mix = (cv > 0) ? cpmix / cv : 5.0/3.0;
+        s.prandtl = (kappa > 0) ? cpmix * mu / kappa : 0.0;
+        // Bird eq. 4.77 mixture mean free path
+        double lam = 0;
+        for (int k = 0; k < nsp_g; ++k) {
+            double linv = 0;
+            for (int l = 0; l < nsp_g; ++l) {
+                const SpeciesParams pk = pair_params(gas.sp[k], gas.sp[l]);
+                linv += M_PI * pk.d_ref * pk.d_ref * nrho[l] *
+                        pow(pk.t_ref / T, pk.omega - 0.5) *
+                        sqrt(1.0 + gas.sp[k].mass / gas.sp[l].mass);
+            }
+            if (linv > 0) lam += y[k] / linv;
+        }
+        s.lambda = lam;
+    }
+    out[c] = s;
+}
+
+__global__ void k_pp_gather(const Index* idx, Index n,
+                            const pp::CellState* cs, pp::CellState* out) {
+    const Index j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) out[j] = cs[idx[j]];
+}
+
+/// Mean-field feedback of the interphase ledger onto the gas, one thread
+/// per deposit (host merges deposits per cell so each cell is updated
+/// once).  Eq.(14) bulk shift + Eq.(15) energy ledger: the bulk work
+/// de_bulk minus the energy handed to the solid (dke+dint) is split into
+/// thermal/rotational parts by the equipartition fractions and absorbed
+/// by rescaling peculiar velocities (Eq.18/19, degenerate-cell fallback
+/// scales about the origin) and erot (Eq.21).
+__global__ void k_pp_feedback(Particle* p, const Index* cell_off,
+                              const pp::CellState* cs,
+                              const pp::Deposit* dep, Index ndep,
+                              double fnum_s, double dt_eff) {
+    const Index j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= ndep) return;
+    const pp::Deposit d = dep[j];
+    const int c = d.cell;
+    const pp::CellState gs = cs[c];
+    if (gs.real_mass <= 0) return;
+
+    const double dp[3] = {fnum_s * d.f[0] * dt_eff,
+                          fnum_s * d.f[1] * dt_eff,
+                          fnum_s * d.f[2] * dt_eff};
+    const double du[3] = {dp[0]/gs.real_mass, dp[1]/gs.real_mass,
+                          dp[2]/gs.real_mass};
+    const double de_bulk =
+        -(gs.u[0]*dp[0] + gs.u[1]*dp[1] + gs.u[2]*dp[2])
+        - 0.5 * gs.real_mass * (du[0]*du[0] + du[1]*du[1] + du[2]*du[2]);
+    const double dke = fnum_s * d.dke, dint = fnum_s * d.dint;
+    const double de_th_raw = (de_bulk - (dke + dint)) * gs.frac_th;
+    const double de_rot    = (de_bulk - (dke + dint)) * gs.frac_rot;
+
+    double phi = 1.0;
+    bool scale_from_zero = false;
+    if (gs.etr > 0 && fabs(de_th_raw) <= 1e-4 * gs.etr) {
+        double de_th = de_th_raw;
+        if (gs.etr + de_th < 1e-12 * gs.etr)
+            de_th = -0.999999999 * gs.etr;
+        phi = sqrt((gs.etr + de_th) / gs.etr);
+    } else if (dke + dint != 0) {
+        const double ke_cell =
+            0.5 * gs.real_mass * (gs.u[0]*gs.u[0] + gs.u[1]*gs.u[1] +
+                                  gs.u[2]*gs.u[2]) + gs.etr;
+        if (ke_cell + de_th_raw > 0 && ke_cell > 0) {
+            phi = sqrt((ke_cell + de_th_raw) / ke_cell);
+            scale_from_zero = true;
+        }
+    }
+    double rotfac = 1.0;
+    if (gs.erot > 0 && de_rot != 0)
+        rotfac = (gs.erot + de_rot) / gs.erot;
+
+    for (Index i = cell_off[c]; i < cell_off[c + 1]; ++i) {
+        Particle& q = p[i];
+        if (scale_from_zero) {
+            q.v[0] = static_cast<VReal>(phi * (q.v[0] + du[0]));
+            q.v[1] = static_cast<VReal>(phi * (q.v[1] + du[1]));
+            q.v[2] = static_cast<VReal>(phi * (q.v[2] + du[2]));
+        } else {
+            q.v[0] = static_cast<VReal>(phi * (q.v[0] - gs.u[0]) +
+                                        gs.u[0] + du[0]);
+            q.v[1] = static_cast<VReal>(phi * (q.v[1] - gs.u[1]) +
+                                        gs.u[1] + du[1]);
+            q.v[2] = static_cast<VReal>(phi * (q.v[2] - gs.u[2]) +
+                                        gs.u[2] + du[2]);
+        }
+        if (rotfac != 1.0)
+            q.e_rot = static_cast<VReal>(q.e_rot * rotfac);
+    }
+}
+
 // --------------------------------------------------------- diagnostics -----
 
 /// 7-component accumulator reduced on device by cub::DeviceReduce.
@@ -869,12 +1093,12 @@ struct DiagPlus {
 template <class Coll>
 void DeviceOps<Coll>::init(Particle* p, Index n, Index ppc,
                            const Grid& g, const SpeciesTable& gas,
-                           Real T0, const Vec<VReal,3>& vd,
+                           Real T0, const Vec<VReal,3>& vd, Real tgv_u0,
                            const SurfTable& surf,
                            std::uint64_t seed, cudaStream_t s) {
     k_init<<<blocks(n), 256, 0, s>>>(p, n, ppc, g, gas,
-        static_cast<float>(kBoltzmann * T0),
-        vd[0], vd[1], vd[2], surf, seed);
+        static_cast<float>(T0),
+        vd[0], vd[1], vd[2], static_cast<float>(tgv_u0), surf, seed);
 }
 
 template <class Coll>
@@ -1009,6 +1233,35 @@ template <class Coll>
 void DeviceOps<Coll>::flow_frac(float* ff, const Grid& g,
                                 const SurfTable& surf, cudaStream_t s) {
     k_flow_frac<<<blocks(g.n_cells), 256, 0, s>>>(ff, g, surf);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::pp_cellstate(const Particle* p_sorted,
+                                   const DeviceScratch& sc, const Grid& g,
+                                   const SpeciesTable& gas, Real fn,
+                                   cudaStream_t s) {
+    k_pp_cellstate<<<blocks(g.n_cells), 256, 0, s>>>(
+        p_sorted, sc.cell_off, g.n_cells, g, gas,
+        static_cast<float>(fn), sc.flow_frac, sc.pp_cell);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::pp_gather(const Index* idx, Index n,
+                                const pp::CellState* cs, pp::CellState* out,
+                                cudaStream_t s) {
+    if (!n) return;
+    k_pp_gather<<<blocks(n), 256, 0, s>>>(idx, n, cs, out);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::pp_feedback(Particle* p_sorted,
+                                  const DeviceScratch& sc,
+                                  const pp::Deposit* dep, Index ndep,
+                                  double fnum_s, double dt_eff,
+                                  cudaStream_t s) {
+    if (!ndep) return;
+    k_pp_feedback<<<blocks(ndep), 256, 0, s>>>(
+        p_sorted, sc.cell_off, sc.pp_cell, dep, ndep, fnum_s, dt_eff);
 }
 
 template <class Coll>

@@ -3,16 +3,17 @@
 #   apollo_cm.stl: spherical-cap heat shield (Rs = 2.4 Rb) + 33 deg
 #   backshell + shoulder fillet + aft disk, D = 5 mm (7200 tris).
 #   Kn on D: lambda = 5e-5 m -> n0 = 2.588e22 (same convention as
-#   sphere_stl_ma5).  Domain 19.2 x 12.8 x 12.8 mm, dx = 100 um = 2*lam.
+#   sphere_stl_ma5).  Domain 14.4 x 11.2 x 11.2 mm, dx = 100 um = 2*lam,
+#   sized so ppc=20 stays under the V100 arena cap (~51M sim slots).
 domain:
   lo:   [0.0, 0.0, 0.0]
-  hi:   [0.0192, 0.0128, 0.0128]
-  cells: [192, 128, 128]
+  hi:   [0.0144, 0.0112, 0.0112]
+  cells: [144, 112, 112]
 
 surfaces:
   - type: stl
     file: examples/apollo_cm.stl
-    center: [0.0064, 0.0064, 0.0064]
+    center: [0.0048, 0.0056, 0.0056]
     angle: -20.0                  # AoA about z: heat shield trims into flow
     sdf_dx: 50e-6
     T: 300.0
@@ -35,8 +36,8 @@ boundaries:
 
 run:
   dt: 2.0e-8                      # dx/u = 5.7e-8 -> CFL ~0.35
-  steps: 2000
-  ppc: 8
+  steps: 5000
+  ppc: 20
   sample_every: 10
   diag_every: 250
   output_every: 1000

@@ -21,6 +21,7 @@
 #include "particle/particle.hpp"
 #include "bc/boundary.hpp"
 #include "surf/analytic_body.hpp"
+#include "pp/pp_types.hpp"
 #include "core/concepts.hpp"
 
 namespace dsmc {
@@ -45,6 +46,11 @@ struct DeviceScratch {
     double*    body_ft    = nullptr;   ///< [6*MaxB] per-body {force,torque}
                                        ///< impulse accumulators (Ns, N m s)
     float*     flow_frac  = nullptr;   ///< [n_cells] cut-cell flow fraction
+    // --- point-particle coupling (allocated only when pp is enabled) ---
+    pp::CellState* pp_cell  = nullptr; ///< [n_cells] sampled gas state
+    pp::CellState* pp_gather= nullptr; ///< [ppcap] gather staging
+    Index*         pp_idx   = nullptr; ///< [ppcap] cell indices to gather
+    pp::Deposit*   pp_dep   = nullptr; ///< [ppcap] feedback ledger upload
     void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
     std::size_t cub_temp_bytes = 0;
 };
@@ -54,10 +60,14 @@ struct DeviceOps {
     /// Fill particles 0..n-1: uniform position inside the local block,
     /// Maxwellian velocity at (T0, vdrift), species drawn from gas.cdf,
     /// equilibrium rotational/vibrational energy where enabled.
+    /// `tgv_u0 > 0` overlays a 3-D Taylor-Green vortex (one period per
+    /// axis, u = u0 sin kx cos ky cos kz, v = -u0 cos kx sin ky cos kz)
+    /// and folds the compressible pressure field into a local
+    /// temperature at uniform density.
     /// Samples landing inside an analytic body are flagged dead.
     static void init(Particle* p, Index n, Index ppc,
                      const Grid& g, const SpeciesTable& gas,
-                     Real T0, const Vec<VReal,3>& vdrift,
+                     Real T0, const Vec<VReal,3>& vdrift, Real tgv_u0,
                      const SurfTable& surf,
                      std::uint64_t seed, cudaStream_t s);
 
@@ -145,6 +155,28 @@ struct DeviceOps {
     /// body moves.
     static void flow_frac(float* ff, const Grid& g, const SurfTable& surf,
                           cudaStream_t s);
+
+    /// Per-cell gas state for point-particle coupling: two-pass moments
+    /// (bulk u, peculiar T, real-J thermal/rotational reservoirs, real
+    /// mass) plus VSS/Wilke transport quantities — Shin et al. 2024 App.
+    /// A.  Needs the SORTED array + CSR cell offsets.
+    static void pp_cellstate(const Particle* p_sorted,
+                             const DeviceScratch& sc, const Grid& g,
+                             const SpeciesTable& gas, Real fn,
+                             cudaStream_t s);
+
+    /// out[j] = pp_cell[idx[j]] — stage cell states for host download.
+    static void pp_gather(const Index* idx, Index n,
+                          const pp::CellState* cs, pp::CellState* out,
+                          cudaStream_t s);
+
+    /// Eq.(14)-(21) mean-field feedback: per deposit, shift the cell's
+    /// bulk velocity by du = fnum_s*f*dt_eff/m_cell and rescale peculiar
+    /// velocities so the cell's total energy changes by exactly the
+    /// demanded amount (rotational energy scaled by its fraction).
+    static void pp_feedback(Particle* p_sorted, const DeviceScratch& sc,
+                            const pp::Deposit* dep, Index ndep,
+                            double fnum_s, double dt_eff, cudaStream_t s);
 
     /// Reduce alive-particle sums into out[7] on host (synchronous):
     /// {N, svx, svy, svz, sum 0.5|v|^2, sum e_rot, sum e_vib}.

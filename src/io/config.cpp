@@ -310,6 +310,12 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             c.t0 = get<Real>(g, "t0", c.t0);
             c.n0 = get<Real>(g, "n0", c.n0);
             c.v0 = vec3(g["v0"], c.v0);
+            c.ic = get<std::string>(g, "ic", c.ic);
+            c.ic_u0 = get<Real>(g, "ic_u0", c.ic_u0);
+            if (c.ic != "uniform" && c.ic != "tgv")
+                throw std::runtime_error("gas: ic must be uniform|tgv");
+            if (c.ic == "tgv" && c.ic_u0 <= 0.0)
+                throw std::runtime_error("gas: ic tgv needs ic_u0 > 0");
         }
         if (frac.empty()) {           // gas absent -> single preset N2
             gas.sp[0] = preset::N2;
@@ -396,6 +402,72 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
         if (c.exchange != "auto" && c.exchange != "nccl" &&
             c.exchange != "mpi")
             return std::unexpected("run.exchange must be auto|nccl|mpi");
+
+        // ---- point-particle coupling (SPARTA fix point/particle port) --
+        // point_particles:
+        //   file: pp.txt            # id type x y z vx vy vz d T rho cp
+        //   every: 10               # coupling cadence [steps]
+        //   feedback: true          # apply Eq.(14)-(21) onto the gas
+        //   drag: singh|table       # Singh 2022 correlation or Cd(s) file
+        //   drag_table: cd.tbl
+        //   fnum_s: 1.0             # real grains per point particle
+        //   gravity: [0,0,0]
+        //   smooth: 10              # EMA window on the sampled cell state
+        //   sigma: 1.0              # thermal accommodation
+        //   surf: true              # specular bounce off immersed bodies
+        //   surf_e: 1.0
+        //   traj: output/pp.csv     # trajectory dump (rank 0)
+        //   traj_every: 100
+        if (const auto ppn = root["point_particles"]) {
+            if (!ppn.IsMap())
+                return std::unexpected(
+                    "point_particles: expected a map");
+            auto& P = c.pp;
+            P.on         = true;
+            P.file       = get<std::string>(ppn, "file", "");
+            P.every      = get<int>(ppn, "every", 1);
+            P.feedback   = get<bool>(ppn, "feedback", true);
+            P.fnum_s     = get<double>(ppn, "fnum_s", 1.0);
+            P.smooth     = get<int>(ppn, "smooth", 1);
+            P.sigma      = get<double>(ppn, "sigma", 1.0);
+            P.surf       = get<bool>(ppn, "surf", true);
+            P.surf_e     = get<double>(ppn, "surf_e", 1.0);
+            P.max_pp     = get<Index>(ppn, "max_pp", 65536);
+            P.traj       = get<std::string>(ppn, "traj", "");
+            P.traj_every = get<int>(ppn, "traj_every", 0);
+            if (const auto dr = ppn["drag"]) {
+                const std::string dm = dr.as<std::string>();
+                if (dm == "singh")      P.drag = 1;
+                else if (dm == "table") P.drag = 0;
+                else return std::unexpected(
+                    "point_particles.drag must be singh|table");
+            }
+            P.drag_table = get<std::string>(ppn, "drag_table", "");
+            if (const auto g3 = ppn["gravity"]) {
+                if (!g3.IsSequence() || g3.size() != 3)
+                    return std::unexpected(
+                        "point_particles.gravity must be [x,y,z]");
+                for (int i = 0; i < 3; ++i)
+                    P.gravity[i] = g3[i].as<double>();
+            }
+            if (P.file.empty())
+                return std::unexpected("point_particles: needs 'file'");
+            if (P.every <= 0)
+                return std::unexpected("point_particles.every must be >0");
+            if (P.fnum_s <= 0)
+                return std::unexpected("point_particles.fnum_s must be >0");
+            if (P.drag == 0 && P.drag_table.empty())
+                return std::unexpected(
+                    "point_particles: drag table needs 'drag_table'");
+            if (P.sigma <= 0 || P.sigma > 1)
+                return std::unexpected(
+                    "point_particles.sigma must be in (0,1]");
+            if (P.surf_e < 0 || P.surf_e > 1)
+                return std::unexpected(
+                    "point_particles.surf_e must be in [0,1]");
+            if (P.smooth < 1)
+                return std::unexpected("point_particles.smooth must be >=1");
+        }
     } catch (const std::exception& e) {
         return std::unexpected(std::string("config: ") + e.what());
     }

@@ -33,6 +33,8 @@ struct Config {
     Real  t0        = 300.0;    ///< initial temperature [K]
     Real  n0        = 1e20;     ///< initial number density [1/m^3]
     Vec<VReal,3> v0{};          ///< initial drift
+    std::string ic    = "uniform";  ///< uniform | tgv (Taylor-Green vortex)
+    Real  ic_u0     = 0.0;      ///< TGV velocity amplitude [m/s]
 
     // --- numerics -----------------------------------------------------
     int    ppc        = 20;         ///< sim particles per cell at init
@@ -46,6 +48,26 @@ struct Config {
     std::string  collision_model = "vss";   ///< vss | vhs
     std::string  exchange        = "auto";  ///< auto | nccl | mpi
     std::string  output_prefix   = "output/field";
+
+    /// Point-particle two-phase coupling (SPARTA fix point/particle port).
+    /// `on` is set by the presence of a `point_particles:` block.
+    struct PpCfg {
+        bool        on        = false;
+        std::string file;              ///< particle list file
+        int         every     = 1;     ///< coupling cadence [steps]
+        bool        feedback  = true;  ///< two-way momentum/energy dump
+        int         drag      = 1;     ///< 1 = Singh analytic, 0 = Cd table
+        std::string drag_table;
+        double      fnum_s    = 1.0;   ///< real grains per point particle
+        double      gravity[3]{};
+        int         smooth    = 1;     ///< EMA smoothing window
+        double      sigma     = 1.0;   ///< thermal accommodation
+        bool        surf      = true;  ///< specular bounce off bodies
+        double      surf_e    = 1.0;   ///< restitution for surf bounces
+        Index       max_pp    = 65536; ///< staging capacity per rank
+        std::string traj;              ///< CSV trajectory dump path
+        int         traj_every = 0;    ///< dump cadence [steps], 0 = off
+    } pp{};
 
     static std::expected<Config, std::string> load(const std::string& path);
 };

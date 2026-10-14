@@ -1,0 +1,44 @@
+# pp_drag.yaml — point-particle coupling smoke test.
+# Uniform N2 stream (100 m/s, 300 K) drags four sub-grid (d=2 um << dx)
+# solid grains downstream; two-way feedback removes momentum from the
+# gas.  All boundaries periodic.
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [1.0e-3, 1.0e-3, 1.0e-3]
+  cells: [64, 64, 64]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e22
+  v0: [100.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 2000
+  dt: 5.0e-9
+  ppc: 8
+  sample_every: 10
+  diag_every: 200
+  output_every: 1000
+  output_prefix: output/pp_drag
+  seed: 20261101
+
+point_particles:
+  file: examples/pp_drag.txt
+  every: 10
+  feedback: true
+  drag: singh
+  fnum_s: 10.0         # real grains per tracked one (solid/gas mass ~0.6%)
+  sigma: 1.0
+  surf: true
+  traj: output/pp_drag_traj.csv
+  traj_every: 100

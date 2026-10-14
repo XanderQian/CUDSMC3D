@@ -1,0 +1,206 @@
+// tests/test_pp.cpp — host point-particle system: load, owner, drag
+// sign, boundaries, feedback ledger, migration bookkeeping.
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <mpi.h>
+#include <array>
+#include <cstdio>
+#include <fstream>
+#include <cmath>
+
+#include "pp/point_particle.hpp"
+
+using namespace dsmc;
+using Catch::Matchers::WithinAbs;
+using Catch::Matchers::WithinRel;
+
+namespace {
+
+/// 1 m cube, 4^3 cells, single rank owns everything.
+Grid unit_grid() {
+    Grid g{};
+    for (int d = 0; d < 3; ++d) {
+        g.glo[d] = 0; g.ghi[d] = 1;
+        g.lo[d]  = 0; g.hi[d]  = 1;
+        g.dx[d]  = 0.25; g.inv_dx[d] = 4.0;
+        g.n_local[d] = 4; g.n_global[d] = 4; g.i0[d] = 0;
+    }
+    g.n_cells = 64;
+    g.cell_vol = 0.015625;
+    return g;
+}
+
+SpeciesTable n2_table() {
+    SpeciesTable g{};
+    g.sp[0] = preset::N2;
+    g.cdf[0] = 1.0; g.n = 1;
+    g.mass_avg = preset::N2.mass;
+    return g;
+}
+
+/// Gas moving +x at 10 m/s; rho=1 kg/m3, T=300 K.  Transport fields are
+/// only needed by the Singh model — the tests use a Cd table.
+pp::CellState cell_at(double ux) {
+    pp::CellState s{};
+    s.n = 20; s.rho = 1.0; s.mmean = preset::N2.mass; s.temp = 300;
+    s.u[0] = ux;
+    s.real_mass = 0.01; s.etr = 1.0; s.erot = 0.5;
+    s.frac_th = 0.6; s.frac_rot = 0.4;
+    return s;
+}
+
+struct Tmp {
+    std::string path;
+    Tmp(const char* name, const std::string& body) {
+        path = std::string(::getenv("TMPDIR") ? ::getenv("TMPDIR") : "/tmp")
+               + "/" + name;
+        std::ofstream(path) << body;
+    }
+    ~Tmp() { std::remove(path.c_str()); }
+};
+
+/// Single-rank cartesian communicator (dims passed to Sys::init must
+/// match this communicator's topology).
+MPI_Comm make_cart() {
+    int ini = 0;
+    MPI_Initialized(&ini);
+    if (!ini) MPI_Init(nullptr, nullptr);
+    MPI_Comm c;
+    int dims[3] = {1,1,1}, per[3] = {1,1,1};
+    MPI_Cart_create(MPI_COMM_WORLD, 3, dims, per, 0, &c);
+    return c;
+}
+
+pp::Config base_cfg(const std::string& ppfile,
+                    const std::string& tblfile) {
+    pp::Config c;
+    c.on = true; c.file = ppfile; c.every = 1;
+    c.drag = 0; c.drag_table = tblfile;
+    c.fnum_s = 1.0; c.smooth = 1; c.sigma = 1.0;
+    c.surf = false;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("pp::Sys loads a file and assigns owner + icell", "[pp]") {
+    const Tmp ppf("dsmc_pp.txt",
+        "# id type x y z vx vy vz d T rho cp\n"
+        "1 0 0.1 0.1 0.1  0 0 0  1e-5 300 500 800\n"
+        "2 0 0.9 0.9 0.9  0 0 0  1e-5 300 500 800\n");
+    const Tmp tbl("dsmc_cd.tbl", "0 2.0\n100 2.0\n");  // flat Cd = 2
+    pp::Sys S;
+    std::array<int,3> dims{1,1,1};
+    std::array<BCKind,6> bc;
+    bc.fill(BCKind::Periodic);
+    SurfTable surf{};
+    std::vector<surf::StlMesh> meshes;
+    S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
+           make_cart(), surf, meshes, n2_table());
+    REQUIRE(S.pts.size() == 2);
+    REQUIRE(S.nactive == 2);
+    // cell (0,0,0) for x=0.1, (3,3,3) -> 3+4*(3+4*3)=63
+    REQUIRE(S.pts[0].icell == 0);
+    REQUIRE(S.pts[1].icell == 63);
+    REQUIRE_THAT(S.pts[0].mass,
+                 WithinRel(500.0 * M_PI * 1e-15 / 6.0, 1e-9));
+}
+
+TEST_CASE("pp couple: gas drags the particle downstream", "[pp]") {
+    const Tmp ppf("dsmc_pp.txt",
+        "1 0 0.4 0.4 0.4  0 0 0  1e-5 300 500 800\n");
+    const Tmp tbl("dsmc_cd.tbl", "0 2.0\n1e6 2.0\n");
+    pp::Sys S;
+    std::array<int,3> dims{1,1,1};
+    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
+    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
+           make_cart(), surf, meshes, n2_table());
+
+    const int c = S.pts[0].icell;
+    std::vector<int> cells{c};
+    std::vector<pp::CellState> st{cell_at(10.0)};   // gas +x, pp at rest
+    const auto deps = S.couple(1e-3, cells, st);
+
+    // particle gained +x velocity; gas gets pushed -x
+    REQUIRE(S.pts[0].v[0] > 0.0);
+    REQUIRE(deps.size() == 1);
+    REQUIRE(deps[0].cell == c);
+    REQUIRE(deps[0].f[0] < 0.0);      // force ON GAS opposes +x flow
+    // dke sign: gas accelerated the particle along +x -> work > 0
+    REQUIRE(deps[0].dke > 0.0);
+    // F = 0.5*rho*v^2*A*Cd: rho=1, v~10, A=pi*(5e-6)^2, Cd=2
+    const double fd = 0.5 * 1.0 * 100.0 * M_PI * 25e-12 * 2.0;
+    REQUIRE_THAT(-deps[0].f[0], WithinRel(fd, 0.05));
+    // position advanced downstream
+    REQUIRE(S.pts[0].x[0] > 0.4);
+}
+
+TEST_CASE("pp couple: periodic wrap and outflow kill", "[pp]") {
+    const Tmp ppf("dsmc_pp.txt",
+        "1 0 0.95 0.5 0.5  100 0 0  1e-5 300 500 800\n"
+        "2 0 0.05 0.5 0.5  -100 0 0  1e-5 300 500 800\n");
+    const Tmp tbl("dsmc_cd.tbl", "0 0\n1e9 0\n");       // Cd=0: no drag
+    pp::Sys S;
+    std::array<int,3> dims{1,1,1};
+    std::array<BCKind,6> bc;
+    bc.fill(BCKind::Periodic);
+    bc[0] = bc[1] = BCKind::Outlet;      // x faces are outflow
+    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
+           make_cart(), surf, meshes, n2_table());
+
+    std::vector<int> cells = S.needed_cells();
+    std::vector<pp::CellState> st(cells.size(), cell_at(0.0));
+    S.couple(1e-3, cells, st);           // dt_eff=1ms: |dx|=0.1 m
+    // both crossed an x face -> dead
+    REQUIRE(S.pts[0].active == 0);
+    REQUIRE(S.pts[1].active == 0);
+}
+
+TEST_CASE("pp couple: pure periodic wrap keeps particle alive", "[pp]") {
+    const Tmp ppf("dsmc_pp.txt",
+        "1 0 0.95 0.5 0.5  100 0 0  1e-5 300 500 800\n");
+    const Tmp tbl("dsmc_cd.tbl", "0 0\n1e9 0\n");
+    pp::Sys S;
+    std::array<int,3> dims{1,1,1};
+    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
+    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
+           make_cart(), surf, meshes, n2_table());
+    std::vector<int> cells = S.needed_cells();
+    std::vector<pp::CellState> st(cells.size(), cell_at(0.0));
+    S.couple(1e-3, cells, st);
+    REQUIRE(S.pts[0].active == 1);
+    REQUIRE_THAT(S.pts[0].x[0], WithinAbs(0.05, 1e-9));  // -> 0.05
+}
+
+TEST_CASE("pp couple: specular bounce off an analytic body", "[pp]") {
+    // sphere at (0.6,0.5,0.5) r=0.1; particle flying +x into it
+    const Tmp ppf("dsmc_pp.txt",
+        "1 0 0.4 0.5 0.5  100 0 0  1e-5 300 500 800\n");
+    const Tmp tbl("dsmc_cd.tbl", "0 0\n1e9 0\n");
+    pp::Sys S;
+    std::array<int,3> dims{1,1,1};
+    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
+    SurfTable surf{};
+    surf.n = 1;
+    surf.body[0].shape = static_cast<std::uint8_t>(SurfShape::Sphere);
+    surf.body[0].center[0] = 0.6f; surf.body[0].center[1] = 0.5f;
+    surf.body[0].center[2] = 0.5f;
+    surf.body[0].inv_axes2[0] = surf.body[0].inv_axes2[1] =
+        surf.body[0].inv_axes2[2] = 100.f;   // r=0.1
+    surf.body[0].quat[0] = 1.f;
+    std::vector<surf::StlMesh> meshes;
+    auto c = base_cfg(ppf.path, tbl.path);
+    c.surf = true; c.surf_e = 1.0;
+    S.init(c, unit_grid(), dims, bc, make_cart(), surf, meshes,
+           n2_table());
+    std::vector<int> cells = S.needed_cells();
+    std::vector<pp::CellState> st(cells.size(), cell_at(0.0));
+    S.couple(2e-3, cells, st);   // 0.4 + 100*2e-3 = 0.6 -> into the ball
+    // hit the sphere at x=0.5 and bounced back
+    REQUIRE(S.pts[0].v[0] < 0.0);
+    REQUIRE(S.pts[0].x[0] <= 0.51);
+    REQUIRE(S.pts[0].active == 1);
+}

@@ -1,0 +1,43 @@
+# Taylor-Green vortex matching McMullen et al., PRL 128, 114501 (2022):
+# decaying turbulence, Re = rho0 V L / mu0 = 500, Ma = V/a0 = 0.3,
+# Kn = lambda/L = 9.71e-4, monatomic Ar, triply periodic [-pi L, pi L]^3.
+#
+#   L = 0.1 mm -> box side 2 pi L = 0.6283 mm, dx = 2.454 um = 25.3 lambda
+#   a0 = sqrt(gamma k T0/m_Ar) = 307.8 m/s -> V = ic_u0 = 92.35 m/s
+#   lambda = Kn L = 9.71e-8 m -> n0 = 1/(sqrt(2) pi d^2 lambda) = 1.33e25
+#   ppc = 20 -> 335.5M particles, F = n0 dx^3/ppc ~ 9.9e6
+#   tV/L = 16.6 at 18000 steps (L/V = 1.083 us); frames every 1800 steps
+#   sample_every = output_every -> each frame is an INSTANTANEOUS snapshot
+#   (k_macro resets accumulators; one sample per window), as required by
+#   the paper's Fig.1/Fig.3 analysis of the thermal-fluctuation spectrum.
+domain:
+  lo:   [-3.14159e-4, -3.14159e-4, -3.14159e-4]
+  hi:   [ 3.14159e-4,  3.14159e-4,  3.14159e-4]
+  cells: [256, 256, 256]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 273.0
+  n0: 1.334e25
+  ic: tgv
+  ic_u0: 92.35
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  dt: 1.0e-9                      # ~4 tau_coll; adds transport error akin to
+                                  # the paper's ~36% viscosity overestimate
+  steps: 18000                    # tV/L ~ 16.6
+  ppc: 20
+  sample_every: 1800
+  diag_every: 900
+  output_every: 1800
+  seed: 20261114
+  output_prefix: output/tgvm

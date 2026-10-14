@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -41,6 +42,7 @@
 #include "parallel/exchange.hpp"
 #include "io/config.hpp"
 #include "io/hdf5_writer.hpp"
+#include "pp/point_particle.hpp"
 
 namespace dsmc {
 
@@ -72,6 +74,31 @@ public:
         init_particles();
         using Ops = DeviceOps<Coll>;
         Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
+        if (cfg_.pp.on) {
+            pp::Config pc;
+            pc.on = true;
+            pc.file = cfg_.pp.file; pc.every = cfg_.pp.every;
+            pc.feedback = cfg_.pp.feedback; pc.drag = cfg_.pp.drag;
+            pc.drag_table = cfg_.pp.drag_table;
+            pc.fnum_s = cfg_.pp.fnum_s;
+            for (int i = 0; i < 3; ++i) pc.gravity[i] = cfg_.pp.gravity[i];
+            pc.smooth = cfg_.pp.smooth; pc.sigma = cfg_.pp.sigma;
+            pc.surf = cfg_.pp.surf; pc.surf_e = cfg_.pp.surf_e;
+            pc.max_pp = cfg_.pp.max_pp; pc.traj = cfg_.pp.traj;
+            pc.traj_every = cfg_.pp.traj_every;
+            ppsys_.init(pc, g_, dims, kinds_, cart_, surf_, cfg_.stl,
+                        cfg_.gas);
+            if (mpi_.is_root() && !pc.traj.empty()) {
+                pp_traj_.open(pc.traj);
+                pp_traj_ << "step,time,id,x,y,z,vx,vy,vz,T\n";
+            }
+            if (mpi_.is_root())
+                std::fprintf(stderr,
+                    "[dsmc] point-particle coupling on: %lld particles, "
+                    "every=%d drag=%s feedback=%d\n",
+                    static_cast<long long>(ppsys_.nactive), pc.every,
+                    pc.drag == 1 ? "singh" : "table", pc.feedback);
+        }
     }
     Solver(const Solver&) = delete;
     Solver& operator=(const Solver&) = delete;
@@ -104,6 +131,11 @@ public:
             Ops::collide(cur_, sc_, g_, c.gas, fn_, c.dt,
                          c.seed, step_, s_);  lap(4);
 
+            // point-particle coupling (end-of-step fix, SPARTA order):
+            // needs the sorted array + cell_off that collide just used
+            if (ppsys_.cfg.on && step_ % cfg_.pp.every == 0)
+                pp_step();
+
             if (step_ % c.sample_every == 0) {
                 Ops::sample(cur_, sc_, g_.n_cells, s_);
                 ++nsamp_;
@@ -111,6 +143,9 @@ public:
             lap(5);
             if (step_ % c.diag_every == 0)    diagnostics();
             if (step_ % c.output_every == 0)  write_output();
+            if (ppsys_.cfg.traj_every > 0 &&
+                step_ % cfg_.pp.traj_every == 0)
+                ppsys_.dump_traj(pp_traj_, step_, step_ * cfg_.dt);
             advance_bodies();
             // cut-cell volumes follow any body that actually moved
             for (std::uint8_t b = 0; b < surf_.n; ++b)
@@ -220,9 +255,13 @@ private:
         std::size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
 
-        const std::size_t cell_bytes =
+        std::size_t cell_bytes =
             g_.n_cells * (sizeof(CellAccum) + sizeof(Index) * 2
                           + sizeof(Real) * kFieldCount + sizeof(float));
+        if (cfg_.pp.on)
+            cell_bytes += g_.n_cells * sizeof(pp::CellState) +
+                cfg_.pp.max_pp * (sizeof(pp::CellState) + sizeof(Index) +
+                                  sizeof(pp::Deposit));
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
         budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
 
@@ -271,6 +310,12 @@ private:
         sc_.d_diag    = arena_->carve<double>(8);
         sc_.body_ft   = arena_->carve<double>(6 * kMaxBodies);
         sc_.flow_frac = arena_->carve<float>(g_.n_cells);
+        if (cfg_.pp.on) {
+            sc_.pp_cell   = arena_->carve<pp::CellState>(g_.n_cells);
+            sc_.pp_gather = arena_->carve<pp::CellState>(cfg_.pp.max_pp);
+            sc_.pp_idx    = arena_->carve<Index>(cfg_.pp.max_pp);
+            sc_.pp_dep    = arena_->carve<pp::Deposit>(cfg_.pp.max_pp);
+        }
         fields_dev_   = arena_->carve<Real>(kFieldCount * g_.n_cells);
         sc_.cub_temp_bytes = cub_bytes;
         sc_.cub_temp = arena_->carve_bytes(cub_bytes + 256);
@@ -299,7 +344,9 @@ private:
             n_ = cap_;
         }
         DeviceOps<Coll>::init(cur_, n_, cfg_.ppc, g_, cfg_.gas, cfg_.t0,
-                              cfg_.v0, surf_, cfg_.seed, s_);
+                              cfg_.v0,
+                              cfg_.ic == "tgv" ? cfg_.ic_u0 : 0.0,
+                              surf_, cfg_.seed, s_);
         cudaStreamSynchronize(s_);
     }
 
@@ -413,6 +460,53 @@ private:
         n_ += total;
     }
 
+    /// Point-particle coupling step (SPARTA fix point/particle port):
+    ///   1. k_pp_cellstate  — sampled gas state per cell on device
+    ///   2. gather the states of cells holding owned point particles
+    ///   3. host: EMA-smooth, integrate ballistically (drag/gravity/BC/
+    ///      surf bounce), build the per-cell feedback ledger
+    ///   4. k_pp_feedback   — Eq.(14)-(21) momentum/energy onto the gas
+    ///   5. host Alltoallv re-ownership migration
+    /// dt_eff = every*dt: each coupling step advances the particles over
+    /// the whole window with the frozen sampled gas state.
+    void pp_step() {
+        using Ops = DeviceOps<Coll>;
+        Ops::pp_cellstate(cur_, sc_, g_, cfg_.gas, fn_, s_);
+        cudaStreamSynchronize(s_);
+
+        const std::vector<int> cells = ppsys_.needed_cells();
+        if (cells.size() > cfg_.pp.max_pp)
+            throw std::runtime_error(
+                "point_particles: more touched cells than max_pp");
+        std::vector<pp::CellState> states(cells.size());
+        if (!cells.empty()) {
+            cudaMemcpyAsync(sc_.pp_idx, cells.data(),
+                            cells.size() * sizeof(Index),
+                            cudaMemcpyHostToDevice, s_);
+            Ops::pp_gather(sc_.pp_idx,
+                           static_cast<Index>(cells.size()),
+                           sc_.pp_cell, sc_.pp_gather, s_);
+            cudaMemcpyAsync(states.data(), sc_.pp_gather,
+                            cells.size() * sizeof(pp::CellState),
+                            cudaMemcpyDeviceToHost, s_);
+            cudaStreamSynchronize(s_);
+        }
+
+        const double dt_eff = cfg_.pp.every * cfg_.dt;
+        std::vector<pp::Deposit> deps =
+            ppsys_.couple(dt_eff, cells, states);
+        if (!deps.empty()) {
+            cudaMemcpyAsync(sc_.pp_dep, deps.data(),
+                            deps.size() * sizeof(pp::Deposit),
+                            cudaMemcpyHostToDevice, s_);
+            Ops::pp_feedback(cur_, sc_, sc_.pp_dep,
+                             static_cast<Index>(deps.size()),
+                             cfg_.pp.feedback ? cfg_.pp.fnum_s : 0.0,
+                             dt_eff, s_);
+        }
+        ppsys_.migrate();
+    }
+
     void migrate() {
         using Ops = DeviceOps<Coll>;
         for (std::size_t d = 0; d < 3; ++d) {
@@ -495,6 +589,7 @@ private:
                     bd.mass > 0.f ? "  (free)" : "");
             }
         }
+        if (ppsys_.cfg.on) ppsys_.print_diag(stderr);
         overflow_ = 0; migrated_ = 0;
         phase_ms_.fill(0.0);
     }
@@ -594,6 +689,10 @@ private:
     std::vector<Real> hbuf_, hvel_;
     std::array<std::vector<Real>,5> hfields_;
     std::array<Index,3> gdims_{}, goff_{}, ldims_{};
+
+    // --- point-particle coupling (host-side system + ofstream sink) ---
+    pp::Sys        ppsys_{};
+    std::ofstream  pp_traj_;
 };
 
 } // namespace dsmc

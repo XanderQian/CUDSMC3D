@@ -1,0 +1,41 @@
+# 3-D Taylor-Green vortex, single period per axis, all periodic.
+#
+#   ic: tgv imposes  u = U0 sin(kx)cos(ky)cos(kz)
+#                    v = -U0 cos(kx)sin(ky)cos(kz),  w = 0
+#   with the compressible pressure field folded into T(x) at uniform n0.
+#
+#   Box side L = 25.6 mm (128^3 cells @ dx = 200 um).
+#   Kn = lam/L = 0.01 -> lam = 0.256 mm -> n0 = 5.06e21 m^-3 (N2).
+#   Ma ~ U0/c_s = 0.3:  c_s = sqrt(1.4 k T0/m_N2) = 353 m/s -> U0 = 106.
+#   Turnover time tau = L/(2 pi U0) = 38.45 us.
+#   ppc = 50 -> 104.9M particles total (~26M/rank on 4 ranks).
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.0256, 0.0256, 0.0256]
+  cells: [128, 128, 128]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.06e21
+  ic: tgv
+  ic_u0: 106.0
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  dt: 2.0e-7                      # ~0.24 CFL on c'; tau_coll ~ 1e-6
+  steps: 2000                     # t = 400 us = 10.4 turnover times
+  ppc: 50
+  sample_every: 10
+  diag_every: 250
+  output_every: 500
+  seed: 20261013
+  output_prefix: output/tgv3d

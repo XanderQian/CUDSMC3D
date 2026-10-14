@@ -98,6 +98,10 @@ struct DevScratch {
         sc.accum     = alloc<CellAccum>(n_cells);
         sc.d_diag    = alloc<double>(8);
         sc.flow_frac = alloc<float>(n_cells);
+        sc.pp_cell   = alloc<pp::CellState>(n_cells);
+        sc.pp_gather = alloc<pp::CellState>(256);
+        sc.pp_idx    = alloc<Index>(256);
+        sc.pp_dep    = alloc<pp::Deposit>(256);
         {
             std::vector<float> ones(static_cast<std::size_t>(n_cells), 1.f);
             CK(cudaMemcpy(sc.flow_frac, ones.data(),
@@ -123,7 +127,7 @@ TEST_CASE("init: positions inside box, Maxwellian stats", "[gpu]") {
     DevParticles P(n);
     Vec<VReal,3> drift{10.f, 0.f, 0.f};
     const auto gas = n2_table();
-    Ops::init(P.p, n, 20, g, gas, 300.0, drift, SurfTable{}, 42, 0);
+    Ops::init(P.p, n, 20, g, gas, 300.0, drift, 0.0, SurfTable{}, 42, 0);
     CK(cudaDeviceSynchronize());
     auto h = P.get(n);
 
@@ -287,7 +291,7 @@ TEST_CASE("sort_by_cell: CSR ranges are consistent", "[gpu]") {
     DevParticles P(n), ALT(n);
     DevScratch S(n, g.n_cells);
     Ops::init(P.p, n, 8, g, n2_table(), 300.0,
-              {0.f,0.f,0.f}, SurfTable{}, 99, 0);
+              {0.f,0.f,0.f}, 0.0, SurfTable{}, 99, 0);
 
     Ops::sort_by_cell(P.p, ALT.p, n, g, S.sc, 0);
     CK(cudaDeviceSynchronize());
@@ -315,7 +319,7 @@ TEMPLATE_TEST_CASE("collide conserves momentum and energy", "[gpu]",
     DevParticles P(n), ALT(n);
     DevScratch S(n, g.n_cells);
     OpsT::init(P.p, n, 16, g, gas, 300.0, {50.f,0.f,0.f},
-               SurfTable{}, 5, 0);
+               0.0, SurfTable{}, 5, 0);
 
     auto totals = [&](const Particle* src, double& mom, double& e) {
         std::vector<Particle> h(n);
@@ -354,7 +358,7 @@ TEST_CASE("sample + macro produce sane fields", "[gpu]") {
     DevParticles P(n), ALT(n);
     DevScratch S(n, g.n_cells);
     Ops::init(P.p, n, 40, g, gas, 300.0, {0.f,0.f,0.f},
-              SurfTable{}, 3, 0);
+              0.0, SurfTable{}, 3, 0);
     Ops::sort_by_cell(P.p, ALT.p, n, g, S.sc, 0);
     CK(cudaDeviceSynchronize());
 
@@ -790,4 +794,161 @@ TEST_CASE("flow_frac: sphere cuts the containing cell only", "[gpu]") {
     CHECK_THAT(h[0], WithinAbs(20.f / 27.f, 1e-6f));
     for (Index i = 1; i < g.n_cells; ++i)
         CHECK(h[i] == 1.f);
+}
+
+TEST_CASE("init tgv: Taylor-Green velocity field statistics", "[gpu]") {
+    const auto g = unit_grid();           // periodic unit cube [0,1]^3
+    const Index n = g.n_cells * 200;
+    DevParticles P(n);
+    const auto gas = n2_table();
+    const double U0 = 100.0;
+    Ops::init(P.p, n, 200, g, gas, 300.0, {0.f,0.f,0.f}, U0,
+              SurfTable{}, 11, 0);
+    CK(cudaDeviceSynchronize());
+    const auto h = P.get(n);
+
+    // ensemble statistics over ~12.8k particles
+    double mu = 0, mu2 = 0, mv = 0, mv2 = 0;
+    for (const auto& q : h) {
+        mu  += static_cast<double>(q.v[0]);
+        mu2 += static_cast<double>(q.v[0]) * q.v[0];
+        mv  += static_cast<double>(q.v[1]);
+        mv2 += static_cast<double>(q.v[1]) * q.v[1];
+    }
+    mu /= h.size(); mv /= h.size();
+    mu2 /= h.size(); mv2 /= h.size();
+    // mean -> 0 (one full period); <u^2> = U0^2/8 + kT/m
+    const double sig2 = kBoltzmann * 300.0 / preset::N2.mass;
+    CHECK_THAT(mu, WithinAbs(0.0, 4.0));
+    CHECK_THAT(mv, WithinAbs(0.0, 4.0));
+    CHECK_THAT(mu2, WithinRel(U0*U0/8.0 + sig2, 0.03));
+    CHECK_THAT(mv2, WithinRel(U0*U0/8.0 + sig2, 0.03));
+}
+
+// ------------------------------------------------- point-particle ----
+
+/// Sort 4 hand-built particles (all in cell 0) and return the sorted
+/// array + CSR offsets in `S`.
+static void sort4(DevParticles& P, DevParticles& Q, const Grid& g,
+                  DevScratch& S) {
+    Ops::sort_by_cell(P.p, Q.p, 4, g, S.sc, 0);
+    CK(cudaDeviceSynchronize());
+}
+
+TEST_CASE("pp_cellstate: moments, reservoirs and transport", "[gpu]") {
+    const auto g = unit_grid();
+    const auto gas = n2_table();
+    DevScratch S(4, g.n_cells);
+    DevParticles P(4), Q(4);
+    const double m = preset::N2.mass, fn = 1e4;
+    std::vector<Particle> h(4);
+    const double vx[4] = {-10, 10, -5, 5};
+    for (int i = 0; i < 4; ++i) {
+        h[i] = Particle{};
+        h[i].x = {0.05f + 0.01f * i, 0.1f, 0.1f};   // all in cell 0
+        h[i].v = {static_cast<VReal>(vx[i]), 0.f, 0.f};
+        h[i].species = 0; h[i].flag = 0; h[i].e_rot = 1e-21f;
+    }
+    P.put(h);
+    sort4(P, Q, g, S);
+    Ops::pp_cellstate(Q.p, S.sc, g, gas, fn, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<pp::CellState> cs(g.n_cells);
+    CK(cudaMemcpy(cs.data(), S.sc.pp_cell,
+                  g.n_cells * sizeof(pp::CellState),
+                  cudaMemcpyDeviceToHost));
+    const auto& s = cs[0];
+    REQUIRE(s.n == 4);
+    REQUIRE_THAT(s.u[0], WithinAbs(0.0, 1e-4));          // symmetric v
+    REQUIRE_THAT(s.mmean, WithinRel(m, 1e-9));
+    const double et2 = m * 250.0;                     // sum m|dv|^2
+    REQUIRE_THAT(s.etr, WithinRel(0.5 * et2 * fn, 1e-6));
+    REQUIRE_THAT(s.temp, WithinRel(et2 / (3 * 4 * kBoltzmann), 1e-6));
+    REQUIRE_THAT(s.real_mass, WithinRel(4 * m * fn, 1e-9));
+    REQUIRE_THAT(s.rho, WithinRel(4 * m * fn / g.cell_vol, 1e-6));
+    REQUIRE_THAT(s.frac_th, WithinRel(0.6, 1e-9));       // N2: zeta_rot=2
+    REQUIRE_THAT(s.frac_rot, WithinRel(0.4, 1e-9));
+    REQUIRE_THAT(s.erot, WithinRel(4e-21 * fn, 1e-6));
+    REQUIRE(s.mu > 0);                                // VSS transport
+    REQUIRE(s.lambda > 0);
+    REQUIRE_THAT(s.gamma_mix, WithinRel(1.4, 1e-6));     // diatomic cp mix
+    REQUIRE(cs[1].n == 0);                            // empty cell zeroed
+}
+
+TEST_CASE("pp_feedback: impulse + energy bookkeeping", "[gpu]") {
+    const auto g = unit_grid();
+    const auto gas = n2_table();
+    DevScratch S(4, g.n_cells);
+    DevParticles P(4), Q(4);
+    const double m = preset::N2.mass, fn = 1e4, dt = 1e-3;
+    std::vector<Particle> h(4);
+    const double vx[4] = {-10, 10, -5, 5};
+    for (int i = 0; i < 4; ++i) {
+        h[i] = Particle{};
+        h[i].x = {0.05f + 0.01f * i, 0.1f, 0.1f};
+        h[i].v = {static_cast<VReal>(vx[i]), 0.f, 0.f};
+        h[i].species = 0; h[i].flag = 0; h[i].e_rot = 0.f;
+    }
+    P.put(h);
+    sort4(P, Q, g, S);
+    Ops::pp_cellstate(Q.p, S.sc, g, gas, fn, 0);
+    CK(cudaDeviceSynchronize());
+
+    // deposit: force +x on the gas of cell 0, no energy into the solid.
+    // F small enough that |de_th| << 1e-4*etr -> Eq.(19) peculiar rescale.
+    const double F = 1e-20;                           // N
+    std::vector<pp::Deposit> deps(1);
+    deps[0].cell = 0; deps[0].f[0] = F;
+    CK(cudaMemcpy(S.sc.pp_dep, deps.data(), sizeof(pp::Deposit),
+                  cudaMemcpyHostToDevice));
+    Ops::pp_feedback(Q.p, S.sc, S.sc.pp_dep, 1, 1.0, dt, 0);
+    CK(cudaDeviceSynchronize());
+    const auto out = Q.get(4);
+
+    // momentum: sum m*dv == dp (u=0 cell, thermal rescale is momentum-
+    // neutral about the mean)
+    const double dp = F * dt;
+    const double du = dp / (4 * m * fn);
+    double smx = 0;
+    for (const auto& q : out) smx += m * static_cast<double>(q.v[0]);
+    REQUIRE_THAT(smx, WithinRel(dp / fn, 1e-6));
+
+    // thermal rescale: de_th = frac_th * (-0.5*M*du^2), phi^2 = 1+de_th/etr
+    const double etr0 = 0.5 * m * 250.0 * fn;
+    const double de_th = 0.6 * (-0.5 * 4 * m * fn * du * du);
+    const double phi2 = 1.0 + de_th / etr0;
+    double etr1 = 0;
+    double ubar = 0;
+    for (const auto& q : out) ubar += m * static_cast<double>(q.v[0]);
+    ubar /= 4 * m;
+    for (const auto& q : out) {
+        const double dv = static_cast<double>(q.v[0]) - ubar;
+        etr1 += m * dv * dv;
+    }
+    etr1 = 0.5 * etr1 * fn;
+    REQUIRE_THAT(etr1, WithinRel(etr0 * phi2, 1e-3));
+
+    // degenerate cell: single particle, etr ~ 0 -> scale-from-zero path
+    // must not produce a NaN/absurd kick
+    DevParticles P1(1), Q1(1);
+    DevScratch S1(1, g.n_cells);
+    std::vector<Particle> h1(1);
+    h1[0] = Particle{};
+    h1[0].x = {0.4f, 0.4f, 0.4f}; h1[0].v = {3.f, 0.f, 0.f};
+    h1[0].species = 0; h1[0].flag = 0;
+    P1.put(h1);
+    Ops::sort_by_cell(P1.p, Q1.p, 1, g, S1.sc, 0);
+    CK(cudaDeviceSynchronize());
+    Ops::pp_cellstate(Q1.p, S1.sc, g, gas, fn, 0);
+    std::vector<pp::Deposit> d1(1);
+    // locate the real cell for x=0.4: (1,1,1) -> 1+4+16=21;
+    // nonzero dke routes the degenerate cell through scale-from-zero
+    d1[0].cell = 21; d1[0].f[0] = F; d1[0].dke = 1e-25;
+    CK(cudaMemcpy(S1.sc.pp_dep, d1.data(), sizeof(pp::Deposit),
+                  cudaMemcpyHostToDevice));
+    Ops::pp_feedback(Q1.p, S1.sc, S1.sc.pp_dep, 1, 1.0, dt, 0);
+    CK(cudaDeviceSynchronize());
+    const auto o1 = Q1.get(1);
+    REQUIRE(std::isfinite(static_cast<double>(o1[0].v[0])));
+    REQUIRE(std::fabs(static_cast<double>(o1[0].v[0])) < 1e6);
 }
