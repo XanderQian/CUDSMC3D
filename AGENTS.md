@@ -217,6 +217,39 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   (sigma is parsed but only enters Singh's cdfm term), DEM soft-sphere
   contacts, HDF5 particle dump (CSV trajectory exists via traj).
 
+## Isothermal bath (thermostat:)
+
+- MD-style global peculiar-velocity thermostat for driven/forced runs
+  (injected energy heats the gas; the bath removes it so T stays at T0
+  instead of drifting the Mach number).  Runs in the same sorted-array
+  window as pp coupling, after `pp_step`.
+- `k_th_state` (1 thread/cell): mass-weighted bulk u -> `th_u[3*nc]`,
+  then peculiar-energy sum `S = sum_c n_c/(n_c-1) * sum_p m|v-u|^2` —
+  the n/(n-1) Bessel correction removes the sample-mean bias (u is
+  estimated from the same n particles; cells with n<2 contribute no
+  measurable peculiar energy).  Also sums E_rot / Z_rot into
+  `th_acc[4]` for the internal-mode factor.
+- `MPI_Allreduce` of {N,S,ER,ZR} over MPI_COMM_WORLD -> ONE global
+  factor.  Global, not per-cell: a per-cell pin would erase the real
+  temperature fluctuations (the k^2 thermal tail lives in exactly those
+  fluctuations).
+- `k_th_apply` (1 thread/sorted particle, cell via `cell_id_s`):
+  `v = u + lam*(v-u)` — per-cell momentum and bulk KE are preserved
+  EXACTLY by construction; `e_rot/e_vib *= r_int` (linear energy
+  factor, not lam^2).
+- `type: rescale` => lam = sqrt(T0/Tbar) (pins exactly);
+  `type: berendsen` => lam = sqrt(1 + dt_eff/tau * (T0/Tbar - 1)),
+  gentler, needed when T fluctuations are the observable.
+- Energy bookkeeping: `th_erm_ += (lam^2-1)*S*fn + (r_int-1)*ER*fn`;
+  at statistical stationarity its rate P_th = dE_rm/dt equals the
+  forcing injection = dissipation rate — printed in diagnostics, use
+  it as the dissipation measurement and a conservation check.
+- YAML `thermostat:` {T0 (default gas.t0), type: rescale|berendsen,
+  tau [s], every}.  Smoke: examples/tgv_thermostat.yaml.
+- Test gotcha: WithinRel margins are eps*|target| — on ~1e-20 sums
+  (e_rot reservoirs) that is below float ULP, so normalise sums to
+  O(1) before matching.
+
 ## Layout
 
 ```
@@ -242,4 +275,5 @@ examples/      couette3d / advect3d / fourier3d / shock3d /
                sphere_stl_ma5 + apollo_kn001_ma5 (STL bodies)
                + sphere.stl / apollo_cm.stl / gen_apollo_stl.py
                + pp_drag (point-particle coupling smoke)
+               + tgv_thermostat (isothermal bath smoke)
 ```

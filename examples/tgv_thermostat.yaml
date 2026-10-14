@@ -1,0 +1,42 @@
+# Smoke: decaying Taylor-Green vortex + isothermal bath.
+#
+# Same physics as tgv3d.yaml but 32^3 / ppc 20 so it runs in seconds.
+# TGV dissipation converts bulk KE into heat; the thermostat removes
+# exactly that heat, so T stays pinned at T0 while E_rm accumulates
+# and P_th ~= the viscous dissipation rate.
+
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.0256, 0.0256, 0.0256]
+  cells: [32, 32, 32]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.06e21
+  ic: tgv
+  ic_u0: 106.0
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+thermostat:
+  T0: 300.0
+  type: rescale
+  every: 10
+
+run:
+  dt: 2.0e-7
+  steps: 1000
+  ppc: 20
+  sample_every: 10
+  diag_every: 100
+  output_every: 500
+  seed: 20261013
+  output_prefix: output/tgv_thermostat

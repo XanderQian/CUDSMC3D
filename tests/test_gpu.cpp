@@ -952,3 +952,152 @@ TEST_CASE("pp_feedback: impulse + energy bookkeeping", "[gpu]") {
     REQUIRE(std::isfinite(static_cast<double>(o1[0].v[0])));
     REQUIRE(std::fabs(static_cast<double>(o1[0].v[0])) < 1e6);
 }
+
+// ------------------------------------------------------ thermostat ----
+
+/// Global peculiar-velocity rescale: init MB(800 K) with a uniform
+/// drift, apply lam = sqrt(T0/Tbar), re-measure — the mean temperature
+/// must be pinned to T0 exactly (S' = lam^2 S by construction) and the
+/// per-cell bulk velocity th_u must be invariant (the transform
+/// preserves every cell's momentum).
+TEST_CASE("thermostat: rescale pins T, bulk field invariant", "[gpu]") {
+    const auto g = unit_grid();
+    const auto gas = n2_table();
+    const Index ppc = 50;
+    const Index n = g.n_cells * ppc;
+    DevParticles P(n), Q(n);
+    DevScratch S(n, g.n_cells);
+    S.sc.th_u   = S.alloc<double>(3 * g.n_cells);
+    S.sc.th_acc = S.alloc<double>(4);
+    Ops::init(P.p, n, ppc, g, gas, 800.0, {100.f, 0.f, 0.f}, 0.0,
+              SurfTable{}, 7, 0);
+    Ops::sort_by_cell(P.p, Q.p, n, g, S.sc, 0);
+    CK(cudaDeviceSynchronize());
+
+    auto measure = [&]() {
+        double acc[4];
+        Ops::th_state(Q.p, S.sc, g, gas, 0);
+        CK(cudaMemcpy(acc, S.sc.th_acc, 4 * sizeof(double),
+                      cudaMemcpyDeviceToHost));
+        return acc[1] / (3.0 * acc[0] * kBoltzmann);
+    };
+    auto bulk = [&]() {
+        std::vector<double> u(3 * g.n_cells);
+        CK(cudaMemcpy(u.data(), S.sc.th_u, u.size() * sizeof(double),
+                      cudaMemcpyDeviceToHost));
+        return u;
+    };
+
+    const double Thot = measure();
+    CHECK_THAT(Thot, WithinRel(800.0, 0.05));
+    const auto u1 = bulk();
+    double mu1 = 0; for (int c = 0; c < g.n_cells; ++c) mu1 += u1[3*c];
+    CHECK_THAT(mu1 / g.n_cells, WithinAbs(100.0, 15.0));  // mean drift
+
+    const double lam = std::sqrt(300.0 / Thot);
+    Ops::th_apply(Q.p, n, S.sc, lam, 1.0, 0);
+    CK(cudaDeviceSynchronize());
+
+    CHECK_THAT(measure(), WithinRel(300.0, 1e-5));
+    const auto u2 = bulk();
+    for (int c = 0; c < g.n_cells; ++c)
+        for (int d = 0; d < 3; ++d)
+            REQUIRE_THAT(u2[3*c+d], WithinAbs(u1[3*c+d], 1e-4));
+}
+
+/// Berendsen factor moves T partway: lam^2 = 1 + w(T0/T-1), w = dt/tau —
+/// the device primitives give T' = T(1+w(T0/T-1)) exactly.
+TEST_CASE("thermostat: berendsen partial step toward T0", "[gpu]") {
+    const auto g = unit_grid();
+    const auto gas = n2_table();
+    const Index ppc = 50;
+    const Index n = g.n_cells * ppc;
+    DevParticles P(n), Q(n);
+    DevScratch S(n, g.n_cells);
+    S.sc.th_u   = S.alloc<double>(3 * g.n_cells);
+    S.sc.th_acc = S.alloc<double>(4);
+    Ops::init(P.p, n, ppc, g, gas, 800.0, {0.f, 0.f, 0.f}, 0.0,
+              SurfTable{}, 5, 0);
+    Ops::sort_by_cell(P.p, Q.p, n, g, S.sc, 0);
+    CK(cudaDeviceSynchronize());
+
+    double acc[4];
+    Ops::th_state(Q.p, S.sc, g, gas, 0);
+    CK(cudaMemcpy(acc, S.sc.th_acc, 4 * sizeof(double),
+                  cudaMemcpyDeviceToHost));
+    const double T0m = acc[1] / (3.0 * acc[0] * kBoltzmann);
+    CHECK_THAT(T0m, WithinRel(800.0, 0.05));
+
+    const double w = 0.25;                       // dt_eff/tau
+    const double lam = std::sqrt(1.0 + w * (300.0 / T0m - 1.0));
+    Ops::th_apply(Q.p, n, S.sc, lam, 1.0, 0);
+    CK(cudaDeviceSynchronize());
+
+    Ops::th_state(Q.p, S.sc, g, gas, 0);
+    CK(cudaMemcpy(acc, S.sc.th_acc, 4 * sizeof(double),
+                  cudaMemcpyDeviceToHost));
+    const double T1 = acc[1] / (3.0 * acc[0] * kBoltzmann);
+    // T' = lam^2 * T = T + w(T0 - T)
+    CHECK_THAT(T1, WithinRel(T0m + w * (300.0 - T0m), 1e-5));
+}
+
+/// Hand-built cells: distinct per-cell bulk velocities, peculiar parts
+/// and e_rot — verify per-cell momentum is preserved exactly and the
+/// internal reservoir takes the linear r_int factor.
+TEST_CASE("thermostat: per-cell momentum + internal factor", "[gpu]") {
+    const auto g = unit_grid();
+    const auto gas = n2_table();                 // N2: zeta_rot = 2
+    DevScratch S(8, g.n_cells);
+    S.sc.th_u   = S.alloc<double>(3 * g.n_cells);
+    S.sc.th_acc = S.alloc<double>(4);
+    DevParticles P(8), Q(8);
+    const double m = preset::N2.mass;
+    std::vector<Particle> h(8);
+    const double pec[4] = {-10, 10, -5, 5};      // sums to 0 in each cell
+    for (int i = 0; i < 8; ++i) {
+        h[i] = Particle{};
+        const int cell = i < 4 ? 0 : 1;
+        const double ubulk = i < 4 ? 80.0 : -30.0;
+        h[i].x = {0.05f + 0.01f*(i % 4) + (cell ? 0.25f : 0.f),
+                  0.1f, 0.1f};
+        h[i].v = {static_cast<VReal>(ubulk + pec[i % 4]), 0.f, 0.f};
+        h[i].species = 0; h[i].flag = 0; h[i].e_rot = 2e-21f;
+    }
+    P.put(h);
+    Ops::sort_by_cell(P.p, Q.p, 8, g, S.sc, 0);
+    CK(cudaDeviceSynchronize());
+
+    Ops::th_state(Q.p, S.sc, g, gas, 0);
+    double acc[4];
+    CK(cudaMemcpy(acc, S.sc.th_acc, 4 * sizeof(double),
+                  cudaMemcpyDeviceToHost));
+    CHECK(acc[0] == 8);
+    // per cell et2 = m*250; Bessel x4/3 -> S = 2 * 250*m*4/3
+    // (normalise to O(1): absolute margins of WithinRel on ~1e-20 sums
+    // are below float ULP and can never be met)
+    CHECK_THAT(acc[1] / m, WithinRel(2.0 * 250.0 * 4.0/3.0, 1e-6));
+    CHECK_THAT(acc[2] / 2e-21, WithinRel(8.0, 1e-6));    // E_rot
+    CHECK_THAT(acc[3], WithinRel(8 * 2.0, 1e-9));        // Z_rot
+
+    // Trot = 2*ER/(ZR*kB) = 2e-21/kB ; r_int = T0/Trot
+    const double Trot = 2.0 * acc[2] / (acc[3] * kBoltzmann);
+    const double r_int = 300.0 / Trot;
+    Ops::th_apply(Q.p, 8, S.sc, 0.5, r_int, 0);
+    CK(cudaDeviceSynchronize());
+    const auto out = Q.get(8);
+    // sorted order: cell0 particles first. Per-cell momentum preserved.
+    double s0 = 0, s1 = 0;
+    for (int i = 0; i < 4; ++i) s0 += m * out[i].v[0];
+    for (int i = 4; i < 8; ++i) s1 += m * out[i].v[0];
+    CHECK_THAT(s0, WithinRel(4 * m * 80.0, 1e-6));
+    CHECK_THAT(s1, WithinRel(4 * m * -30.0, 1e-6));
+    for (const auto& q : out)
+        CHECK_THAT(static_cast<double>(q.e_rot),
+                   WithinRel(2e-21 * r_int, 1e-6));
+    // peculiar velocities halved: |v - u| halves for every particle
+    for (int i = 0; i < 8; ++i) {
+        const double ubulk = i < 4 ? 80.0 : -30.0;
+        const double c = static_cast<double>(out[i].v[0]) - ubulk;
+        CHECK_THAT(c, WithinRel(0.5 * pec[i % 4], 1e-6));
+    }
+}

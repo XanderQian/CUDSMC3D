@@ -1064,6 +1064,71 @@ __global__ void k_pp_feedback(Particle* p, const Index* cell_off,
     }
 }
 
+// ----------------------------------------------------------- thermostat ---
+
+/// Isothermal bath pass 1: one thread per cell.  First pass computes the
+/// mass-weighted bulk velocity u (stored to th_u for the apply kernel),
+/// second accumulates the peculiar kinetic energy.  The per-cell sum is
+/// weighted by n/(n-1) — the bulk velocity is estimated from the same n
+/// particles, so the raw sum is biased low by (n-1)/n (sample-variance /
+/// Bessel correction); cells with n < 2 carry no measurable peculiar
+/// energy and are skipped.  acc = {N, S, E_rot, Z_rot} via atomicAdd —
+/// a handful of doubles, one add per cell, no contention concern.
+__global__ void k_th_state(const Particle* p, const Index* cell_off,
+                           Index n_cells, SpeciesTable gas,
+                           double* th_u, double* acc) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    const Index beg = cell_off[c], end = cell_off[c + 1];
+    double sm = 0, mv[3] = {0, 0, 0};
+    Index cnt = 0;
+    for (Index i = beg; i < end; ++i) {
+        const Particle& q = p[i];
+        const double m = gas.sp[q.species].mass;
+        sm += m;
+        mv[0] += m * q.v[0]; mv[1] += m * q.v[1]; mv[2] += m * q.v[2];
+        ++cnt;
+    }
+    if (cnt == 0 || sm <= 0) {
+        th_u[3*c] = th_u[3*c+1] = th_u[3*c+2] = 0;
+        return;
+    }
+    const double u[3] = {mv[0]/sm, mv[1]/sm, mv[2]/sm};
+    th_u[3*c] = u[0]; th_u[3*c+1] = u[1]; th_u[3*c+2] = u[2];
+    double et2 = 0, ser = 0, szr = 0;
+    for (Index i = beg; i < end; ++i) {
+        const Particle& q = p[i];
+        const double m = gas.sp[q.species].mass;
+        const double dx = q.v[0] - u[0], dy = q.v[1] - u[1],
+                     dz = q.v[2] - u[2];
+        et2 += m * (dx*dx + dy*dy + dz*dz);
+        ser += q.e_rot;
+        szr += gas.sp[q.species].zeta_rot;
+    }
+    atomicAdd(acc + 0, static_cast<double>(cnt));
+    if (cnt >= 2)
+        atomicAdd(acc + 1, et2 * cnt / static_cast<double>(cnt - 1));
+    atomicAdd(acc + 2, ser);
+    atomicAdd(acc + 3, szr);
+}
+
+/// Pass 2: one thread per sorted particle.  v' = u + lam*(v - u) scales
+/// only the peculiar component — the cell's momentum and bulk kinetic
+/// energy are invariant by construction.  e_rot/e_vib are energies, so
+/// they take the linear factor r_int (T0/T_rot), not lam^2.
+__global__ void k_th_apply(Particle* p, Index n, const Index* cell_s,
+                           const double* th_u, double lam, double r_int) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || p[i].flag) return;
+    const double* u = th_u + 3 * cell_s[i];
+    for (int d = 0; d < 3; ++d)
+        p[i].v[d] = static_cast<VReal>(u[d] + lam * (p[i].v[d] - u[d]));
+    if (r_int != 1.0) {
+        p[i].e_rot = static_cast<VReal>(p[i].e_rot * r_int);
+        p[i].e_vib = static_cast<VReal>(p[i].e_vib * r_int);
+    }
+}
+
 // --------------------------------------------------------- diagnostics -----
 
 /// 7-component accumulator reduced on device by cub::DeviceReduce.
@@ -1164,6 +1229,23 @@ Index DeviceOps<Coll>::compact(const Particle* cur, Particle* alt, Index n,
                     cudaMemcpyDeviceToHost, s);
     cudaStreamSynchronize(s);
     return n_new;
+}
+
+template <class Coll>
+void DeviceOps<Coll>::th_state(const Particle* p_sorted,
+                               const DeviceScratch& sc, const Grid& g,
+                               const SpeciesTable& gas, cudaStream_t s) {
+    cudaMemsetAsync(sc.th_acc, 0, 4 * sizeof(double), s);
+    k_th_state<<<blocks(g.n_cells), 256, 0, s>>>(
+        p_sorted, sc.cell_off, g.n_cells, gas, sc.th_u, sc.th_acc);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::th_apply(Particle* p_sorted, Index n,
+                               const DeviceScratch& sc,
+                               double lam, double r_int, cudaStream_t s) {
+    k_th_apply<<<blocks(n), 256, 0, s>>>(
+        p_sorted, n, sc.cell_id_s, sc.th_u, lam, r_int);
 }
 
 template <class Coll>

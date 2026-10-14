@@ -468,6 +468,35 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             if (P.smooth < 1)
                 return std::unexpected("point_particles.smooth must be >=1");
         }
+
+        // ---- isothermal bath -------------------------------------------
+        // thermostat:
+        //   T0: 300            # target temperature [K] (default gas.t0)
+        //   type: rescale      # rescale | berendsen
+        //   tau: 1e-7          # berendsen relaxation time [s]
+        //   every: 10          # application cadence [steps]
+        if (const auto tn = root["thermostat"]) {
+            if (!tn.IsMap())
+                return std::unexpected("thermostat: expected a map");
+            auto& T = c.th;
+            T.on    = true;
+            T.T0    = get<Real>(tn, "T0", static_cast<Real>(-1));
+            T.tau   = get<Real>(tn, "tau", static_cast<Real>(0));
+            T.every = get<int>(tn, "every", 10);
+            if (const auto ty = tn["type"]) {
+                const std::string s = ty.as<std::string>();
+                if (s == "rescale")        T.type = 0;
+                else if (s == "berendsen") T.type = 1;
+                else return std::unexpected(
+                    "thermostat.type must be rescale|berendsen");
+            }
+            if (T.every <= 0)
+                return std::unexpected("thermostat.every must be >0");
+            if (T.type == 1 && T.tau <= 0)
+                return std::unexpected(
+                    "thermostat.tau must be >0 for berendsen");
+            if (T.T0 <= 0) T.T0 = c.t0;
+        }
     } catch (const std::exception& e) {
         return std::unexpected(std::string("config: ") + e.what());
     }

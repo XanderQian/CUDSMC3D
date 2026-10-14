@@ -99,6 +99,19 @@ public:
                     static_cast<long long>(ppsys_.nactive), pc.every,
                     pc.drag == 1 ? "singh" : "table", pc.feedback);
         }
+        if (cfg_.th.on && mpi_.is_root()) {
+            if (cfg_.th.type == 1)
+                std::fprintf(stderr,
+                    "[dsmc] thermostat on: T0=%.1f K type=berendsen "
+                    "every=%d tau=%.3e s\n",
+                    cfg_.th.T0, cfg_.th.every,
+                    static_cast<double>(cfg_.th.tau));
+            else
+                std::fprintf(stderr,
+                    "[dsmc] thermostat on: T0=%.1f K type=rescale "
+                    "every=%d\n",
+                    cfg_.th.T0, cfg_.th.every);
+        }
     }
     Solver(const Solver&) = delete;
     Solver& operator=(const Solver&) = delete;
@@ -135,6 +148,10 @@ public:
             // needs the sorted array + cell_off that collide just used
             if (ppsys_.cfg.on && step_ % cfg_.pp.every == 0)
                 pp_step();
+            // isothermal bath — same sorted-array window, after pp so the
+            // bath also absorbs the feedback's thermal bookkeeping
+            if (cfg_.th.on && step_ % cfg_.th.every == 0)
+                thermo_step();
 
             if (step_ % c.sample_every == 0) {
                 Ops::sample(cur_, sc_, g_.n_cells, s_);
@@ -262,6 +279,9 @@ private:
             cell_bytes += g_.n_cells * sizeof(pp::CellState) +
                 cfg_.pp.max_pp * (sizeof(pp::CellState) + sizeof(Index) +
                                   sizeof(pp::Deposit));
+        if (cfg_.th.on)
+            cell_bytes += g_.n_cells * 3 * sizeof(double)
+                          + 4 * sizeof(double);
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
         budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
 
@@ -315,6 +335,10 @@ private:
             sc_.pp_gather = arena_->carve<pp::CellState>(cfg_.pp.max_pp);
             sc_.pp_idx    = arena_->carve<Index>(cfg_.pp.max_pp);
             sc_.pp_dep    = arena_->carve<pp::Deposit>(cfg_.pp.max_pp);
+        }
+        if (cfg_.th.on) {
+            sc_.th_u   = arena_->carve<double>(3 * g_.n_cells);
+            sc_.th_acc = arena_->carve<double>(4);
         }
         fields_dev_   = arena_->carve<Real>(kFieldCount * g_.n_cells);
         sc_.cub_temp_bytes = cub_bytes;
@@ -507,6 +531,51 @@ private:
         ppsys_.migrate();
     }
 
+    /// Isothermal bath (MD-style global peculiar-velocity thermostat):
+    ///   1. k_th_state — per-cell bulk u + Bessel-corrected peculiar-
+    ///      energy sum S, plus rotational reservoir sums
+    ///   2. Allreduce {N,S,ER,ZR} over the whole domain -> one global
+    ///      T_tr / T_rot -> one global factor (keeps the spatial
+    ///      fluctuation spectrum; a per-cell pin would erase it)
+    ///   3. k_th_apply — v = u + lam*(v-u), e_rot/e_vib *= r_int
+    /// lam = sqrt(T0/T) for rescale, sqrt(1+dt_eff/tau*(T0/T-1)) for
+    /// berendsen; r_int is the linear energy factor T0/T_rot.
+    /// The removed heat (lam^2-1)*S*fn + (r_int-1)*ER*fn is booked in
+    /// th_erm_ — at statistical stationarity its rate equals the forcing
+    /// injection = dissipation rate.
+    void thermo_step() {
+        using Ops = DeviceOps<Coll>;
+        Ops::th_state(cur_, sc_, g_, cfg_.gas, s_);
+        double h[4];
+        cudaMemcpyAsync(h, sc_.th_acc, 4 * sizeof(double),
+                        cudaMemcpyDeviceToHost, s_);
+        cudaStreamSynchronize(s_);
+        double g[4];
+        MPI_Allreduce(h, g, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+        const double T0 = cfg_.th.T0;
+        const double dt_eff = cfg_.th.every * cfg_.dt;
+        const double Ttr =
+            (g[0] > 0) ? g[1] / (3.0 * g[0] * kBoltzmann) : 0;
+        const double Trot =
+            (g[3] > 0) ? 2.0 * g[2] / (g[3] * kBoltzmann) : 0;
+        double lam = 1.0, r_int = 1.0;
+        if (Ttr > 0) {
+            const double w = (cfg_.th.type == 1)
+                ? dt_eff / cfg_.th.tau : 1.0;
+            lam = std::sqrt(1.0 + w * (T0 / Ttr - 1.0));
+        }
+        if (Trot > 0) {
+            const double w = (cfg_.th.type == 1)
+                ? dt_eff / cfg_.th.tau : 1.0;
+            r_int = 1.0 + w * (T0 / Trot - 1.0);
+        }
+        Ops::th_apply(cur_, n_, sc_, lam, r_int, s_);
+        th_erm_ += (lam * lam - 1.0) * g[1] * fn_
+                   + (r_int - 1.0) * g[2] * fn_;
+        th_last_T_ = Ttr;
+    }
+
     void migrate() {
         using Ops = DeviceOps<Coll>;
         for (std::size_t d = 0; d < 3; ++d) {
@@ -590,6 +659,16 @@ private:
             }
         }
         if (ppsys_.cfg.on) ppsys_.print_diag(stderr);
+        if (cfg_.th.on && mpi_.is_root()) {
+            // bath power over the window = dissipation rate at stationarity
+            const double dE = th_erm_ - th_erm_pv_;
+            std::fprintf(stderr,
+                "[dsmc]   thermo: Ttr=%.2f K  E_rm=%.4e J  "
+                "P_th=%.4e W\n",
+                th_last_T_, th_erm_,
+                dE / (cfg_.diag_every * cfg_.dt));
+            th_erm_pv_ = th_erm_;
+        }
         overflow_ = 0; migrated_ = 0;
         phase_ms_.fill(0.0);
     }
@@ -693,6 +772,11 @@ private:
     // --- point-particle coupling (host-side system + ofstream sink) ---
     pp::Sys        ppsys_{};
     std::ofstream  pp_traj_;
+
+    // --- isothermal bath bookkeeping ---
+    double th_erm_    = 0.0;   ///< cumulative removed heat [J]
+    double th_erm_pv_ = 0.0;   ///< value at previous diagnostics print
+    double th_last_T_ = 0.0;   ///< last measured global T_tr [K]
 };
 
 } // namespace dsmc

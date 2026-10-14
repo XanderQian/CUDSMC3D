@@ -51,6 +51,9 @@ struct DeviceScratch {
     pp::CellState* pp_gather= nullptr; ///< [ppcap] gather staging
     Index*         pp_idx   = nullptr; ///< [ppcap] cell indices to gather
     pp::Deposit*   pp_dep   = nullptr; ///< [ppcap] feedback ledger upload
+    // --- isothermal bath (allocated only when thermostat is enabled) ---
+    double*    th_u     = nullptr;   ///< [3*n_cells] per-cell bulk velocity
+    double*    th_acc   = nullptr;   ///< [4] {N, S_pec, E_rot, Z_rot} sums
     void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
     std::size_t cub_temp_bytes = 0;
 };
@@ -177,6 +180,23 @@ struct DeviceOps {
     static void pp_feedback(Particle* p_sorted, const DeviceScratch& sc,
                             const pp::Deposit* dep, Index ndep,
                             double fnum_s, double dt_eff, cudaStream_t s);
+
+    /// Isothermal bath pass 1: per-cell mass-weighted bulk velocity into
+    /// th_u[3c..3c+2] plus global sums th_acc = {N, S, E_rot, Z_rot} with
+    /// S = Σ_c (n_c/(n_c-1))·Σ_p m|c-u|² the Bessel-corrected peculiar-
+    /// energy sum (the n/(n-1) fixes the sample-mean bias so cells with
+    /// n>=2 contribute an unbiased share; n<2 cells have no measurable
+    /// peculiar energy).  Needs the SORTED array + CSR cell offsets.
+    static void th_state(const Particle* p_sorted,
+                         const DeviceScratch& sc, const Grid& g,
+                         const SpeciesTable& gas, cudaStream_t s);
+
+    /// Pass 2: v = u_cell + lam*(v - u_cell) and e_rot *= r_int,
+    /// e_vib *= r_int — one global factor, preserves every cell's
+    /// momentum and bulk kinetic energy exactly.
+    static void th_apply(Particle* p_sorted, Index n,
+                         const DeviceScratch& sc,
+                         double lam, double r_int, cudaStream_t s);
 
     /// Reduce alive-particle sums into out[7] on host (synchronous):
     /// {N, svx, svy, svz, sum 0.5|v|^2, sum e_rot, sum e_vib}.

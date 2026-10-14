@@ -69,6 +69,22 @@ struct Config {
         int         traj_every = 0;    ///< dump cadence [steps], 0 = off
     } pp{};
 
+    /// Isothermal bath for driven/forced runs: every `every` steps the
+    /// peculiar velocities (relative to each cell's bulk velocity) are
+    /// rescaled by one global factor so the domain-mean translational
+    /// temperature relaxes to T0.  The coherent field is untouched —
+    /// per-cell momentum and bulk kinetic energy are preserved exactly
+    /// (v' = u + lam*(v-u)).  Global, not per-cell: a per-cell pin
+    /// would also erase the real temperature fluctuations the run is
+    /// meant to resolve.
+    struct ThCfg {
+        bool  on    = false;
+        int   type  = 0;     ///< 0 = rescale (isokinetic), 1 = berendsen
+        Real  T0    = -1;    ///< target [K]; <=0 -> gas.t0
+        Real  tau   = 0;     ///< berendsen relaxation time [s]
+        int   every = 10;    ///< application cadence [steps]
+    } th{};
+
     static std::expected<Config, std::string> load(const std::string& path);
 };
 
