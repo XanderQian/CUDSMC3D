@@ -693,11 +693,12 @@ __global__ void k_append(Particle* p, Index tail,
 // ------------------------------------------------------ sort by cell -------
 
 __global__ void k_cell_id(const Particle* p, Index n, Grid g,
-                          Index* cell_id) {
+                          const Index* amr_nodes, Index n_active_cells,
+                          bool is_2d, Index* cell_id) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    Index c = g.locate(p[i].x);
-    if (c < 0) c = g.n_cells - 1;           // defensive clamp (last cell)
+    Index c = locate_amr(g, amr_nodes, is_2d, p[i].x);
+    if (c < 0 || c >= n_active_cells) c = n_active_cells - 1;
     cell_id[i] = c;
 }
 
@@ -1788,9 +1789,10 @@ template <class Coll>
 void DeviceOps<Coll>::th_state(const Particle* p_sorted,
                                const DeviceScratch& sc, const Grid& g,
                                const SpeciesTable& gas, cudaStream_t s) {
+    const Index nc = sc.amr_n_leaves > 0 ? sc.amr_n_leaves : g.n_cells;
     cudaMemsetAsync(sc.th_acc, 0, 5 * sizeof(double), s);
-    k_th_state<<<blocks(g.n_cells), 256, 0, s>>>(
-        p_sorted, sc.cell_off, g.n_cells, gas, sc.th_u, sc.th_acc);
+    k_th_state<<<blocks(nc), 256, 0, s>>>(
+        p_sorted, sc.cell_off, nc, gas, sc.th_u, sc.th_acc);
 }
 
 template <class Coll>
@@ -1816,18 +1818,20 @@ template <class Coll>
 void DeviceOps<Coll>::sort_by_cell(const Particle* cur, Particle* alt,
                                    Index n, const Grid& g,
                                    DeviceScratch& sc, cudaStream_t s) {
-    k_cell_id<<<blocks(n), 256, 0, s>>>(cur, n, g, sc.cell_id);
+    const Index nc = sc.amr_n_leaves > 0 ? sc.amr_n_leaves : g.n_cells;
+    k_cell_id<<<blocks(n), 256, 0, s>>>(
+        cur, n, g, sc.amr_nodes, nc, sc.amr_is_2d, sc.cell_id);
     k_seq<<<blocks(n), 256, 0, s>>>(sc.perm, n);
     cub::DeviceRadixSort::SortPairs(sc.cub_temp, sc.cub_temp_bytes,
                                     sc.cell_id, sc.cell_id_s,
                                     sc.perm, sc.perm_s,
                                     n, 0, 32, s);
     k_gather<<<blocks(n), 256, 0, s>>>(cur, sc.perm_s, alt, n);
-    cudaMemsetAsync(sc.cell_cnt, 0, g.n_cells * sizeof(Index), s);
+    cudaMemsetAsync(sc.cell_cnt, 0, nc * sizeof(Index), s);
     k_hist<<<blocks(n), 256, 0, s>>>(sc.cell_id_s, n, sc.cell_cnt);
     cub::DeviceScan::ExclusiveSum(sc.cub_temp, sc.cub_temp_bytes,
-                                  sc.cell_cnt, sc.cell_off, g.n_cells, s);
-    cudaMemcpyAsync(sc.cell_off + g.n_cells, &n, sizeof(Index),
+                                  sc.cell_cnt, sc.cell_off, nc, s);
+    cudaMemcpyAsync(sc.cell_off + nc, &n, sizeof(Index),
                     cudaMemcpyHostToDevice, s);
 }
 
@@ -1836,8 +1840,7 @@ void DeviceOps<Coll>::collide(Particle* p, const DeviceScratch& sc,
                               const Grid& g, const SpeciesTable& gas,
                               Real fn, Real dt, std::uint64_t seed,
                               Index step, cudaStream_t s) {
-    // floor estimate of sigma_T*c_r at reference T (uses species 0 until
-    // the running max warms up — a lower bound suffices for NTC correctness)
+    const Index nc = sc.amr_n_leaves > 0 ? sc.amr_n_leaves : g.n_cells;
     const auto& sp = gas.sp[0];
     const float mr = static_cast<float>(sp.mass) * 0.5f;
     const float cr_typ = sqrtf(3.f * static_cast<float>(kBoltzmann) *
@@ -1847,8 +1850,8 @@ void DeviceOps<Coll>::collide(Particle* p, const DeviceScratch& sc,
     const float floor_val = static_cast<float>(sp.sigma_ref()) *
         powf(c2kT / (cr_typ * cr_typ), static_cast<float>(sp.omega) - 0.5f) *
         cr_typ;
-    k_collide<Coll><<<blocks(g.n_cells), 256, 0, s>>>(
-        p, sc.cell_off, g.n_cells, sc.accum, gas, static_cast<float>(fn),
+    k_collide<Coll><<<blocks(nc), 256, 0, s>>>(
+        p, sc.cell_off, nc, sc.accum, gas, static_cast<float>(fn),
         static_cast<float>(dt), static_cast<float>(1.0 / g.cell_vol),
         floor_val, sc.flow_frac, seed, step);
 }
@@ -1979,6 +1982,419 @@ std::size_t DeviceOps<Coll>::cub_temp_bytes(Index cap, Index n_cells,
         reinterpret_cast<DiagAcc*>(sc.d_diag), cap, DiagPlus{}, DiagAcc{}, s);
     if (t > best) best = t;
     return best;
+}
+
+// ====================================================== GPU-native AMR =====
+
+namespace {
+
+__global__ void k_amr_init(Index* nodes, Index* node_parent,
+                           std::uint8_t* node_slot, AmrLeaf* leaves,
+                           Grid g) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= g.n_cells) return;
+    Index cc[3]; g.cell_coords(c, cc);
+    AmrLeaf lf{};
+    for (int d = 0; d < 3; ++d) {
+        lf.dx[d] = static_cast<float>(g.dx[d]);
+        lf.lo[d] = static_cast<float>(g.lo[d]) + cc[d] * lf.dx[d];
+    }
+    lf.root_cell   = c;
+    lf.node_idx    = c;
+    lf.parent_node = -1;
+    lf.level       = 0;
+    lf.child_slot  = 0;
+    leaves[c]      = lf;
+    nodes[c]       = ~c;
+    node_parent[c] = -1;
+    node_slot[c]   = 0;
+}
+
+/// Cut-cell flow fraction for adaptive leaves, multiplied by the leaf's
+/// volume scale factor `2^(-D * level)` relative to a Level-0 root cell.
+__global__ void k_flow_frac_amr(float* ff, const AmrLeaf* leaves,
+                                Index n_leaves, Grid g, bool is_2d) {
+    const SurfTable& surf = g_surf;
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_leaves) return;
+    const AmrLeaf lf = leaves[c];
+    const int shift = (is_2d ? 2 : 3) * static_cast<int>(lf.level);
+    const float vscale = 1.0f / static_cast<float>(1u << shift);
+    if (surf.n == 0) { ff[c] = vscale; return; }
+
+    int inside = 0;
+    for (int k = 0; k < 4; ++k)
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) {
+                const float p[3] = {
+                    lf.lo[0] + (i + 0.5f) * lf.dx[0] * 0.25f,
+                    lf.lo[1] + (j + 0.5f) * lf.dx[1] * 0.25f,
+                    lf.lo[2] + (k + 0.5f) * lf.dx[2] * 0.25f};
+                if (inside_any_body(surf, g, p)) ++inside;
+            }
+    ff[c] = vscale * (1.f - static_cast<float>(inside) * (1.f / 64.f));
+}
+
+/// Pass 1: evaluate static box, immersed-surface, and local-Knudsen criteria
+/// for each active leaf cell on device.
+__global__ void k_amr_decide(const AmrLeaf* leaves, Index n_leaves,
+                             const CellAccum* accum, const float* flow_frac,
+                             Grid g, SpeciesTable gas, AmrParams prm,
+                             float fn, Index nsamp, std::int8_t* action) {
+    const SurfTable& surf = g_surf;
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_leaves) return;
+    const AmrLeaf lf = leaves[c];
+    const int cur_lvl = static_cast<int>(lf.level);
+    const int ndim = prm.is_2d ? 2 : 3;
+    int want_lvl = 0;
+
+    // 1. Static refinement boxes
+    const float hi[3] = {lf.lo[0] + lf.dx[0],
+                         lf.lo[1] + lf.dx[1],
+                         lf.lo[2] + lf.dx[2]};
+    for (int b = 0; b < prm.n_boxes; ++b) {
+        const AmrBox& bx = prm.boxes[b];
+        bool ov = true;
+        for (int d = 0; d < ndim; ++d) {
+            if (hi[d] <= bx.lo[d] || lf.lo[d] >= bx.hi[d]) {
+                ov = false; break;
+            }
+        }
+        if (ov && bx.level > want_lvl) want_lvl = bx.level;
+    }
+
+    // 2. Immersed surface proximity band (cut cells or within surf_band * dx)
+    if (prm.surf_level > want_lvl && surf.n > 0) {
+        float xs[3], ys[3], zs[3];
+        const int nx = image_shifts(g, 0, xs);
+        const int ny = image_shifts(g, 1, ys);
+        const int nz = image_shifts(g, 2, zs);
+        const float xc[3] = {lf.lo[0] + 0.5f * lf.dx[0],
+                             lf.lo[1] + 0.5f * lf.dx[1],
+                             lf.lo[2] + 0.5f * lf.dx[2]};
+        const float hcell = fminf(lf.dx[0],
+                            prm.is_2d ? lf.dx[1] : fminf(lf.dx[1], lf.dx[2]));
+        const float band_dist = prm.surf_band * hcell;
+        bool near_surf = false;
+        for (std::uint8_t b = 0; b < surf.n && !near_surf; ++b) {
+            const AnalyticBody& bd = surf.body[b];
+            for (int ix = 0; ix < nx && !near_surf; ++ix)
+              for (int iy = 0; iy < ny && !near_surf; ++iy)
+                for (int iz = 0; iz < nz && !near_surf; ++iz) {
+                    const float p[3] = {xc[0]-xs[ix], xc[1]-ys[iy], xc[2]-zs[iz]};
+                    if (static_cast<SurfShape>(bd.shape) == SurfShape::Stl) {
+                        const float phi = surf::level_set(bd, p);
+                        if (fabsf(phi) <= band_dist) near_surf = true;
+                    } else {
+                        const float phi = surf::level_set(bd, p);
+                        // For quadric phi = (r/a)^2 - 1, approximate signed distance
+                        // near the surface is (sqrt(max(phi+1,0)) - 1) * max_axis
+                        const float d_approx =
+                            fabsf(sqrtf(fmaxf(phi + 1.f, 0.f)) - 1.f) * bd.max_axis;
+                        if (d_approx <= band_dist) near_surf = true;
+                    }
+                }
+        }
+        if (near_surf) want_lvl = max(want_lvl, prm.surf_level);
+    }
+
+    // 3. Local mean-free-path criterion (dx / lambda_mfp)
+    if (nsamp > 0 && prm.kn_split > 0.f) {
+        const double nb = accum[c].n / static_cast<double>(nsamp);
+        const double v_eff = g.cell_vol *
+            static_cast<double>(fmaxf(flow_frac[c], 1e-9f));
+        if (nb > 0.0 && v_eff > 0.0) {
+            const double dens = nb * static_cast<double>(fn) / v_eff;
+            const double dref = gas.sp[0].d_ref;
+            const double lam  = 1.0 / (1.41421356237 * M_PI * dref * dref * dens + 1e-30);
+            const double h    = prm.is_2d ? fminf(lf.dx[0], lf.dx[1])
+                                          : fminf(lf.dx[0], fminf(lf.dx[1], lf.dx[2]));
+            const double r_kn = h / lam;
+            const int K = prm.n_children();
+            if (r_kn > static_cast<double>(prm.kn_split) &&
+                nb >= static_cast<double>(prm.min_ppc * K)) {
+                want_lvl = max(want_lvl, cur_lvl + 1);
+            } else if (r_kn >= static_cast<double>(prm.kn_merge)) {
+                want_lvl = max(want_lvl, cur_lvl);
+            }
+        }
+    }
+
+    if (want_lvl > static_cast<int>(prm.max_level))
+        want_lvl = prm.max_level;
+
+    std::int8_t act = 0;
+    if (want_lvl > cur_lvl && cur_lvl < prm.max_level) act = 1;
+    else if (want_lvl < cur_lvl && cur_lvl > 0)        act = -1;
+    action[c] = act;
+}
+
+/// Pass 2: resolve sibling coarsening requests and populate per-leaf counts
+/// for the CUB prefix sums (`leaf_cnt` and `node_cnt`).
+__global__ void k_amr_resolve_siblings(const AmrLeaf* leaves, Index n_leaves,
+                                       const Index* nodes, AmrParams prm,
+                                       std::int8_t* action,
+                                       Index* leaf_cnt, Index* node_cnt) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_leaves) return;
+    const AmrLeaf lf = leaves[c];
+    const int K = prm.n_children();
+    std::int8_t act = action[c];
+
+    if (act == 1) {
+        leaf_cnt[c] = K;
+        node_cnt[c] = K;
+        return;
+    }
+    if (act == -1 && lf.parent_node >= 0) {
+        const Index base = lf.node_idx - static_cast<Index>(lf.child_slot);
+        bool all_coarsen = true;
+        for (int oct = 0; oct < K; ++oct) {
+            const Index sval = nodes[base + oct];
+            if (sval >= 0) { all_coarsen = false; break; }  // sibling is internal
+            const Index sib_leaf = ~sval;
+            if (sib_leaf < 0 || sib_leaf >= n_leaves ||
+                action[sib_leaf] != -1) {
+                all_coarsen = false; break;
+            }
+        }
+        if (all_coarsen) {
+            if (lf.child_slot == 0) {
+                leaf_cnt[c] = 1;
+                node_cnt[c] = 0;
+            } else {
+                action[c]   = -2;   // absorbed into sibling 0
+                leaf_cnt[c] = 0;
+                node_cnt[c] = 0;
+            }
+            return;
+        }
+        action[c] = 0;
+    }
+    leaf_cnt[c] = 1;
+    node_cnt[c] = 0;
+}
+
+/// Pass 4: rebuild `leaves_alt`, update `nodes[]` / `node_parent[]` /
+/// `node_slot[]`, and carry over `sigcrmax` into `accum_alt`.
+__global__ void k_amr_rebuild(const AmrLeaf* leaves, Index n_leaves,
+                              const std::int8_t* action,
+                              const Index* leaf_off, const Index* node_off,
+                              Index n_nodes_old, AmrParams prm,
+                              Index* nodes, Index* node_parent,
+                              std::uint8_t* node_slot,
+                              AmrLeaf* leaves_alt,
+                              const CellAccum* accum, CellAccum* accum_alt) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_leaves) return;
+    const std::int8_t act = action[c];
+    if (act == -2) return;   // absorbed sibling
+
+    const AmrLeaf lf = leaves[c];
+    const Index out_leaf = leaf_off[c];
+    const int K = prm.n_children();
+
+    if (act == 0) {
+        leaves_alt[out_leaf]  = lf;
+        nodes[lf.node_idx]    = ~out_leaf;
+        CellAccum ac{};
+        ac.sigcrmax           = accum[c].sigcrmax;
+        accum_alt[out_leaf]   = ac;
+        return;
+    }
+
+    if (act == 1) {
+        const Index child_base = n_nodes_old + node_off[c];
+        nodes[lf.node_idx] = child_base;
+        const float cdx[3] = {
+            0.5f * lf.dx[0],
+            0.5f * lf.dx[1],
+            prm.is_2d ? lf.dx[2] : 0.5f * lf.dx[2]
+        };
+        for (int oct = 0; oct < K; ++oct) {
+            const Index cid   = out_leaf + oct;
+            const Index cnode = child_base + oct;
+            nodes[cnode]       = ~cid;
+            node_parent[cnode] = lf.node_idx;
+            node_slot[cnode]   = static_cast<std::uint8_t>(oct);
+
+            AmrLeaf ch{};
+            ch.dx[0] = cdx[0]; ch.dx[1] = cdx[1]; ch.dx[2] = cdx[2];
+            ch.lo[0] = lf.lo[0] + ((oct & 1) ? cdx[0] : 0.f);
+            ch.lo[1] = lf.lo[1] + ((oct & 2) ? cdx[1] : 0.f);
+            ch.lo[2] = lf.lo[2] + ((!prm.is_2d && (oct & 4)) ? cdx[2] : 0.f);
+            ch.root_cell   = lf.root_cell;
+            ch.node_idx    = cnode;
+            ch.parent_node = lf.node_idx;
+            ch.level       = static_cast<std::uint8_t>(lf.level + 1);
+            ch.child_slot  = static_cast<std::uint8_t>(oct);
+            leaves_alt[cid] = ch;
+
+            CellAccum ac{};
+            ac.sigcrmax    = accum[c].sigcrmax;
+            accum_alt[cid] = ac;
+        }
+        return;
+    }
+
+    // act == -1: sibling 0 merges K siblings back into their parent node
+    const Index pnode = lf.parent_node;
+    double max_sigcr = accum[c].sigcrmax;
+    for (int oct = 1; oct < K; ++oct) {
+        const Index sval = nodes[lf.node_idx + oct];
+        if (sval < 0) {
+            const Index sib = ~sval;
+            if (sib >= 0 && sib < n_leaves && accum[sib].sigcrmax > max_sigcr)
+                max_sigcr = accum[sib].sigcrmax;
+        }
+    }
+    nodes[pnode] = ~out_leaf;
+
+    AmrLeaf par{};
+    par.lo[0] = lf.lo[0]; par.lo[1] = lf.lo[1]; par.lo[2] = lf.lo[2];
+    par.dx[0] = 2.f * lf.dx[0];
+    par.dx[1] = 2.f * lf.dx[1];
+    par.dx[2] = prm.is_2d ? lf.dx[2] : 2.f * lf.dx[2];
+    par.root_cell   = lf.root_cell;
+    par.node_idx    = pnode;
+    par.parent_node = node_parent[pnode];
+    par.level       = static_cast<std::uint8_t>(lf.level - 1);
+    par.child_slot  = node_slot[pnode];
+    leaves_alt[out_leaf] = par;
+
+    CellAccum ac{};
+    ac.sigcrmax         = max_sigcr;
+    accum_alt[out_leaf] = ac;
+}
+
+/// Fold adaptive leaf accumulators back onto the Level-0 root cells
+/// (`root_accum[0 .. n_root)`) and reset the leaf sample windows.
+__global__ void k_amr_fold_to_root(CellAccum* leaf_accum,
+                                   const AmrLeaf* leaves,
+                                   const float* leaf_ff,
+                                   Index n_leaves,
+                                   CellAccum* root_accum,
+                                   float* root_ff) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_leaves) return;
+    const Index r = leaves[c].root_cell;
+    CellAccum& a = leaf_accum[c];
+    atomicAdd(&root_ff[r], leaf_ff[c]);
+    if (a.n > 0) {
+        atomicAdd(&root_accum[r].n,        a.n);
+        atomicAdd(&root_accum[r].vsum[0],  a.vsum[0]);
+        atomicAdd(&root_accum[r].vsum[1],  a.vsum[1]);
+        atomicAdd(&root_accum[r].vsum[2],  a.vsum[2]);
+        atomicAdd(&root_accum[r].v2sum,    a.v2sum);
+        atomicAdd(&root_accum[r].esum_rot, a.esum_rot);
+        atomicAdd(&root_accum[r].esum_vib, a.esum_vib);
+    }
+    if (a.ncoll > 0)
+        atomicAdd(reinterpret_cast<unsigned long long*>(&root_accum[r].ncoll),
+                  static_cast<unsigned long long>(a.ncoll));
+    a.n = 0; a.vsum[0] = a.vsum[1] = a.vsum[2] = 0;
+    a.v2sum = 0; a.esum_rot = 0; a.esum_vib = 0; a.ncoll = 0;
+}
+
+} // namespace
+
+template <class Coll>
+void DeviceOps<Coll>::amr_init(DeviceScratch& sc, const Grid& g,
+                               const SurfTable& surf, bool is_2d,
+                               cudaStream_t s) {
+    sc.amr_is_2d    = is_2d;
+    sc.amr_n_leaves = g.n_cells;
+    sc.amr_n_nodes  = g.n_cells;
+    k_amr_init<<<blocks(g.n_cells), 256, 0, s>>>(
+        sc.amr_nodes, sc.amr_node_parent, sc.amr_node_slot,
+        sc.amr_leaves, g);
+    upload_surf_table(surf, s);
+    k_flow_frac_amr<<<blocks(sc.amr_n_leaves), 256, 0, s>>>(
+        sc.flow_frac, sc.amr_leaves, sc.amr_n_leaves, g, is_2d);
+}
+
+template <class Coll>
+bool DeviceOps<Coll>::amr_adapt(DeviceScratch& sc, const Grid& g,
+                                const SpeciesTable& gas,
+                                const SurfTable& surf,
+                                const AmrParams& prm, Real fn, Index nsamp,
+                                cudaStream_t s) {
+    const Index n_old = sc.amr_n_leaves;
+    if (n_old <= 0 || prm.max_level <= 0) return false;
+    upload_surf_table(surf, s);
+
+    k_amr_decide<<<blocks(n_old), 256, 0, s>>>(
+        sc.amr_leaves, n_old, sc.accum, sc.flow_frac,
+        g, gas, prm, static_cast<float>(fn), nsamp, sc.amr_action);
+    k_amr_resolve_siblings<<<blocks(n_old), 256, 0, s>>>(
+        sc.amr_leaves, n_old, sc.amr_nodes, prm,
+        sc.amr_action, sc.amr_leaf_cnt, sc.amr_node_cnt);
+
+    cub::DeviceScan::ExclusiveSum(sc.cub_temp, sc.cub_temp_bytes,
+                                  sc.amr_leaf_cnt, sc.amr_leaf_off, n_old, s);
+    cub::DeviceScan::ExclusiveSum(sc.cub_temp, sc.cub_temp_bytes,
+                                  sc.amr_node_cnt, sc.amr_node_off, n_old, s);
+
+    Index last_lcnt = 0, last_loff = 0, last_ncnt = 0, last_noff = 0;
+    cudaMemcpyAsync(&last_lcnt, sc.amr_leaf_cnt + (n_old - 1), sizeof(Index),
+                    cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(&last_loff, sc.amr_leaf_off + (n_old - 1), sizeof(Index),
+                    cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(&last_ncnt, sc.amr_node_cnt + (n_old - 1), sizeof(Index),
+                    cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(&last_noff, sc.amr_node_off + (n_old - 1), sizeof(Index),
+                    cudaMemcpyDeviceToHost, s);
+    cudaStreamSynchronize(s);
+
+    const Index n_leaves_new = last_loff + last_lcnt;
+    const Index n_nodes_add  = last_noff + last_ncnt;
+    if (n_leaves_new <= 0 ||
+        n_leaves_new > sc.amr_max_cells ||
+        sc.amr_n_nodes + n_nodes_add > sc.amr_max_nodes) {
+        return false;   // pool capacity reached -> keep current tree intact
+    }
+    if (n_leaves_new == n_old && n_nodes_add == 0) {
+        // Check if any coarsening occurred when net count happened to stay equal
+        // (n_nodes_add == 0 means zero splits, so n_leaves_new == n_old implies
+        // zero coarsens as well).
+        return false;
+    }
+
+    k_amr_rebuild<<<blocks(n_old), 256, 0, s>>>(
+        sc.amr_leaves, n_old, sc.amr_action,
+        sc.amr_leaf_off, sc.amr_node_off, sc.amr_n_nodes, prm,
+        sc.amr_nodes, sc.amr_node_parent, sc.amr_node_slot,
+        sc.amr_leaves_alt, sc.accum, sc.accum_alt);
+
+    std::swap(sc.amr_leaves, sc.amr_leaves_alt);
+    std::swap(sc.accum,      sc.accum_alt);
+    sc.amr_n_leaves = n_leaves_new;
+    sc.amr_n_nodes += n_nodes_add;
+
+    k_flow_frac_amr<<<blocks(sc.amr_n_leaves), 256, 0, s>>>(
+        sc.flow_frac, sc.amr_leaves, sc.amr_n_leaves, g, sc.amr_is_2d);
+    return true;
+}
+
+template <class Coll>
+void DeviceOps<Coll>::amr_macro_to_root(DeviceScratch& sc, Real* fields,
+                                        const Grid& g, Real fn,
+                                        const SpeciesTable& gas, Index nsamp,
+                                        cudaStream_t s) {
+    cudaMemsetAsync(sc.accum_alt, 0, g.n_cells * sizeof(CellAccum), s);
+    // Reuse amr_leaf_cnt (cast as float*) as temporary root flow_frac sum
+    float* root_ff = reinterpret_cast<float*>(sc.amr_leaf_cnt);
+    cudaMemsetAsync(root_ff, 0, g.n_cells * sizeof(float), s);
+    k_amr_fold_to_root<<<blocks(sc.amr_n_leaves), 256, 0, s>>>(
+        sc.accum, sc.amr_leaves, sc.flow_frac, sc.amr_n_leaves,
+        sc.accum_alt, root_ff);
+    k_macro<<<blocks(g.n_cells), 256, 0, s>>>(
+        sc.accum_alt, fields, g.n_cells,
+        static_cast<float>(fn), static_cast<float>(g.cell_vol),
+        static_cast<float>(gas.mass_avg),
+        static_cast<float>(gas.zeta_rot_avg),
+        static_cast<float>(gas.zeta_vib_avg), nsamp, root_ff);
 }
 
 // ------------------------------------------------ explicit instantiation ---

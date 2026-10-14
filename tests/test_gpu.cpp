@@ -1462,3 +1462,138 @@ TEST_CASE("forcing OU phases", "[gpu]") {
     for (std::size_t i = 0; i < modes.size(); ++i)
         CHECK(modes[i].phi == keep[i].phi);
 }
+
+// --------------------------------------------------- GPU-native AMR ----
+
+namespace {
+
+void alloc_amr_scratch(DevScratch& S, Index max_cells) {
+    const Index max_nodes = 4 * max_cells;
+    S.sc.amr_max_cells   = max_cells;
+    S.sc.amr_max_nodes   = max_nodes;
+    S.sc.amr_nodes       = S.alloc<Index>(max_nodes);
+    S.sc.amr_node_parent = S.alloc<Index>(max_nodes);
+    S.sc.amr_node_slot   = S.alloc<std::uint8_t>(max_nodes);
+    S.sc.amr_leaves      = S.alloc<AmrLeaf>(max_cells);
+    S.sc.amr_leaves_alt  = S.alloc<AmrLeaf>(max_cells);
+    S.sc.accum_alt       = S.alloc<CellAccum>(max_cells);
+    S.sc.amr_action      = S.alloc<std::int8_t>(max_cells);
+    S.sc.amr_leaf_cnt    = S.alloc<Index>(max_cells);
+    S.sc.amr_leaf_off    = S.alloc<Index>(max_cells + 1);
+    S.sc.amr_node_cnt    = S.alloc<Index>(max_cells);
+    S.sc.amr_node_off    = S.alloc<Index>(max_cells + 1);
+}
+
+} // namespace
+
+TEST_CASE("amr 3-D octree: GPU-native multi-level refine, volume conservation, sort/collide, and coarsen back to root",
+          "[gpu][amr]") {
+    const auto g = unit_grid();                  // 4^3 = 64 root cells on [0,1]^3, dx=0.25
+    const auto gas = n2_table();
+    const Index max_cells = 1024;
+    const Index n_part = 512;
+    DevScratch S(n_part, max_cells);
+    alloc_amr_scratch(S, max_cells);
+
+    Ops::amr_init(S.sc, g, SurfTable{}, false, 0);
+    CK(cudaDeviceSynchronize());
+    REQUIRE(S.sc.amr_n_leaves == 64);
+
+    // Refine root cell 0 ([0, 0.25]^3) to level 2 in two GPU-native passes:
+    //   pass 1: 64 -> 63 + 8 = 71 leaves
+    //   pass 2: 71 -> 63 + 64 = 127 leaves
+    AmrParams prm{};
+    prm.max_level = 2;
+    prm.is_2d     = 0;
+    prm.n_boxes   = 1;
+    prm.boxes[0]  = AmrBox{{0.01f, 0.01f, 0.01f}, {0.24f, 0.24f, 0.24f}, 2};
+
+    REQUIRE(Ops::amr_adapt(S.sc, g, gas, SurfTable{}, prm, 1.0, 0, 0));
+    REQUIRE(S.sc.amr_n_leaves == 71);
+    REQUIRE(Ops::amr_adapt(S.sc, g, gas, SurfTable{}, prm, 1.0, 0, 0));
+    REQUIRE(S.sc.amr_n_leaves == 127);
+    // Third pass with the same target is a no-op
+    CHECK_FALSE(Ops::amr_adapt(S.sc, g, gas, SurfTable{}, prm, 1.0, 0, 0));
+
+    // Sum of flow_frac across all 127 leaves must equal 64.0 (total domain volume / V_root)
+    std::vector<float> ff(static_cast<std::size_t>(S.sc.amr_n_leaves));
+    CK(cudaMemcpy(ff.data(), S.sc.flow_frac, ff.size() * sizeof(float),
+                  cudaMemcpyDeviceToHost));
+    double ff_sum = 0.0;
+    for (float v : ff) ff_sum += v;
+    CHECK_THAT(ff_sum, WithinAbs(64.0, 1e-5));
+
+    // Sort and collide particles across the multi-level octree: verify
+    // momentum and energy conservation and fine-cell particle assignment
+    DevParticles P(n_part), Q(n_part);
+    Ops::init(P.p, n_part, n_part / g.n_cells, g, gas, 300.0,
+              {50.f, -20.f, 10.f}, 0.0, SurfTable{}, 123, 0);
+    Ops::sort_by_cell(P.p, Q.p, n_part, g, S.sc, 0);
+    CK(cudaDeviceSynchronize());
+
+    double d0[7]{}, d1[7]{};
+    Ops::diagnostics(Q.p, n_part, S.sc, d0, 0);
+    Ops::collide(Q.p, S.sc, g, gas, 1e15, 1e-5, 999, 1, 0);
+    Ops::diagnostics(Q.p, n_part, S.sc, d1, 0);
+    for (int k = 1; k <= 3; ++k)
+        CHECK_THAT(d1[k], WithinRel(d0[k], 1e-5));
+    const double E0 = d0[4] * preset::N2.mass + d0[5] + d0[6];
+    const double E1 = d1[4] * preset::N2.mass + d1[5] + d1[6];
+    CHECK_THAT(E1, WithinRel(E0, 1e-5));
+
+    // Remove the refinement box -> two coarsening passes collapse 127 -> 71 -> 64
+    prm.n_boxes = 0;
+    REQUIRE(Ops::amr_adapt(S.sc, g, gas, SurfTable{}, prm, 1.0, 0, 0));
+    CHECK(S.sc.amr_n_leaves == 71);
+    REQUIRE(Ops::amr_adapt(S.sc, g, gas, SurfTable{}, prm, 1.0, 0, 0));
+    CHECK(S.sc.amr_n_leaves == 64);
+}
+
+TEST_CASE("amr 2-D quadtree: GPU-native 1-to-4 surface refinement and coarsening",
+          "[gpu][amr]") {
+    // 4x4x1 2-D slab (16 root cells)
+    Grid g = unit_grid();
+    g.n_local[2] = g.n_global[2] = 1;
+    g.dx[2] = 1.0; g.inv_dx[2] = 1.0;
+    g.n_cells = 16;
+    g.cell_vol = 0.25 * 0.25 * 1.0;
+
+    const auto gas = n2_table();
+    const Index max_cells = 512;
+    DevScratch S(64, max_cells);
+    alloc_amr_scratch(S, max_cells);
+
+    // Extruded circle of radius 0.05 at the centre of cell (0,0,0) = (0.125, 0.125)
+    const float c[3] = {0.125f, 0.125f, 0.5f};
+    const float a[3] = {0.05f, 0.05f, 0.f};
+    const auto surf = one_body(SurfShape::Circle, c, a);
+
+    Ops::amr_init(S.sc, g, surf, true, 0);
+    CK(cudaDeviceSynchronize());
+    REQUIRE(S.sc.amr_n_leaves == 16);
+
+    AmrParams prm{};
+    prm.max_level  = 2;
+    prm.surf_level = 2;
+    prm.surf_band  = 0.4f;     // only cell (0,0,0) is within the band
+    prm.is_2d      = 1;        // 2-D quadtree: each split adds +3 leaves (1 -> 4)
+
+    REQUIRE(Ops::amr_adapt(S.sc, g, gas, surf, prm, 1.0, 0, 0));
+    CHECK(S.sc.amr_n_leaves == 19);              // 16 - 1 + 4 = 19
+    REQUIRE(Ops::amr_adapt(S.sc, g, gas, surf, prm, 1.0, 0, 0));
+    CHECK(S.sc.amr_n_leaves > 19);
+    CHECK((S.sc.amr_n_leaves - 16) % 3 == 0);    // every quadtree split adds 3 leaves
+
+    // Verify z dimension was NOT split on any leaf
+    std::vector<AmrLeaf> lfs(static_cast<std::size_t>(S.sc.amr_n_leaves));
+    CK(cudaMemcpy(lfs.data(), S.sc.amr_leaves,
+                  lfs.size() * sizeof(AmrLeaf), cudaMemcpyDeviceToHost));
+    for (const auto& lf : lfs)
+        CHECK_THAT(lf.dx[2], WithinAbs(1.0f, 1e-6f));
+
+    // Disable surface refinement -> coarsens back to 16 root cells
+    prm.surf_level = 0;
+    while (Ops::amr_adapt(S.sc, g, gas, surf, prm, 1.0, 0, 0)) {}
+    CHECK(S.sc.amr_n_leaves == 16);
+}
+

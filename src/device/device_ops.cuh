@@ -18,6 +18,7 @@
 #include "core/types.hpp"
 #include "gas/species.hpp"
 #include "mesh/structured_grid.hpp"
+#include "mesh/octree_grid.hpp"
 #include "particle/particle.hpp"
 #include "bc/boundary.hpp"
 #include "surf/analytic_body.hpp"
@@ -62,6 +63,23 @@ struct DeviceScratch {
     // --- mode-sum forcing (allocated only when forcing is enabled) ---
     fc::Mode*  fc_modes = nullptr;   ///< [nmodes] wave table, uploaded per kick
     double*    fc_acc   = nullptr;   ///< [4] {M, Q=sum m v.F, R=sum m F^2}
+    // --- GPU-native 2-D quadtree / 3-D octree AMR (allocated when amr.on) ---
+    Index*        amr_nodes       = nullptr; ///< [max_nodes] <0: ~leaf_id, >=0: child base
+    Index*        amr_node_parent = nullptr; ///< [max_nodes] parent slot in amr_nodes[]
+    std::uint8_t* amr_node_slot   = nullptr; ///< [max_nodes] child octant 0..K-1 in parent
+    AmrLeaf*      amr_leaves      = nullptr; ///< [max_cells] active leaf geometry
+    AmrLeaf*      amr_leaves_alt  = nullptr; ///< [max_cells] rebuild ping-pong buffer
+    CellAccum*    accum_alt       = nullptr; ///< [max_cells] accum ping-pong buffer
+    std::int8_t*  amr_action      = nullptr; ///< [max_cells] +1 split, -1 coarsen, -2 drop, 0 keep
+    Index*        amr_leaf_cnt    = nullptr; ///< [max_cells] emitted leaves per old leaf
+    Index*        amr_leaf_off    = nullptr; ///< [max_cells+1] ExclusiveSum of amr_leaf_cnt
+    Index*        amr_node_cnt    = nullptr; ///< [max_cells] emitted tree nodes per old leaf
+    Index*        amr_node_off    = nullptr; ///< [max_cells+1] ExclusiveSum of amr_node_cnt
+    Index         amr_n_leaves    = 0;       ///< active leaf count (0 = uniform grid)
+    Index         amr_n_nodes     = 0;       ///< used slots in amr_nodes[]
+    Index         amr_max_cells   = 0;       ///< Arena leaf capacity
+    Index         amr_max_nodes   = 0;       ///< Arena tree-node capacity
+    bool          amr_is_2d       = false;   ///< true = 2-D quadtree (K=4), false = 3-D octree (K=8)
     void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
     std::size_t cub_temp_bytes = 0;
 };
@@ -241,6 +259,29 @@ struct DeviceOps {
     static std::size_t cub_temp_bytes(Index cap, Index n_cells,
                                       const DeviceScratch& sc,
                                       cudaStream_t s);
+
+    /// Initialise the GPU-native quadtree/octree to the `g.n_cells` Level-0
+    /// root cells and compute their initial cut-cell `flow_frac`.
+    static void amr_init(DeviceScratch& sc, const Grid& g,
+                         const SurfTable& surf, bool is_2d, cudaStream_t s);
+
+    /// Run one GPU-native adaptation pass (refine + coarsen) in-place inside
+    /// the Arena buffers: evaluates box/surface/Knudsen criteria on device,
+    /// resolves sibling coarsening, scans new leaf/node offsets via CUB,
+    /// rebuilds `amr_leaves` & `amr_nodes`, carries over `sigcrmax`, and
+    /// refreshes `flow_frac`.  Returns true when the leaf topology changed.
+    static bool amr_adapt(DeviceScratch& sc, const Grid& g,
+                          const SpeciesTable& gas, const SurfTable& surf,
+                          const AmrParams& prm, Real fn, Index nsamp,
+                          cudaStream_t s);
+
+    /// Fold adaptive leaf accumulators onto the `g.n_cells` root Cartesian
+    /// grid (`fields[0 .. g.n_cells * kFieldCount)`) for structured HDF5
+    /// output, then reset the leaf accumulators.
+    static void amr_macro_to_root(DeviceScratch& sc, Real* fields,
+                                  const Grid& g, Real fn,
+                                  const SpeciesTable& gas, Index nsamp,
+                                  cudaStream_t s);
 };
 
 } // namespace dsmc

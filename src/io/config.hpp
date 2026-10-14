@@ -11,6 +11,7 @@
 #include "gas/species.hpp"
 #include "surf/analytic_body.hpp"
 #include "surf/stl_mesh.hpp"
+#include "mesh/octree_grid.hpp"
 
 namespace dsmc {
 
@@ -115,6 +116,21 @@ struct Config {
         int    every  = 1;     ///< kick cadence [steps]
         std::uint64_t seed = 0;///< wave-table seed (0 -> run.seed)
     } fc{};
+
+    /// GPU-native 2-D quadtree / 3-D octree adaptive mesh refinement (AMR).
+    struct AmrCfg {
+        bool   on         = false;
+        int    max_level  = 2;     ///< max refinement depth (1 .. kMaxAmrLevel)
+        Index  max_cells  = 0;     ///< Arena leaf capacity (0 -> 8 * n_root)
+        int    every      = 0;     ///< dynamic adaptation cadence [steps] (0=static)
+        int    surf_level = 0;     ///< target level near immersed bodies
+        double surf_band  = 1.5;   ///< surface distance band [root dx units]
+        double kn_split   = 0.0;   ///< refine when dx / lambda_mfp > kn_split
+        double kn_merge   = 0.0;   ///< coarsen when dx / lambda_mfp < kn_merge
+        int    min_ppc    = 8;     ///< min particles/cell required after split
+        int    n_boxes    = 0;
+        std::array<AmrBox, kMaxAmrBoxes> boxes{};
+    } amr{};
 
     static std::expected<Config, std::string> load(const std::string& path);
 };

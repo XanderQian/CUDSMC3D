@@ -568,6 +568,59 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             if (F.nmodes <= 0)
                 return std::unexpected("forcing.nmodes must be >0");
         }
+
+        // ---- GPU-native octree/quadtree AMR ----------------------------
+        // amr:
+        //   max_level: 2        # max depth (1 .. 6)
+        //   max_cells: 0        # Arena leaf cap (0 -> auto)
+        //   every: 200          # dynamic adapt cadence [steps] (0 = static)
+        //   surf_level: 2       # target level near immersed surfaces
+        //   surf_band: 1.5      # distance band in units of root dx
+        //   kn_split: 1.0       # refine when dx / lambda_mfp > kn_split
+        //   kn_merge: 0.3       # coarsen when dx / lambda_mfp < kn_merge
+        //   min_ppc: 8          # min particles per child cell after split
+        //   boxes:
+        //     - {lo: [x0,y0,z0], hi: [x1,y1,z1], level: 2}
+        if (const auto an = root["amr"]) {
+            if (!an.IsMap())
+                return std::unexpected("amr: expected a map");
+            auto& A = c.amr;
+            A.on         = true;
+            A.max_level  = get<int>(an, "max_level", 2);
+            A.max_cells  = get<Index>(an, "max_cells", 0);
+            A.every      = get<int>(an, "every", 0);
+            A.surf_level = get<int>(an, "surf_level", 0);
+            A.surf_band  = get<double>(an, "surf_band", 1.5);
+            A.kn_split   = get<double>(an, "kn_split", 0.0);
+            A.kn_merge   = get<double>(an, "kn_merge", 0.0);
+            A.min_ppc    = get<int>(an, "min_ppc", 8);
+            if (A.max_level < 1 || A.max_level > static_cast<int>(kMaxAmrLevel))
+                return std::unexpected("amr.max_level must be in [1,6]");
+            if (A.every < 0)
+                return std::unexpected("amr.every must be >= 0");
+            if (A.surf_level < 0 || A.surf_level > A.max_level)
+                return std::unexpected("amr.surf_level must be in [0,max_level]");
+            if (A.kn_split < 0 || A.kn_merge < 0)
+                return std::unexpected("amr.kn_split/kn_merge must be >= 0");
+            if (const auto bx = an["boxes"]) {
+                if (!bx.IsSequence())
+                    return std::unexpected("amr.boxes: expected a sequence");
+                for (const auto& item : bx) {
+                    if (A.n_boxes >= static_cast<int>(kMaxAmrBoxes))
+                        return std::unexpected("amr.boxes: too many boxes");
+                    const auto blo = vec3r(item["lo"], {0, 0, 0});
+                    const auto bhi = vec3r(item["hi"], {0, 0, 0});
+                    AmrBox b{};
+                    for (int d = 0; d < 3; ++d) {
+                        b.lo[d] = static_cast<float>(blo[d]);
+                        b.hi[d] = static_cast<float>(bhi[d]);
+                    }
+                    b.level = std::clamp(get<int>(item, "level", A.max_level),
+                                         0, A.max_level);
+                    A.boxes[A.n_boxes++] = b;
+                }
+            }
+        }
     } catch (const std::exception& e) {
         return std::unexpected(std::string("config: ") + e.what());
     }

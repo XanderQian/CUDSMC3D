@@ -287,6 +287,41 @@ surfaces:
     CHECK(r->stl[0].level(mid) < 0.f);
 }
 
+TEST_CASE("config: amr block parses quadtree/octree knobs and boxes", "[config]") {
+    const std::string y = R"yaml(
+domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
+gas:
+  species: {name: N2}
+amr:
+  max_level: 3
+  max_cells: 4096
+  every: 50
+  surf_level: 2
+  surf_band: 2.0
+  kn_split: 1.2
+  kn_merge: 0.4
+  min_ppc: 12
+  boxes:
+    - {lo: [0.1, 0.2, 0.3], hi: [0.5, 0.6, 0.7], level: 2}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE(r.has_value());
+    REQUIRE(r->amr.on);
+    CHECK(r->amr.max_level == 3);
+    CHECK(r->amr.max_cells == 4096);
+    CHECK(r->amr.every == 50);
+    CHECK(r->amr.surf_level == 2);
+    CHECK_THAT(r->amr.surf_band, WithinAbs(2.0, 1e-9));
+    CHECK_THAT(r->amr.kn_split,  WithinAbs(1.2, 1e-9));
+    CHECK_THAT(r->amr.kn_merge,  WithinAbs(0.4, 1e-9));
+    CHECK(r->amr.min_ppc == 12);
+    REQUIRE(r->amr.n_boxes == 1);
+    CHECK(r->amr.boxes[0].level == 2);
+    CHECK_THAT(r->amr.boxes[0].lo[0], WithinAbs(0.1f, 1e-6f));
+    CHECK_THAT(r->amr.boxes[0].hi[2], WithinAbs(0.7f, 1e-6f));
+}
+
+
 TEST_CASE("config: free stl body needs explicit inertia", "[config]") {
     const std::string y = R"yaml(
 domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}

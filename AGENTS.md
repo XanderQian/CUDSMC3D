@@ -332,6 +332,41 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   amax [m/s^2] (0=off), every, seed}.  Smoke:
   examples/hit_forced.yaml (HIT from rest, solenoidal shell).
 
+## GPU-native octree/quadtree AMR (amr:, src/mesh/octree_grid.hpp)
+
+- Two-level "Root Cartesian Block + Flat Arena Octree/Quadtree":
+  Level-0 cells are the `g.n_cells` cells of the local Cartesian block
+  `Grid` (so `k_move`, `k_mark`, `k_pack`, and MPI domain decomposition
+  are 100% unchanged).  When `g.n_global[2] == 1` with periodic z, AMR
+  runs as a 2-D quadtree (`K=4`, z unsplit); otherwise as a 3-D octree
+  (`K=8`).
+- Flat tree pool `sc_.amr_nodes[max_nodes]` (32-bit `Index`):
+  `amr_nodes[u] < 0` is a leaf with `leaf_id = ~amr_nodes[u]` in
+  `[0, amr_n_leaves)`; `amr_nodes[u] >= 0` is an internal node whose
+  `K` children sit contiguously at `amr_nodes[amr_nodes[u] + oct]`.
+  `locate_amr()` maps `x` to the root cell in O(1) and shifts the
+  fractional coords by 1 bit per level — no bounding-box tests, no warp
+  divergence on sorted particles.
+- Zero-overhead integration with collision/sampling: `k_flow_frac_amr`
+  stores `flow_frac[leaf_id] = cut_frac * 2^(-D * level)` (ratio to the
+  Level-0 root cell volume `g.cell_vol`), so `k_collide`, `k_sample`,
+  and `k_th_state` run on `amr_n_leaves` leaves with zero kernel changes.
+- 100% GPU-native adaptation (`Ops::amr_adapt`): all buffers
+  (`amr_nodes`, `amr_node_parent`, `amr_node_slot`, `amr_leaves{,_alt}`,
+  `accum_alt`, `amr_action`, `amr_leaf_{cnt,off}`, `amr_node_{cnt,off}`)
+  are pre-allocated once from the Arena at `allocate()` up to
+  `max_cells` — zero runtime `cudaMalloc` and zero host tree rebuilds.
+  `k_amr_decide` (boxes + immersed-surface band + local `dx/lambda_mfp`
+  and `min_ppc`) -> `k_amr_resolve_siblings` -> `cub::DeviceScan::ExclusiveSum`
+  -> `k_amr_rebuild` (carries over `sigcrmax`, restores parent/grandparent
+  links on coarsening) -> `k_flow_frac_amr`.
+- Output (`Ops::amr_macro_to_root`): folds adaptive leaf accumulators
+  onto the `g.n_cells` root Cartesian grid before HDF5/XDMF write so
+  existing structured post-processing scripts work unchanged.
+- YAML `amr:` {max_level (1..6), max_cells (0=auto 8*n_root), every
+  (0=static at t=0), surf_level, surf_band, kn_split, kn_merge, min_ppc,
+  boxes: [{lo, hi, level}]}.
+
 ## Layout
 
 ```

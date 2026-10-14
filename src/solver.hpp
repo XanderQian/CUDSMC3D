@@ -85,7 +85,35 @@ public:
         allocate();
         init_particles();
         using Ops = DeviceOps<Coll>;
-        Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
+        if (cfg_.amr.on) {
+            const bool is_2d = (g_.n_global[2] == 1 &&
+                                cfg_.bc_kind[4] == BCKind::Periodic &&
+                                cfg_.bc_kind[5] == BCKind::Periodic);
+            amr_prm_.max_level  = cfg_.amr.max_level;
+            amr_prm_.surf_level = cfg_.amr.surf_level;
+            amr_prm_.surf_band  = static_cast<float>(cfg_.amr.surf_band);
+            amr_prm_.kn_split   = static_cast<float>(cfg_.amr.kn_split);
+            amr_prm_.kn_merge   = static_cast<float>(cfg_.amr.kn_merge);
+            amr_prm_.min_ppc    = cfg_.amr.min_ppc;
+            amr_prm_.is_2d      = is_2d ? 1 : 0;
+            amr_prm_.n_boxes    = cfg_.amr.n_boxes;
+            for (int b = 0; b < cfg_.amr.n_boxes; ++b)
+                amr_prm_.boxes[b] = cfg_.amr.boxes[b];
+            Ops::amr_init(sc_, g_, surf_, is_2d, s_);
+            for (int l = 0; l < cfg_.amr.max_level; ++l)
+                if (!Ops::amr_adapt(sc_, g_, cfg_.gas, surf_, amr_prm_,
+                                    fn_, 0, s_))
+                    break;
+            if (mpi_.is_root())
+                std::fprintf(stderr,
+                    "[dsmc] GPU-native %s AMR on: max_level=%d "
+                    "initial_leaves=%d/%d (root=%d) every=%d\n",
+                    is_2d ? "2-D quadtree" : "3-D octree",
+                    cfg_.amr.max_level, sc_.amr_n_leaves, sc_.amr_max_cells,
+                    g_.n_cells, cfg_.amr.every);
+        } else {
+            Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
+        }
         if (cfg_.pp.on) {
             pp::Config pc;
             pc.on = true;
@@ -202,8 +230,15 @@ public:
                 force_step();
 
             if (step_ % c.sample_every == 0) {
-                Ops::sample(cur_, sc_, g_.n_cells, s_);
+                const Index nc = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves
+                                                      : g_.n_cells;
+                Ops::sample(cur_, sc_, nc, s_);
                 ++nsamp_;
+            }
+            if (cfg_.amr.on && cfg_.amr.every > 0 &&
+                step_ % cfg_.amr.every == 0) {
+                Ops::amr_adapt(sc_, g_, c.gas, surf_, amr_prm_, fn_,
+                               std::max<Index>(nsamp_, 1), s_);
             }
             lap(5);
             if (step_ % c.diag_every == 0)    diagnostics();
@@ -222,7 +257,11 @@ public:
             // cut-cell volumes follow any body that actually moved
             for (std::uint8_t b = 0; b < surf_.n; ++b)
                 if (surf::moves(surf_.body[b])) {
-                    Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
+                    if (cfg_.amr.on)
+                        Ops::amr_adapt(sc_, g_, c.gas, surf_, amr_prm_, fn_,
+                                       std::max<Index>(nsamp_, 1), s_);
+                    else
+                        Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
                     break;
                 }
         }
@@ -327,9 +366,25 @@ private:
         std::size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
 
+        const Index cell_cap = cfg_.amr.on
+            ? (cfg_.amr.max_cells > 0
+                   ? std::max(cfg_.amr.max_cells, g_.n_cells)
+                   : std::max<Index>(8 * g_.n_cells, 4096))
+            : g_.n_cells;
+        const Index node_cap = cfg_.amr.on ? (4 * cell_cap) : 0;
+
         std::size_t cell_bytes =
-            g_.n_cells * (sizeof(CellAccum) + sizeof(Index) * 2
-                          + sizeof(Real) * kFieldCount + sizeof(float));
+            static_cast<std::size_t>(cell_cap) *
+                (sizeof(CellAccum) + sizeof(Index) * 2 + sizeof(float)) +
+            static_cast<std::size_t>(g_.n_cells) * (sizeof(Real) * kFieldCount);
+        if (cfg_.amr.on) {
+            cell_bytes +=
+                static_cast<std::size_t>(node_cap) *
+                    (2 * sizeof(Index) + sizeof(std::uint8_t)) +
+                static_cast<std::size_t>(cell_cap) *
+                    (2 * sizeof(AmrLeaf) + sizeof(CellAccum) +
+                     sizeof(std::int8_t) + 4 * sizeof(Index));
+        }
         if (cfg_.pp.on)
             cell_bytes += g_.n_cells * (2 * sizeof(pp::CellState) +
                                         5 * sizeof(double)) +
@@ -338,8 +393,8 @@ private:
                                   sizeof(pp::PointParticle)) +
                 8 * sizeof(double);
         if (cfg_.th.on)
-            cell_bytes += g_.n_cells * 3 * sizeof(double)
-                          + 4 * sizeof(double);
+            cell_bytes += static_cast<std::size_t>(cell_cap) * 3 * sizeof(double)
+                          + 8 * sizeof(double);
         if (cfg_.fc.on)
             cell_bytes += fc_modes_.size() * sizeof(fc::Mode)
                           + 4 * sizeof(double);
@@ -364,7 +419,7 @@ private:
         // scratch (sizing calls perform no work and never dereference)
         DeviceScratch nullsc{};
         const std::size_t cub_bytes =
-            DeviceOps<Coll>::cub_temp_bytes(cap_, g_.n_cells, nullsc, s_);
+            DeviceOps<Coll>::cub_temp_bytes(cap_, cell_cap, nullsc, s_);
 
         arena_ = std::make_unique<Arena>(
             per_slot * static_cast<std::size_t>(cap_) + cell_bytes
@@ -385,12 +440,27 @@ private:
         sc_.send_cnt  = arena_->carve<Index>(6);
         sc_.emit_cnt  = arena_->carve<Index>(6);
         sc_.emit_off  = arena_->carve<Index>(6);
-        sc_.cell_off  = arena_->carve<Index>(g_.n_cells + 1);
-        sc_.cell_cnt  = arena_->carve<Index>(g_.n_cells);
-        sc_.accum     = arena_->carve<CellAccum>(g_.n_cells);
+        sc_.cell_off  = arena_->carve<Index>(cell_cap + 1);
+        sc_.cell_cnt  = arena_->carve<Index>(cell_cap);
+        sc_.accum     = arena_->carve<CellAccum>(cell_cap);
         sc_.d_diag    = arena_->carve<double>(8);
         sc_.body_ft   = arena_->carve<double>(6 * kMaxBodies);
-        sc_.flow_frac = arena_->carve<float>(g_.n_cells);
+        sc_.flow_frac = arena_->carve<float>(cell_cap);
+        if (cfg_.amr.on) {
+            sc_.amr_max_cells   = cell_cap;
+            sc_.amr_max_nodes   = node_cap;
+            sc_.amr_nodes       = arena_->carve<Index>(node_cap);
+            sc_.amr_node_parent = arena_->carve<Index>(node_cap);
+            sc_.amr_node_slot   = arena_->carve<std::uint8_t>(node_cap);
+            sc_.amr_leaves      = arena_->carve<AmrLeaf>(cell_cap);
+            sc_.amr_leaves_alt  = arena_->carve<AmrLeaf>(cell_cap);
+            sc_.accum_alt       = arena_->carve<CellAccum>(cell_cap);
+            sc_.amr_action      = arena_->carve<std::int8_t>(cell_cap);
+            sc_.amr_leaf_cnt    = arena_->carve<Index>(cell_cap);
+            sc_.amr_leaf_off    = arena_->carve<Index>(cell_cap + 1);
+            sc_.amr_node_cnt    = arena_->carve<Index>(cell_cap);
+            sc_.amr_node_off    = arena_->carve<Index>(cell_cap + 1);
+        }
         if (cfg_.pp.on) {
             sc_.pp_cell     = arena_->carve<pp::CellState>(g_.n_cells);
             sc_.pp_ema      = arena_->carve<pp::CellState>(g_.n_cells);
@@ -402,7 +472,7 @@ private:
             sc_.pp_diag     = arena_->carve<double>(4);
         }
         if (cfg_.th.on) {
-            sc_.th_u   = arena_->carve<double>(3 * g_.n_cells);
+            sc_.th_u   = arena_->carve<double>(3 * cell_cap);
             sc_.th_acc = arena_->carve<double>(5);
         }
         if (cfg_.fc.on) {
@@ -414,7 +484,7 @@ private:
         sc_.cub_temp = arena_->carve_bytes(cub_bytes + 256);
 
         ex_.attach_recv(rlo_, rhi_, cap_);
-        cudaMemsetAsync(sc_.accum, 0, g_.n_cells * sizeof(CellAccum), s_);
+        cudaMemsetAsync(sc_.accum, 0, cell_cap * sizeof(CellAccum), s_);
 
         if (mpi_.is_root())
             std::fprintf(stderr,
@@ -852,8 +922,12 @@ private:
     void write_output() {
         using Ops = DeviceOps<Coll>;
         if (nsamp_ == 0) nsamp_ = 1;
-        Ops::macro(sc_.accum, fields_dev_, g_.n_cells, fn_, g_.cell_vol,
-                   cfg_.gas, nsamp_, sc_.flow_frac, s_);
+        if (cfg_.amr.on && sc_.amr_n_leaves > 0)
+            Ops::amr_macro_to_root(sc_, fields_dev_, g_, fn_, cfg_.gas,
+                                   nsamp_, s_);
+        else
+            Ops::macro(sc_.accum, fields_dev_, g_.n_cells, fn_, g_.cell_vol,
+                       cfg_.gas, nsamp_, sc_.flow_frac, s_);
         nsamp_ = 0;
         cudaStreamSynchronize(s_);
 
@@ -965,6 +1039,9 @@ private:
     double fc_ein_  = 0.0;  ///< cumulative injected energy [J]
     double fc_ein_pv_ = 0.0;
     double fc_Q_    = 0.0;  ///< last measured sum m v.F
+
+    // --- GPU-native AMR parameters ---
+    AmrParams amr_prm_{};
 };
 
 } // namespace dsmc
