@@ -1,0 +1,56 @@
+# Shock-dispersed particle cloud (2-D slab, Kn = 1e-4 continuum regime).
+#
+# Ma 2.5 N2 inlet at x-, specular wall at x+: gas piles up at the wall,
+# a reflected shock propagates upstream through the dust cloud.
+# Cloud: 50k point grains (d = 50 um, rho = 2500) disk r = 5 mm at
+# x = 0.30 m — near the wall so the reflected front sweeps it quickly.
+#
+# Kn = lambda/H = 1e-4 with H = 25 mm -> lambda = 2.5 um, n0 = 5.2e23.
+# dx = 0.39 mm >> lambda: shock structure is unresolved (NS-limit jump
+# over ~1 cell) — that is inherent to Kn=1e-4 on 64 cells in H.
+# dt = 1e-8 ~ 2 tau_mft: continuum-regime convention.
+#
+# 1024 x 64 x 1 cells, ppc 500 -> 32.8M sim particles (nz = 1 works:
+# locate/cell_coords degenerate cleanly, z is periodic).
+
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.40, 0.025, 3.9e-4]
+  cells: [1024, 64, 1]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.18e23
+  ic: uniform
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [882.0, 0.0, 0.0], n_in: 5.18e23}
+  x+: {type: wall_specular}
+  y-: {type: wall_specular}
+  y+: {type: wall_specular}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  dt: 1.0e-8
+  steps: 80000
+  ppc: 500
+  sample_every: 10
+  diag_every: 1000
+  output_every: 2000
+  seed: 20261015
+  output_prefix: output/shockdust
+
+point_particles:
+  file: examples/dust_cloud.txt
+  every: 10
+  feedback: true
+  drag: singh
+  fnum_s: 1.0          # 1 tracked grain = 1 real grain
+  sigma: 1.0
+  surf: false
+  max_pp: 60000
+  traj: output/shockdust_traj.csv
+  traj_every: 200
