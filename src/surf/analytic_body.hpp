@@ -592,15 +592,23 @@ DSMC_HD inline float inv_mass_rot(const AnalyticBody& b) {
 
 /// Contact test between two round bodies.  Circles are z-extruded
 /// cylinders so any pair involving a circle is measured in the xy plane.
-/// On hit: n = unit normal A->B, depth = penetration > 0, xc = mean
-/// contact point.
+/// Optional `period[3]` (>0 on periodic axes) folds the separation through
+/// the minimum-image convention so pairs straddling a periodic boundary
+/// collide seamlessly.  On hit: n = unit normal A->B (minimum image),
+/// depth = penetration > 0, xc = mean contact point in A's image frame.
 DSMC_HD inline bool contact_pair(const AnalyticBody& A,
                                  const AnalyticBody& B,
-                                 float n[3], float& depth, float xc[3]) {
+                                 float n[3], float& depth, float xc[3],
+                                 const float* period = nullptr) {
     const bool planar = static_cast<SurfShape>(A.shape) == SurfShape::Circle ||
                         static_cast<SurfShape>(B.shape) == SurfShape::Circle;
     float d[3] = {B.center[0] - A.center[0], B.center[1] - A.center[1],
                   B.center[2] - A.center[2]};
+    if (period) {
+        for (int k = 0; k < 3; ++k)
+            if (period[k] > 0.f)
+                d[k] -= roundf(d[k] / period[k]) * period[k];
+    }
     if (planar) d[2] = 0.f;
     const float dist = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
     const float rr = A.max_axis + B.max_axis;
@@ -621,13 +629,17 @@ DSMC_HD inline bool contact_pair(const AnalyticBody& A,
 /// tangential damping impulse (beta in [0,1]) that bleeds off relative
 /// slip and spins the bodies, then positional de-penetration split by the
 /// inverse-mass weights along n.  Immovable bodies act as constraints.
+/// Levers are evaluated along +/-n from each body's own radius so
+/// periodic-image contacts (where B.center differs by a box period from
+/// xc) never pick up a box-length lever arm.
 DSMC_HD inline void resolve_pair(AnalyticBody& A, AnalyticBody& B,
                                  const float n[3], float depth,
                                  const float xc[3]) {
-    const float lA[3] = {xc[0]-A.center[0], xc[1]-A.center[1],
-                         xc[2]-A.center[2]};
-    const float lB[3] = {xc[0]-B.center[0], xc[1]-B.center[1],
-                         xc[2]-B.center[2]};
+    (void)xc;
+    const float sA = A.max_axis - 0.5f * depth;
+    const float sB = B.max_axis - 0.5f * depth;
+    const float lA[3] = { n[0]*sA,  n[1]*sA,  n[2]*sA};
+    const float lB[3] = {-n[0]*sB, -n[1]*sB, -n[2]*sB};
     float vrel[3];
     for (int d = 0; d < 3; ++d) {
         const float vA = A.vel[d] +

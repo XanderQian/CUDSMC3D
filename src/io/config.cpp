@@ -247,13 +247,16 @@ AnalyticBody parse_surface(const YAML::Node& s, Config& c, Real min_dx) {
                 b.inertia[0] = b.inertia[1] = b.inertia[2] = I0;
             }
         }
-        auto mask = [&](const char* key, float out[3]) {
-            const auto mm = vec3r(s[key], {1, 1, 1});
+        const bool planar_2d = (type == "circle" || type == "ellipse");
+        auto mask = [&](const char* key, const Vec<Real,3>& def, float out[3]) {
+            const auto mm = vec3r(s[key], def);
             for (int i = 0; i < 3; ++i)
                 out[i] = mm[i] != 0.0 ? 1.f : 0.f;
         };
-        mask("free_trans", b.free_t);
-        mask("free_rot",   b.free_r);
+        mask("free_trans", planar_2d ? Vec<Real,3>{1, 1, 0}
+                                     : Vec<Real,3>{1, 1, 1}, b.free_t);
+        mask("free_rot",   planar_2d ? Vec<Real,3>{0, 0, 1}
+                                     : Vec<Real,3>{1, 1, 1}, b.free_r);
         for (int i = 0; i < 3; ++i)
             if (b.free_r[i] > 0.f && b.inertia[i] <= 0.f)
                 throw std::runtime_error(

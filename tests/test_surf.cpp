@@ -374,6 +374,35 @@ TEST_CASE("contacts: circle ignores z walls (extruded)", "[surf]") {
     CHECK(surf::contact_wall(b, 0, 0.f, 1.f, n, depth, xc));       // x-lo
 }
 
+TEST_CASE("contacts: periodic minimum-image pair collides across box seam",
+          "[surf]") {
+    // Box period L_x = 1.0: A at x = 0.05 moving -x, B at x = 0.95 moving +x,
+    // both r = 0.10 -> minimum-image separation B - A = -0.10, depth = 0.10.
+    const float cA[3] = {0.05f, 0.5f, 0.5f};
+    const float cB[3] = {0.95f, 0.5f, 0.5f};
+    auto A = free_round(SurfShape::Sphere, cA, 0.10f, 1.f, 1.f, 0.5f);
+    auto B = free_round(SurfShape::Sphere, cB, 0.10f, 1.f, 1.f, 0.5f);
+    A.vel[0] = -2.f; A.vel[1] =  1.f;
+    B.vel[0] =  2.f; B.vel[1] = -1.f;
+
+    float n[3], depth, xc[3];
+    // Without periodic wrapping they appear 0.90 apart -> no hit
+    CHECK_FALSE(surf::contact_pair(A, B, n, depth, xc));
+
+    const float period[3] = {1.0f, 1.0f, 1.0f};
+    REQUIRE(surf::contact_pair(A, B, n, depth, xc, period));
+    CHECK_THAT(n[0],  WithinAbs(-1.f, 1e-6f));
+    CHECK_THAT(depth, WithinAbs(0.10f, 1e-6f));
+
+    surf::resolve_pair(A, B, n, depth, xc);
+    CHECK_THAT(A.vel[0], WithinAbs( 2.f, 1e-5f));
+    CHECK_THAT(B.vel[0], WithinAbs(-2.f, 1e-5f));
+    // Equal spin from the tangential impulse, no spurious box-scale lever
+    CHECK_THAT(A.omega[2], WithinAbs(B.omega[2], 1e-4f));
+    CHECK(std::fabs(A.omega[2]) > 0.f);
+    CHECK(std::fabs(A.omega[2]) < 50.f);
+}
+
 // ---------------------------------------------------------------- stl --
 
 namespace {
