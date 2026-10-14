@@ -107,6 +107,18 @@ public:
             pc.h5_every  = cfg_.pp.h5_every;
             ppsys_.init(pc, g_, dims, kinds_, cart_, surf_, cfg_.stl,
                         cfg_.gas);
+            pp_dev_mode_ = (mpi_.size() == 1 && !pc.dem && pc.drag == 1 &&
+                            (!pc.temperature || pc.heat == 1) &&
+                            static_cast<Index>(ppsys_.pts.size()) <= pc.max_pp);
+            if (pp_dev_mode_) {
+                pp_n_dev_ = static_cast<Index>(ppsys_.pts.size());
+                if (pp_n_dev_ > 0)
+                    cudaMemcpyAsync(sc_.pp_pts, ppsys_.pts.data(),
+                                    pp_n_dev_ * sizeof(pp::PointParticle),
+                                    cudaMemcpyHostToDevice, s_);
+                cudaMemsetAsync(sc_.pp_diag, 0, 4 * sizeof(double), s_);
+                cudaStreamSynchronize(s_);
+            }
             if (mpi_.is_root() && !pc.traj.empty()) {
                 pp_traj_.open(pc.traj);
                 pp_traj_ << "step,time,id,x,y,z,vx,vy,vz,T\n";
@@ -197,11 +209,15 @@ public:
             if (step_ % c.diag_every == 0)    diagnostics();
             if (step_ % c.output_every == 0)  write_output();
             if (ppsys_.cfg.traj_every > 0 &&
-                step_ % cfg_.pp.traj_every == 0)
+                step_ % cfg_.pp.traj_every == 0) {
+                sync_pp_to_host();
                 ppsys_.dump_traj(pp_traj_, step_, step_ * cfg_.dt);
+            }
             if (ppsys_.cfg.h5_every > 0 && !ppsys_.cfg.h5_prefix.empty() &&
-                step_ % cfg_.pp.h5_every == 0)
+                step_ % cfg_.pp.h5_every == 0) {
+                sync_pp_to_host();
                 ppsys_.dump_h5(cfg_.pp.h5_prefix, step_, step_ * cfg_.dt);
+            }
             advance_bodies();
             // cut-cell volumes follow any body that actually moved
             for (std::uint8_t b = 0; b < surf_.n; ++b)
@@ -315,9 +331,12 @@ private:
             g_.n_cells * (sizeof(CellAccum) + sizeof(Index) * 2
                           + sizeof(Real) * kFieldCount + sizeof(float));
         if (cfg_.pp.on)
-            cell_bytes += g_.n_cells * sizeof(pp::CellState) +
+            cell_bytes += g_.n_cells * (2 * sizeof(pp::CellState) +
+                                        5 * sizeof(double)) +
                 cfg_.pp.max_pp * (sizeof(pp::CellState) + sizeof(Index) +
-                                  sizeof(pp::Deposit));
+                                  sizeof(pp::Deposit) +
+                                  sizeof(pp::PointParticle)) +
+                8 * sizeof(double);
         if (cfg_.th.on)
             cell_bytes += g_.n_cells * 3 * sizeof(double)
                           + 4 * sizeof(double);
@@ -373,10 +392,14 @@ private:
         sc_.body_ft   = arena_->carve<double>(6 * kMaxBodies);
         sc_.flow_frac = arena_->carve<float>(g_.n_cells);
         if (cfg_.pp.on) {
-            sc_.pp_cell   = arena_->carve<pp::CellState>(g_.n_cells);
-            sc_.pp_gather = arena_->carve<pp::CellState>(cfg_.pp.max_pp);
-            sc_.pp_idx    = arena_->carve<Index>(cfg_.pp.max_pp);
-            sc_.pp_dep    = arena_->carve<pp::Deposit>(cfg_.pp.max_pp);
+            sc_.pp_cell     = arena_->carve<pp::CellState>(g_.n_cells);
+            sc_.pp_ema      = arena_->carve<pp::CellState>(g_.n_cells);
+            sc_.pp_gather   = arena_->carve<pp::CellState>(cfg_.pp.max_pp);
+            sc_.pp_idx      = arena_->carve<Index>(cfg_.pp.max_pp);
+            sc_.pp_dep      = arena_->carve<pp::Deposit>(cfg_.pp.max_pp);
+            sc_.pp_pts      = arena_->carve<pp::PointParticle>(cfg_.pp.max_pp);
+            sc_.pp_cell_buf = arena_->carve<double>(5 * g_.n_cells);
+            sc_.pp_diag     = arena_->carve<double>(4);
         }
         if (cfg_.th.on) {
             sc_.th_u   = arena_->carve<double>(3 * g_.n_cells);
@@ -471,14 +494,22 @@ private:
         // ---- round-body contacts (sphere/circle only): pairwise and
         // against physical wall faces.  Fully deterministic on the
         // replicated body table, so every rank converges identically.
+        float period[3] = {0.f, 0.f, 0.f};
+        for (int a = 0; a < 3; ++a)
+            if (cfg_.bc_kind[2*a] == BCKind::Periodic &&
+                cfg_.bc_kind[2*a+1] == BCKind::Periodic)
+                period[a] = static_cast<float>(cfg_.hi[a] - cfg_.lo[a]);
         for (std::uint8_t i = 0; i < surf_.n; ++i)
             for (std::uint8_t j = i + 1; j < surf_.n; ++j) {
                 AnalyticBody& A = surf_.body[i];
                 AnalyticBody& B = surf_.body[j];
                 if (!surf::round(A) || !surf::round(B)) continue;
                 float n[3], depth, xc[3];
-                if (surf::contact_pair(A, B, n, depth, xc))
+                if (surf::contact_pair(A, B, n, depth, xc, period)) {
                     surf::resolve_pair(A, B, n, depth, xc);
+                    wrap_body(A);
+                    wrap_body(B);
+                }
             }
         for (std::uint8_t b = 0; b < surf_.n; ++b) {
             AnalyticBody& bd = surf_.body[b];
@@ -539,9 +570,57 @@ private:
     ///   5. host Alltoallv re-ownership migration
     /// dt_eff = every*dt: each coupling step advances the particles over
     /// the whole window with the frozen sampled gas state.
+    void sync_pp_to_host() {
+        if (!pp_dev_mode_ || !pp_dev_dirty_) return;
+        if (pp_n_dev_ > 0) {
+            ppsys_.pts.resize(static_cast<std::size_t>(pp_n_dev_));
+            cudaMemcpyAsync(ppsys_.pts.data(), sc_.pp_pts,
+                            pp_n_dev_ * sizeof(pp::PointParticle),
+                            cudaMemcpyDeviceToHost, s_);
+        }
+        double ddiag[4]{};
+        cudaMemcpyAsync(ddiag, sc_.pp_diag, 4 * sizeof(double),
+                        cudaMemcpyDeviceToHost, s_);
+        cudaStreamSynchronize(s_);
+        for (int k = 0; k < 3; ++k) ppsys_.cum_imp[k] = ddiag[k];
+        ppsys_.cum_heat = ddiag[3];
+        Index nact = 0;
+        for (const auto& p : ppsys_.pts)
+            if (p.active) ++nact;
+        ppsys_.nactive = nact;
+        pp_dev_dirty_ = false;
+    }
+
     void pp_step() {
         using Ops = DeviceOps<Coll>;
+        const double dt_eff = cfg_.pp.every * cfg_.dt;
         Ops::pp_cellstate(cur_, sc_, g_, cfg_.gas, fn_, s_);
+        if (pp_dev_mode_) {
+            const bool use_ema = cfg_.pp.smooth > 1;
+            if (use_ema) {
+                Ops::pp_ema(sc_, g_.n_cells,
+                            2.0 / (cfg_.pp.smooth + 1.0),
+                            !pp_ema_seeded_, s_);
+                pp_ema_seeded_ = true;
+            }
+            pp::DevParams prm{};
+            prm.dt_eff      = dt_eff;
+            prm.fnum_s      = cfg_.pp.fnum_s;
+            prm.sigma       = cfg_.pp.sigma;
+            prm.surf_e      = cfg_.pp.surf_e;
+            prm.ema_alpha   = 2.0 / (cfg_.pp.smooth + 1.0);
+            for (int d = 0; d < 3; ++d) prm.gravity[d] = cfg_.pp.gravity[d];
+            prm.drag        = cfg_.pp.drag;
+            prm.heat        = cfg_.pp.heat;
+            prm.temperature = cfg_.pp.temperature ? 1 : 0;
+            prm.feedback    = cfg_.pp.feedback ? 1 : 0;
+            prm.surf        = cfg_.pp.surf ? 1 : 0;
+            prm.dem         = 0;
+            Ops::pp_step_device(cur_, sc_, pp_n_dev_, g_, kinds_,
+                                cfg_.gas, surf_, prm, use_ema, s_);
+            pp_dev_dirty_ = true;
+            return;
+        }
         cudaStreamSynchronize(s_);
 
         const std::vector<int> cells = ppsys_.needed_cells();
@@ -562,7 +641,6 @@ private:
             cudaStreamSynchronize(s_);
         }
 
-        const double dt_eff = cfg_.pp.every * cfg_.dt;
         std::vector<pp::Deposit> deps =
             ppsys_.couple(dt_eff, cells, states);
         if (!deps.empty()) {
@@ -744,7 +822,10 @@ private:
                     bd.mass > 0.f ? "  (free)" : "");
             }
         }
-        if (ppsys_.cfg.on) ppsys_.print_diag(stderr);
+        if (ppsys_.cfg.on) {
+            sync_pp_to_host();
+            ppsys_.print_diag(stderr);
+        }
         if (cfg_.th.on && mpi_.is_root()) {
             // bath power over the window = dissipation rate at stationarity
             const double dE = th_erm_ - th_erm_pv_;
@@ -867,6 +948,10 @@ private:
     // --- point-particle coupling (host-side system + ofstream sink) ---
     pp::Sys        ppsys_{};
     std::ofstream  pp_traj_;
+    bool           pp_dev_mode_   = false;
+    bool           pp_dev_dirty_  = false;
+    bool           pp_ema_seeded_ = false;
+    Index          pp_n_dev_      = 0;
 
     // --- isothermal bath bookkeeping ---
     double th_erm_    = 0.0;   ///< cumulative removed heat [J]

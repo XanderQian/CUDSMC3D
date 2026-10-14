@@ -48,10 +48,14 @@ struct DeviceScratch {
                                        ///< impulse accumulators (Ns, N m s)
     float*     flow_frac  = nullptr;   ///< [n_cells] cut-cell flow fraction
     // --- point-particle coupling (allocated only when pp is enabled) ---
-    pp::CellState* pp_cell  = nullptr; ///< [n_cells] sampled gas state
-    pp::CellState* pp_gather= nullptr; ///< [ppcap] gather staging
-    Index*         pp_idx   = nullptr; ///< [ppcap] cell indices to gather
-    pp::Deposit*   pp_dep   = nullptr; ///< [ppcap] feedback ledger upload
+    pp::CellState*     pp_cell     = nullptr; ///< [n_cells] sampled gas state
+    pp::CellState*     pp_ema      = nullptr; ///< [n_cells] device EMA gas state
+    pp::CellState*     pp_gather   = nullptr; ///< [ppcap] gather staging
+    Index*             pp_idx      = nullptr; ///< [ppcap] cell indices to gather
+    pp::Deposit*       pp_dep      = nullptr; ///< [ppcap] feedback ledger upload
+    pp::PointParticle* pp_pts      = nullptr; ///< [ppcap] device-resident grains
+    double*            pp_cell_buf = nullptr; ///< [5*n_cells] per-cell {fx,fy,fz,dke,dint}
+    double*            pp_diag     = nullptr; ///< [4] {cum_imp[3], cum_heat} on device
     // --- isothermal bath (allocated only when thermostat is enabled) ---
     double*    th_u     = nullptr;   ///< [3*n_cells] per-cell bulk velocity
     double*    th_acc   = nullptr;   ///< [4] {N, S_pec, E_rot, Z_rot} sums
@@ -184,6 +188,24 @@ struct DeviceOps {
     static void pp_feedback(Particle* p_sorted, const DeviceScratch& sc,
                             const pp::Deposit* dep, Index ndep,
                             double fnum_s, double dt_eff, cudaStream_t s);
+
+    /// Device-side EMA fold of `sc.pp_cell` into `sc.pp_ema` (`seed=true`
+    /// copies `pp_cell` directly on the first coupling step).
+    static void pp_ema(const DeviceScratch& sc, Index n_cells,
+                       double alpha, bool seed, cudaStream_t s);
+
+    /// Full device-resident point-particle integration + per-cell feedback:
+    /// integrates `sc.pp_pts[0..n_pp)` on GPU (Singh drag, GSS heat,
+    /// ballistic walk with BC & analytic-body bounces), accumulates
+    /// per-cell {f, dke, dint} into `sc.pp_cell_buf`, and applies
+    /// Eq.(14)-(21) onto `p_sorted` without any PCIe round-trip.
+    static void pp_step_device(Particle* p_sorted, const DeviceScratch& sc,
+                               Index n_pp, const Grid& g,
+                               const std::array<BCKind,6>& kinds,
+                               const SpeciesTable& gas,
+                               const SurfTable& surf,
+                               const pp::DevParams& prm,
+                               bool use_ema, cudaStream_t s);
 
     /// Isothermal bath pass 1: per-cell mass-weighted bulk velocity into
     /// th_u[3c..3c+2] plus global sums th_acc = {N, S, E_rot, Z_rot} with

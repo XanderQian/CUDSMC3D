@@ -433,9 +433,12 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                     xq[0]=sp[0]; xq[1]=sp[1]; xq[2]=sp[2];
                 }
                 float nrm[3]; surf::normal(bb, xq, nrm);
+                const bool z_ext =
+                    static_cast<SurfShape>(bb.shape) == SurfShape::Circle ||
+                    static_cast<SurfShape>(bb.shape) == SurfShape::Ellipse;
                 const float lever[3] = {xq[0]-bb.center[0],
                                         xq[1]-bb.center[1],
-                                        xq[2]-bb.center[2]};
+                                        z_ext ? 0.f : (xq[2]-bb.center[2])};
                 float vwall[3]; surf::wall_velocity(surf.body[b], lever,
                                                     vwall);
                 const float rv = (v[0]-vwall[0])*nrm[0] +
@@ -598,9 +601,12 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
             float nrm[3] = {h_nrm[0], h_nrm[1], h_nrm[2]};
             if (static_cast<SurfShape>(body.shape) != SurfShape::Stl)
                 surf::normal(bb, xc, nrm);
+            const bool z_ext =
+                static_cast<SurfShape>(body.shape) == SurfShape::Circle ||
+                static_cast<SurfShape>(body.shape) == SurfShape::Ellipse;
             const float lever[3] = {xc[0]-bb.center[0],
                                     xc[1]-bb.center[1],
-                                    xc[2]-bb.center[2]};
+                                    z_ext ? 0.f : (xc[2]-bb.center[2])};
             float vwall[3]; surf::wall_velocity(body, lever, vwall);
             if (!seeded) { rng.seed(seed, i, 0xBEEF +
                 static_cast<std::uint64_t>(step)); seeded = true; }
@@ -1085,6 +1091,468 @@ __global__ void k_pp_feedback(Particle* p, const Index* cell_off,
     }
 }
 
+/// Device-side EMA fold of `cs` into `ema` (when `seed=true`, initialises `ema = cs`).
+__global__ void k_pp_ema(const pp::CellState* cs, pp::CellState* ema,
+                         Index n_cells, double alpha, bool seed) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    const pp::CellState s = cs[c];
+    if (seed) { ema[c] = s; return; }
+    pp::CellState a = ema[c];
+    if (a.n <= 0 && s.n > 0) { ema[c] = s; return; }
+    a.n = s.n;
+    for (int d = 0; d < 3; ++d) a.u[d] += alpha * (s.u[d] - a.u[d]);
+    a.temp      += alpha * (s.temp      - a.temp);
+    a.rho       += alpha * (s.rho       - a.rho);
+    a.mmean     += alpha * (s.mmean     - a.mmean);
+    a.mu        += alpha * (s.mu        - a.mu);
+    a.kappa     += alpha * (s.kappa     - a.kappa);
+    a.lambda    += alpha * (s.lambda    - a.lambda);
+    a.rsp       += alpha * (s.rsp       - a.rsp);
+    a.cpmix     += alpha * (s.cpmix     - a.cpmix);
+    a.gamma_mix += alpha * (s.gamma_mix - a.gamma_mix);
+    a.wmix      += alpha * (s.wmix      - a.wmix);
+    a.prandtl   += alpha * (s.prandtl   - a.prandtl);
+    for (int k = 0; k < 8; ++k)
+        a.nrho[k] += alpha * (s.nrho[k] - a.nrho[k]);
+    ema[c] = a;
+}
+
+__device__ double dev_tbl_at(const double* x, const double* y, int n,
+                             double s) {
+    if (n <= 0 || !x || !y) return 0.0;
+    if (s <= x[0])     return y[0];
+    if (s >= x[n - 1]) return y[n - 1];
+    int lo = 0, hi = n - 1;
+    while (hi - lo > 1) {
+        const int m = (lo + hi) / 2;
+        if (x[m] <= s) lo = m; else hi = m;
+    }
+    return y[lo] + (y[hi] - y[lo]) * (s - x[lo]) / (x[hi] - x[lo]);
+}
+
+__device__ double dev_singh_cd(const pp::CellState& gs, double vr,
+                               double dp, double tp, double sigma) {
+    const double T = gs.temp, gamma = gs.gamma_mix, w = gs.wmix;
+    if (vr <= 0 || gs.mu <= 0 || T <= 0 || gamma <= 1) return 0;
+    const double mach = vr / sqrt(gamma * gs.rsp * T);
+    const double re   = gs.rho * vr * dp / gs.mu;
+    if (mach <= 0 || re <= 0) return 0;
+    const double knd = gs.lambda > 0 ? gs.lambda / dp : 1e30;
+    const double s = mach * sqrt(0.5 * gamma), s2 = s * s;
+    const double cdfm =
+        (2*s2 + 1) * exp(-s2) / (sqrt(M_PI) * s2 * s)
+        + (4*s2*s2 + 4*s2 - 1) * erf(s) / (2 * s2 * s2)
+        + (2 * sigma / (3 * s)) * sqrt(M_PI * tp / T);
+    const double gexp = gamma / (gamma - 1);
+    const double wexp = (gamma + 1 - 2*w*(gamma - 1)) / (2 * gamma);
+    const double wrt_base = pow(mach, 2*w) / re;
+    const double fknden = 1 + knd*(2.514 + 0.8*exp(-0.55/knd));
+    double ccd, wrt;
+    if (mach <= 1) {
+        const double th = pow(1 + 0.5*(gamma - 1)*mach*mach, gexp);
+        const double ree = re * pow(th, wexp);
+        const double bl = 1 + 9.4 / sqrt(ree);
+        ccd = 0.272 * th * bl * bl;
+        wrt = wrt_base * pow(1 + tp/T, w);
+    } else {
+        const double ma2 = mach*mach;
+        const double mpk2 = ((gamma - 1)*ma2 + 2) /
+                            (2*gamma*ma2 - (gamma - 1));
+        const double tpk = T * (((gamma - 1)*ma2 + 2) *
+                                (2*gamma*ma2 - (gamma - 1))) /
+                           ((gamma + 1)*(gamma + 1)*ma2);
+        const double upk = (2 + (gamma - 1)*ma2) / ((gamma + 1)*ma2);
+        const double thpk = pow(1 + 0.5*(gamma - 1)*mpk2, gexp);
+        const double beta = 1 / (0.356*mach + 0.644);
+        const double reepk = re * pow(T/(beta*beta*tpk), w) *
+                             pow(thpk, wexp);
+        const double bl = 1 + 9.4 / sqrt(reepk);
+        const double c1 =
+            (0.9 - 0.272*pow(1 + (gamma - 1)*(gamma - 1) /
+                                 (4*gamma), gexp)) /
+            (1 - (gamma - 1) / ((gamma + 1)*0.356*mach));
+        ccd = c1*(1 - beta*upk) + 0.272*thpk*bl*bl;
+        wrt = wrt_base * pow(1 + tp/tpk, w);
+    }
+    const double br = wrt * (1 + pow(mach, 1 - 2*w));
+    const double fkn = 1 / (fknden * (1 + 1.27*wrt));
+    const double br18 = pow(br, 1.8);
+    return ccd*fkn/(1 + br18) + cdfm*br18/(1 + br18);
+}
+
+__device__ double dev_gss_heat_rate(const pp::CellState& gs,
+                                    const SpeciesTable& gas,
+                                    double vr, double dp, double tp,
+                                    double sigma) {
+    const double T = gs.temp;
+    if (T <= 0.0 || gs.kappa <= 0.0 || gs.mu <= 0.0) return 0.0;
+    const double gamma = gs.gamma_mix;
+    const double mach = (gamma > 1.0)
+        ? vr / sqrt(gamma * gs.rsp * T) : 0.0;
+    const double tr = T * (1.0 + sqrt(gs.prandtl) * 0.5 *
+                                 (gamma - 1.0) * mach * mach);
+    double nu = 2.0;
+    if (vr > 0.0) {
+        const double re = gs.rho * vr * dp / gs.mu;
+        const double pr13 = pow(gs.prandtl, 1.0 / 3.0);
+        nu = 2.0 * (1.0 + 0.17 * pow(re, 0.2) * pr13) +
+             0.24 * pow(re, 0.7) * pr13;
+    }
+    const double qcm = M_PI * dp * gs.kappa * (tr - tp) * nu;
+    const double ap  = 0.25 * M_PI * dp * dp;
+    const double ttr = tp / T;
+    const double lim = 2.0 / sqrt(M_PI);
+    double qfm = 0.0;
+    for (int k = 0; k < gas.n; ++k) {
+        const double nkk = gs.nrho[k];
+        if (nkk <= 0.0) continue;
+        const double mk   = gas.sp[k].mass;
+        const double c0sq = 2.0 * kBoltzmann * T / mk;
+        const double sk   = vr / sqrt(c0sq);
+        const double sk2  = sk * sk;
+        double k1, k2;
+        if (sk > 1.0e-8) {
+            const double erfs = erf(sk);
+            const double serf = 2.0 * sk / sqrt(M_PI) * exp(-sk2);
+            k1 = ((3.0 + 12.0*sk2 + 4.0*sk2*sk2)*erfs +
+                  (5.0 + 2.0*sk2)*serf) / (8.0 * sk);
+            k2 = ((4.0 + 8.0*sk2)*erfs + 4.0*serf) / (8.0 * sk);
+        } else {
+            k1 = k2 = lim;
+        }
+        const double lamk = gas.sp[k].zeta_rot;
+        qfm += sigma * mk * nkk * pow(c0sq, 1.5) * ap *
+               (k1 - ttr*k2 + 0.25*lamk*(1.0 - ttr)*k2);
+    }
+    if (qfm * qcm <= 0.0) return 0.0;
+    return qfm * qcm / (qfm + qcm);
+}
+
+/// Device-side point-particle integration + atomic per-cell feedback
+/// accumulation (one thread per point particle;mirrors pp::Sys::couple).
+__global__ void k_pp_integrate(pp::PointParticle* pts, Index n_pp,
+                               const pp::CellState* force_cs,
+                               Grid g, std::array<BCKind,6> bc,
+                               SpeciesTable gas, pp::DevParams prm,
+                               double* cell_buf, double* diag_acc) {
+    const SurfTable& surf = g_surf;
+    const Index idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_pp) return;
+    pp::PointParticle p = pts[idx];
+    if (!p.active) return;
+
+    const int dep_cell = p.icell;
+    double a[3] = {prm.gravity[0], prm.gravity[1], prm.gravity[2]};
+    double fgas[3] = {0.0, 0.0, 0.0};
+    double dvg[3]  = {0.0, 0.0, 0.0};
+    double qconv_rate = 0.0;
+
+    if (dep_cell >= 0 && dep_cell < g.n_cells) {
+        const pp::CellState gs = force_cs[dep_cell];
+        if (gs.n > 0 && gs.rho > 0.0 && gs.mmean > 0.0) {
+            const double vr[3] = {p.v[0] - gs.u[0],
+                                  p.v[1] - gs.u[1],
+                                  p.v[2] - gs.u[2]};
+            const double vr2  = vr[0]*vr[0] + vr[1]*vr[1] + vr[2]*vr[2];
+            const double vmag = sqrt(vr2);
+            const double vth  = sqrt(2.0 * kBoltzmann * gs.temp /
+                                     gs.mmean + 1e-30);
+            const double sr = vmag / vth;
+            const double dp = 2.0 * p.radius;
+            const double ap = M_PI * p.radius * p.radius;
+            const double cd = (prm.drag == 1)
+                ? dev_singh_cd(gs, vmag, dp, p.temp, prm.sigma)
+                : dev_tbl_at(prm.drag_x, prm.drag_y, prm.n_drag_tbl, sr);
+            const double fd = 0.5 * gs.rho * vr2 * ap * cd;
+            if (vmag > 0.0 && fd > 0.0) {
+                for (int d = 0; d < 3; ++d) {
+                    fgas[d] = fd * vr[d] / vmag;
+                    a[d]   -= fgas[d] / p.mass;
+                    dvg[d]  = -fgas[d] / p.mass;
+                }
+            }
+            if (prm.temperature) {
+                if (prm.heat == 1) {
+                    qconv_rate = dev_gss_heat_rate(gs, gas, vmag, dp,
+                                                   p.temp, prm.sigma);
+                } else {
+                    const double st = dev_tbl_at(prm.heat_x, prm.heat_y,
+                                                 prm.n_heat_tbl, sr);
+                    const double taw = gs.temp +
+                        0.5 * vr2 / (gs.cpmix + 1e-30);
+                    qconv_rate = gs.rho * vmag * gs.cpmix *
+                                 (taw - p.temp) * ap * st;
+                }
+            }
+        }
+    }
+    if (prm.dem) {
+        for (int d = 0; d < 3; ++d) a[d] += p.demf[d] / p.mass;
+    }
+    double alpha[3] = {0.0, 0.0, 0.0};
+    if (prm.dem && p.moment > 0.0) {
+        for (int d = 0; d < 3; ++d) alpha[d] = p.demtorque[d] / p.moment;
+    }
+
+    auto level_dev = [](const AnalyticBody& b, const double x[3]) -> float {
+        const float xf[3] = {static_cast<float>(x[0]),
+                             static_cast<float>(x[1]),
+                             static_cast<float>(x[2])};
+        return surf::level_set(b, xf);
+    };
+    auto normal_dev = [&](const AnalyticBody& b, const double x[3],
+                          double n[3]) {
+        const double h = 1e-7;
+        double m = 0.0;
+        for (int d = 0; d < 3; ++d) {
+            double xp[3] = {x[0], x[1], x[2]};
+            double xm[3] = {x[0], x[1], x[2]};
+            xp[d] += h; xm[d] -= h;
+            n[d] = (level_dev(b, xp) - level_dev(b, xm)) / (2.0 * h);
+            m += n[d] * n[d];
+        }
+        m = sqrt(m);
+        if (m > 0.0) for (int d = 0; d < 3; ++d) n[d] /= m;
+        else { n[0] = 1.0; n[1] = n[2] = 0.0; }
+    };
+
+    const double tiny = 1e-14;
+    double trem = prm.dt_eff, used = 0.0;
+    const double v0[3] = {p.v[0], p.v[1], p.v[2]};
+    int nbounce = 0;
+    while (trem > tiny && p.active) {
+        double thit = trem + 1.0; int hface = -1;
+        for (int d = 0; d < 3; ++d) {
+            const bool per = (bc[2*d] == BCKind::Periodic &&
+                              bc[2*d+1] == BCKind::Periodic);
+            if (per) continue;
+            for (int side = 0; side < 2; ++side) {
+                const int face = 2*d + side;
+                const bool outflow = (bc[face] == BCKind::Outlet ||
+                                      bc[face] == BCKind::Inlet);
+                if (!outflow && (prm.dem || !is_wall(bc[face])))
+                    continue;
+                const double tgt = side ? g.ghi[d] : g.glo[d];
+                double tc = -1.0;
+                if (fabs(a[d]) < 1e-20) {
+                    if (fabs(p.v[d]) > 1e-20)
+                        tc = (tgt - p.x[d]) / p.v[d];
+                } else {
+                    const double qa = 0.5*a[d], qb = p.v[d],
+                                 qc = p.x[d] - tgt;
+                    const double disc = qb*qb - 4*qa*qc;
+                    if (disc >= 0.0) {
+                        const double sq = sqrt(disc);
+                        const double t1 = (-qb - sq)/(2*qa),
+                                     t2 = (-qb + sq)/(2*qa);
+                        if (t1 > tiny) tc = t1;
+                        if (t2 > tiny && (tc < 0.0 || t2 < tc)) tc = t2;
+                    }
+                }
+                if (tc > tiny && tc <= trem + tiny && tc < thit) {
+                    thit = tc; hface = face;
+                }
+            }
+        }
+        double tseg = thit < trem ? thit : trem;
+        double xs[3] = {p.x[0] + p.v[0]*tseg + 0.5*a[0]*tseg*tseg,
+                        p.x[1] + p.v[1]*tseg + 0.5*a[1]*tseg*tseg,
+                        p.x[2] + p.v[2]*tseg + 0.5*a[2]*tseg*tseg};
+        int    bhit = -1; double tbhit = 0.0;
+        if (prm.surf && surf.n > 0) {
+            for (std::uint8_t b = 0; b < surf.n; ++b) {
+                const auto& bd = surf.body[b];
+                if (level_dev(bd, p.x) < 0.f) continue;
+                if (level_dev(bd, xs) >= 0.f) continue;
+                double lo = 0.0, hi = tseg;
+                for (int it = 0; it < 40; ++it) {
+                    const double mid = 0.5*(lo + hi);
+                    const double xm[3] = {
+                        p.x[0] + p.v[0]*mid + 0.5*a[0]*mid*mid,
+                        p.x[1] + p.v[1]*mid + 0.5*a[1]*mid*mid,
+                        p.x[2] + p.v[2]*mid + 0.5*a[2]*mid*mid};
+                    if (level_dev(bd, xm) < 0.f) hi = mid;
+                    else                         lo = mid;
+                }
+                const double t = 0.5*(lo + hi);
+                const double xh[3] = {
+                    p.x[0] + p.v[0]*t + 0.5*a[0]*t*t,
+                    p.x[1] + p.v[1]*t + 0.5*a[1]*t*t,
+                    p.x[2] + p.v[2]*t + 0.5*a[2]*t*t};
+                double nrm[3]; normal_dev(bd, xh, nrm);
+                const double vn =
+                    (p.v[0] + a[0]*t)*nrm[0] +
+                    (p.v[1] + a[1]*t)*nrm[1] +
+                    (p.v[2] + a[2]*t)*nrm[2];
+                if (vn < 0.0 && (bhit < 0 || t < tbhit)) {
+                    bhit = b; tbhit = t;
+                }
+            }
+        }
+
+        const double dt2 = (bhit >= 0) ? tbhit
+                           : (hface >= 0 ? thit : trem);
+        for (int d = 0; d < 3; ++d) {
+            p.x[d]     += p.v[d]*dt2 + 0.5*a[d]*dt2*dt2;
+            p.v[d]     += a[d]*dt2;
+            p.omega[d] += alpha[d]*dt2;
+        }
+        if (prm.temperature && p.mass > 0.0 && p.cp > 0.0)
+            p.temp += dt2 * qconv_rate / (p.mass * p.cp);
+        trem -= dt2; used += dt2;
+
+        if (bhit >= 0) {
+            double nrm[3]; normal_dev(surf.body[bhit], p.x, nrm);
+            const double vn = p.v[0]*nrm[0] + p.v[1]*nrm[1] + p.v[2]*nrm[2];
+            if (vn < 0.0) {
+                const double j = (1.0 + prm.surf_e) * vn;
+                for (int d = 0; d < 3; ++d) p.v[d] -= j*nrm[d];
+            }
+            for (int d = 0; d < 3; ++d) p.x[d] += nrm[d] * 1e-9;
+            if (++nbounce > 32) break;
+            continue;
+        }
+        if (hface >= 0) {
+            if (bc[hface] == BCKind::Outlet || bc[hface] == BCKind::Inlet) {
+                p.active = 0; break;
+            }
+            const int d = hface / 2, side = hface & 1;
+            p.x[d] = side ? g.ghi[d] - 1e-12 : g.glo[d] + 1e-12;
+            if (p.v[d] * (side ? 1 : -1) > 0.0) p.v[d] = 0.0;
+            continue;
+        }
+        break;
+    }
+
+    if (used > 0.0 && dep_cell >= 0 && dep_cell < g.n_cells) {
+        const double dv[3] = {dvg[0]*used, dvg[1]*used, dvg[2]*used};
+        const double dke =
+            p.mass * (v0[0]*dv[0] + v0[1]*dv[1] + v0[2]*dv[2]) +
+            0.5 * p.mass * (dv[0]*dv[0] + dv[1]*dv[1] + dv[2]*dv[2]);
+        const double dint = prm.temperature ? qconv_rate * used : 0.0;
+        const double frac = used / prm.dt_eff;
+        double* cb = cell_buf + 5 * dep_cell;
+        for (int k = 0; k < 3; ++k) {
+            if (fgas[k] != 0.0) {
+                atomicAdd(&cb[k], fgas[k] * frac);
+                if (diag_acc)
+                    atomicAdd(&diag_acc[k], -prm.fnum_s * fgas[k] * used);
+            }
+        }
+        if (dke != 0.0)  atomicAdd(&cb[3], dke);
+        if (dint != 0.0) {
+            atomicAdd(&cb[4], dint);
+            if (diag_acc) atomicAdd(&diag_acc[3], prm.fnum_s * dint);
+        }
+    }
+
+    if (p.active) {
+        for (int d = 0; d < 3; ++d) {
+            const bool per = (bc[2*d] == BCKind::Periodic &&
+                              bc[2*d+1] == BCKind::Periodic);
+            if (!per) {
+                if (is_wall(bc[2*d]) && p.x[d] < g.glo[d]) {
+                    p.x[d] = g.glo[d] + 1e-12;
+                    if (p.v[d] < 0.0) p.v[d] = 0.0;
+                }
+                if (is_wall(bc[2*d+1]) && p.x[d] > g.ghi[d]) {
+                    p.x[d] = g.ghi[d] - 1e-12;
+                    if (p.v[d] > 0.0) p.v[d] = 0.0;
+                }
+                if (p.x[d] < g.glo[d] || p.x[d] >= g.ghi[d]) {
+                    p.active = 0; break;
+                }
+            } else {
+                const double L = g.ghi[d] - g.glo[d];
+                p.x[d] -= floor((p.x[d] - g.glo[d]) / L) * L;
+            }
+        }
+        if (p.active) {
+            Index lc[3];
+            for (int d = 0; d < 3; ++d) {
+                Index gi = static_cast<Index>(
+                    floor((p.x[d] - g.glo[d]) / g.dx[d]));
+                if (gi < 0) gi = 0;
+                if (gi >= g.n_global[d]) gi = g.n_global[d] - 1;
+                lc[d] = gi - g.i0[d];
+            }
+            p.icell = static_cast<int>(
+                lc[0] + g.n_local[0] * (lc[1] + g.n_local[1] * lc[2]));
+        }
+    }
+    pts[idx] = p;
+}
+
+/// Apply the per-cell feedback ledger `cell_buf[5*c]` directly onto the
+/// sorted DSMC particles (one thread per cell; empty cells exit immediately).
+__global__ void k_pp_feedback_cell(Particle* p, const Index* cell_off,
+                                   const pp::CellState* cs,
+                                   const double* cell_buf, Index n_cells,
+                                   double fnum_s, double dt_eff) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_cells || fnum_s <= 0.0) return;
+    const double* cb = cell_buf + 5 * c;
+    const double fx = cb[0], fy = cb[1], fz = cb[2],
+                 dke_raw = cb[3], dint_raw = cb[4];
+    if (fx == 0.0 && fy == 0.0 && fz == 0.0 &&
+        dke_raw == 0.0 && dint_raw == 0.0)
+        return;
+
+    const pp::CellState gs = cs[c];
+    if (gs.real_mass <= 0.0) return;
+
+    const double dp[3] = {fnum_s * fx * dt_eff,
+                          fnum_s * fy * dt_eff,
+                          fnum_s * fz * dt_eff};
+    const double du[3] = {dp[0]/gs.real_mass, dp[1]/gs.real_mass,
+                          dp[2]/gs.real_mass};
+    const double de_bulk =
+        -(gs.u[0]*dp[0] + gs.u[1]*dp[1] + gs.u[2]*dp[2])
+        - 0.5 * gs.real_mass * (du[0]*du[0] + du[1]*du[1] + du[2]*du[2]);
+    const double dke = fnum_s * dke_raw, dint = fnum_s * dint_raw;
+    const double de_th_raw = (de_bulk - (dke + dint)) * gs.frac_th;
+    const double de_rot    = (de_bulk - (dke + dint)) * gs.frac_rot;
+
+    double phi = 1.0;
+    bool scale_from_zero = false;
+    if (gs.etr > 0.0 && fabs(de_th_raw) <= 1e-4 * gs.etr) {
+        double de_th = de_th_raw;
+        if (gs.etr + de_th < 1e-12 * gs.etr)
+            de_th = -0.999999999 * gs.etr;
+        phi = sqrt((gs.etr + de_th) / gs.etr);
+    } else if (dke + dint != 0.0) {
+        const double ke_cell =
+            0.5 * gs.real_mass * (gs.u[0]*gs.u[0] + gs.u[1]*gs.u[1] +
+                                  gs.u[2]*gs.u[2]) + gs.etr;
+        if (ke_cell + de_th_raw > 0.0 && ke_cell > 0.0) {
+            phi = sqrt((ke_cell + de_th_raw) / ke_cell);
+            scale_from_zero = true;
+        }
+    }
+    double rotfac = 1.0;
+    if (gs.erot > 0.0 && de_rot != 0.0)
+        rotfac = (gs.erot + de_rot) / gs.erot;
+
+    for (Index i = cell_off[c]; i < cell_off[c + 1]; ++i) {
+        Particle& q = p[i];
+        if (scale_from_zero) {
+            q.v[0] = static_cast<VReal>(phi * (q.v[0] + du[0]));
+            q.v[1] = static_cast<VReal>(phi * (q.v[1] + du[1]));
+            q.v[2] = static_cast<VReal>(phi * (q.v[2] + du[2]));
+        } else {
+            q.v[0] = static_cast<VReal>(phi * (q.v[0] - gs.u[0]) +
+                                        gs.u[0] + du[0]);
+            q.v[1] = static_cast<VReal>(phi * (q.v[1] - gs.u[1]) +
+                                        gs.u[1] + du[1]);
+            q.v[2] = static_cast<VReal>(phi * (q.v[2] - gs.u[2]) +
+                                        gs.u[2] + du[2]);
+        }
+        if (rotfac != 1.0)
+            q.e_rot = static_cast<VReal>(q.e_rot * rotfac);
+    }
+}
+
 // ----------------------------------------------------------- thermostat ---
 
 /// Isothermal bath pass 1: one thread per cell.  First pass computes the
@@ -1441,6 +1909,39 @@ void DeviceOps<Coll>::pp_feedback(Particle* p_sorted,
     if (!ndep) return;
     k_pp_feedback<<<blocks(ndep), 256, 0, s>>>(
         p_sorted, sc.cell_off, sc.pp_cell, dep, ndep, fnum_s, dt_eff);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::pp_ema(const DeviceScratch& sc, Index n_cells,
+                             double alpha, bool seed, cudaStream_t s) {
+    if (!n_cells) return;
+    k_pp_ema<<<blocks(n_cells), 256, 0, s>>>(
+        sc.pp_cell, sc.pp_ema, n_cells, alpha, seed);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::pp_step_device(Particle* p_sorted,
+                                     const DeviceScratch& sc,
+                                     Index n_pp, const Grid& g,
+                                     const std::array<BCKind,6>& kinds,
+                                     const SpeciesTable& gas,
+                                     const SurfTable& surf,
+                                     const pp::DevParams& prm,
+                                     bool use_ema, cudaStream_t s) {
+    if (!n_pp) return;
+    upload_surf_table(surf, s);
+    cudaMemsetAsync(sc.pp_cell_buf, 0,
+                    static_cast<std::size_t>(5) * g.n_cells * sizeof(double),
+                    s);
+    const pp::CellState* force_cs = use_ema ? sc.pp_ema : sc.pp_cell;
+    k_pp_integrate<<<blocks(n_pp), 256, 0, s>>>(
+        sc.pp_pts, n_pp, force_cs, g, kinds, gas, prm,
+        sc.pp_cell_buf, sc.pp_diag);
+    if (prm.feedback && prm.fnum_s > 0.0) {
+        k_pp_feedback_cell<<<blocks(g.n_cells), 256, 0, s>>>(
+            p_sorted, sc.cell_off, sc.pp_cell, sc.pp_cell_buf,
+            g.n_cells, prm.fnum_s, prm.dt_eff);
+    }
 }
 
 template <class Coll>

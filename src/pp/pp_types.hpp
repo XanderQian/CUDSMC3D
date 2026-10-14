@@ -56,4 +56,27 @@ struct Deposit {
     double dke = 0, dint = 0;
 };
 
+/// POD parameter bundle for the device-resident point-particle pipeline
+/// (`k_pp_integrate` + `k_pp_feedback_cell`).
+struct DevParams {
+    double dt_eff    = 0.0;
+    double fnum_s    = 1.0;
+    double sigma     = 1.0;
+    double surf_e    = 1.0;
+    double ema_alpha = 1.0;
+    double gravity[3]{};
+    int    drag        = 1;     ///< 1 = Singh analytic, 0 = table
+    int    heat        = 1;     ///< 1 = GSS analytic, 0 = table
+    int    temperature = 0;     ///< 1 = evolve particle T
+    int    feedback    = 1;     ///< 1 = apply Eq.(14)-(21) onto gas
+    int    surf        = 1;     ///< 1 = bounce off analytic bodies in g_surf
+    int    dem         = 0;     ///< 1 = include p.demf / p.demtorque
+    int    n_drag_tbl  = 0;
+    int    n_heat_tbl  = 0;
+    const double* drag_x = nullptr;
+    const double* drag_y = nullptr;
+    const double* heat_x = nullptr;
+    const double* heat_y = nullptr;
+};
+
 } // namespace dsmc::pp

@@ -99,10 +99,14 @@ struct DevScratch {
         sc.accum     = alloc<CellAccum>(n_cells);
         sc.d_diag    = alloc<double>(8);
         sc.flow_frac = alloc<float>(n_cells);
-        sc.pp_cell   = alloc<pp::CellState>(n_cells);
-        sc.pp_gather = alloc<pp::CellState>(256);
-        sc.pp_idx    = alloc<Index>(256);
-        sc.pp_dep    = alloc<pp::Deposit>(256);
+        sc.pp_cell     = alloc<pp::CellState>(n_cells);
+        sc.pp_ema      = alloc<pp::CellState>(n_cells);
+        sc.pp_gather   = alloc<pp::CellState>(256);
+        sc.pp_idx      = alloc<Index>(256);
+        sc.pp_dep      = alloc<pp::Deposit>(256);
+        sc.pp_pts      = alloc<pp::PointParticle>(256);
+        sc.pp_cell_buf = alloc<double>(5 * n_cells);
+        sc.pp_diag     = alloc<double>(4);
         sc.th_u      = alloc<double>(3 * n_cells);
         sc.th_acc    = alloc<double>(5);
         sc.fc_modes  = alloc<fc::Mode>(512);
@@ -751,6 +755,9 @@ TEST_CASE("coupling: tally is self-consistent with v_before-v_after", "[gpu]") {
     const double tz = lever[0]*J[1] - lever[1]*J[0];
     REQUIRE_THAT(J[5], WithinRel(tz, 1e-4));
     REQUIRE(J[5] != 0.0);                          // off-centre -> torque
+    // z-extruded ellipse has lever[2] = 0 even when particle z != center[2]
+    CHECK_THAT(J[3], WithinAbs(0.0, 1e-30));
+    CHECK_THAT(J[4], WithinAbs(0.0, 1e-30));
 }
 
 TEST_CASE("coupling: two bounces in one step tally twice", "[gpu]") {
@@ -1093,6 +1100,82 @@ TEST_CASE("pp_feedback: impulse + energy bookkeeping", "[gpu]") {
     const auto o1 = Q1.get(1);
     REQUIRE(std::isfinite(static_cast<double>(o1[0].v[0])));
     REQUIRE(std::fabs(static_cast<double>(o1[0].v[0])) < 1e6);
+}
+
+TEST_CASE("pp_step_device: GPU-resident Singh drag + GSS heat + feedback conserves momentum and energy",
+          "[gpu][pp]") {
+    const auto g = unit_grid();
+    const auto gas = n2_table();
+    DevScratch S(4, g.n_cells);
+    DevParticles P(4), Q(4);
+    const double m = preset::N2.mass, fn = 1e16, dt_eff = 1e-6;
+    std::vector<Particle> h(4);
+    const double vx[4] = {150.0, 250.0, 180.0, 220.0};
+    const double vy[4] = {-600.0, 600.0, 600.0, -600.0};
+    for (int i = 0; i < 4; ++i) {
+        h[i] = Particle{};
+        h[i].x = {0.05f + 0.01f * i, 0.1f, 0.1f};
+        h[i].v = {static_cast<VReal>(vx[i]), static_cast<VReal>(vy[i]), 0.f};
+        h[i].species = 0; h[i].flag = 0; h[i].e_rot = 5e-21f;
+    }
+    P.put(h);
+    sort4(P, Q, g, S);
+    Ops::pp_cellstate(Q.p, S.sc, g, gas, fn, 0);
+
+    pp::PointParticle pp0{};
+    pp0.id = 1; pp0.type = 0; pp0.icell = 0; pp0.active = 1;
+    pp0.x[0] = 0.1; pp0.x[1] = 0.1; pp0.x[2] = 0.1;
+    pp0.radius = 2.5e-5;
+    pp0.rho_mat = 2000.0;
+    pp0.mass = pp0.rho_mat * M_PI * std::pow(2.0 * pp0.radius, 3) / 6.0;
+    pp0.moment = 0.4 * pp0.mass * pp0.radius * pp0.radius;
+    pp0.temp = 250.0;
+    pp0.cp = 800.0;
+    CK(cudaMemcpy(S.sc.pp_pts, &pp0, sizeof(pp0), cudaMemcpyHostToDevice));
+    CK(cudaMemset(S.sc.pp_diag, 0, 4 * sizeof(double)));
+
+    double gas_px0 = 0.0, gas_E0 = 0.0;
+    for (const auto& q : h) {
+        gas_px0 += m * fn * q.v[0];
+        gas_E0  += (0.5 * m * q.v.norm2() + q.e_rot) * fn;
+    }
+    const double pp_E0 = pp0.mass * pp0.cp * pp0.temp;
+
+    std::array<BCKind,6> kinds{};
+    kinds.fill(BCKind::Periodic);
+    pp::DevParams prm{};
+    prm.dt_eff = dt_eff; prm.fnum_s = 10.0;
+    prm.sigma = 1.0; prm.surf_e = 1.0;
+    prm.drag = 1; prm.heat = 1;
+    prm.temperature = 1; prm.feedback = 1; prm.surf = 0; prm.dem = 0;
+
+    Ops::pp_step_device(Q.p, S.sc, 1, g, kinds, gas, SurfTable{}, prm, false, 0);
+    CK(cudaDeviceSynchronize());
+
+    pp::PointParticle pp1{};
+    double ddiag[4]{};
+    CK(cudaMemcpy(&pp1, S.sc.pp_pts, sizeof(pp1), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ddiag, S.sc.pp_diag, 4 * sizeof(double), cudaMemcpyDeviceToHost));
+    const auto out = Q.get(4);
+
+    CHECK(pp1.v[0] > 0.0);
+    CHECK(pp1.temp > pp0.temp);
+
+    double gas_px1 = 0.0, gas_E1 = 0.0;
+    for (const auto& q : out) {
+        gas_px1 += m * fn * q.v[0];
+        gas_E1  += (0.5 * m * q.v.norm2() + q.e_rot) * fn;
+    }
+    const double pp_px1 = prm.fnum_s * pp1.mass * pp1.v[0];
+    const double pp_E1  = prm.fnum_s * (0.5 * pp1.mass * (pp1.v[0]*pp1.v[0] +
+                                                           pp1.v[1]*pp1.v[1] +
+                                                           pp1.v[2]*pp1.v[2]) +
+                                        pp1.mass * pp1.cp * pp1.temp);
+
+    CHECK_THAT(gas_px1 + pp_px1, WithinRel(gas_px0, 1e-6));
+    CHECK_THAT((gas_E1 - gas_E0) + (pp_E1 - prm.fnum_s * pp_E0),
+               WithinAbs(0.0, 1e-12));
+    CHECK_THAT(ddiag[0], WithinRel(pp_px1, 1e-6));
 }
 
 // ------------------------------------------------------ thermostat ----

@@ -139,11 +139,15 @@ mismatched tags (test_exchange_mpi.cpp already does this).
 - Body-body / body-wall contacts (round shapes only — `Sphere` 3-D,
   `Circle` measured in the xy plane; ellipse/ellipsoid deferred):
   `advance_bodies` ends with a contact pass on the replicated table —
-  pairwise `surf::contact_pair`/`resolve_pair` (restitution impulse
-  along the normal + `mu` tangential slip damping that spins the body,
-  then inverse-mass-weighted de-penetration) and `contact_wall`/
-  `resolve_wall` against `is_wall` faces only (inlet/outlet/periodic
-  let the body leave/wrap).  Impulses go through `surf::apply_impulse`
+  pairwise `surf::contact_pair`/`resolve_pair` (with optional
+  `period[3]` minimum-image wrapping across periodic boundaries and
+  radius-along-normal levers so box-seam contacts never pick up a
+  box-length lever arm; restitution impulse along the normal + `mu`
+  tangential slip damping that spins the body, then inverse-mass-
+  weighted de-penetration) and `contact_wall`/`resolve_wall` against
+  `is_wall` faces only (inlet/outlet/periodic let the body leave/wrap).
+  2-D z-extruded shapes (`circle`/`ellipse`) zero `lever[2]` in `k_move`
+  and default to `free_trans = [1,1,0]`, `free_rot = [0,0,1]`.  Impulses go through `surf::apply_impulse`
   (`lever x J` into `omega`, DOF masks gate every direction); static
   bodies have inv-mass 0 and act as immovable constraints.  YAML knobs
   per surface: `restitution` e in [0,1] (default 0.9, pair uses
@@ -185,9 +189,22 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   the gas as a mean-field cell source.  NOT geometric — gas particles
   never collide with them; resolved finite-size grains stay on
   `surfaces:`.
-- Population lives on the HOST (`pp::Sys`, src/pp/point_particle.hpp),
-  partitioned by the regular cell-owner map; migration is an Alltoallv
-  of POD `PointParticle` records once per coupling step.
+- Performance architecture:
+  - Device-resident fast path (`pp_dev_mode_`, `Ops::pp_step_device`):
+    on single-rank non-DEM analytic-model runs (`shock_dust` etc.),
+    `sc_.pp_pts` stays on the GPU across steps; `k_pp_cellstate` ->
+    optional `k_pp_ema` -> `k_pp_integrate` (atomicAdd into
+    `sc_.pp_cell_buf[5*c]`) -> `k_pp_feedback_cell` execute
+    asynchronously on device with zero PCIe round-trips or stream syncs,
+    syncing back via `sync_pp_to_host()` only when diagnostics or
+    traj/HDF5 dumps are due.
+  - Host path (`pp::Sys::couple` / `compute_dem_forces` / `migrate`):
+    uses persistent O(1) cell-indexed flat arrays (`cell_slot_`,
+    `ema_vec_`, `dep_slot_`, `dep_out_`, `cell_seen_`), flat CSR spatial
+    bins with `binsize = 4*max_r` (3x3x3 bin scan), linear sorted merge
+    for Verlet neighbor-list `delta_t` carryover, and in-place
+    single-rank compaction in `migrate()` — zero heap or `unordered_map`
+    allocations in the coupling hot path.
 - Per-coupling-step pipeline in `Solver::pp_step` (runs AFTER
   sort+collide, needs the sorted array + `sc_.cell_off`):
   `k_pp_cellstate` (1 thread/cell, two-pass moments + Wilke/VSS

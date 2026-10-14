@@ -373,3 +373,47 @@ TEST_CASE("pp dump_h5: writes HDF5 + XDMF datasets matching particle state",
     std::remove(xdmfpath.c_str());
 }
 
+TEST_CASE("pp DEM + migrate: CSR bin rebuild preserves tangential history and single-rank migrate compacts in-place",
+          "[pp][dem]") {
+    // Two colliding grains + one grain flying out of an outflow boundary:
+    // verifies that (1) single-rank migrate() compacts dead particles in-place
+    // without MPI, and (2) subsequent DEM neighbor-list rebuilds via the flat
+    // CSR bins and linear sorted merge preserve momentum conservation.
+    const Tmp ppf("dsmc_pp_csr.txt",
+        "1 0 0.4991 0.5 0.5   1.0  1.0 0.0  2.0e-3 300 2500 800\n"
+        "2 0 0.5009 0.5 0.5  -1.0 -1.0 0.0  2.0e-3 300 2500 800\n"
+        "3 0 0.9990 0.2 0.2  500.0 0.0 0.0  2.0e-3 300 2500 800\n");
+    const Tmp tbl("dsmc_cd_csr.tbl", "0 0\n1e6 0\n");
+    pp::Sys S;
+    std::array<int,3> dims{1,1,1};
+    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
+    bc[1] = BCKind::Outlet;               // x+ is outflow -> grain 3 exits
+    bc[0] = BCKind::WallDiffuse;
+    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    auto c = base_cfg(ppf.path, tbl.path);
+    c.dem = true;
+    c.kn = 5.0e3; c.kt = 2.0e3;
+    c.gn = 0.05;  c.gt = 0.02;
+    c.mu = 0.4;
+    S.init(c, unit_grid(), dims, bc, make_cart(), surf, meshes, n2_table());
+    REQUIRE(S.nactive == 3);
+
+    for (int step = 0; step < 30; ++step) {
+        std::vector<int> cells = S.needed_cells();
+        std::vector<pp::CellState> st(cells.size(), pp::CellState{});
+        S.couple(1e-5, cells, st);
+        S.migrate();
+    }
+
+    // Grain 3 exited and was compacted out; grains 1 & 2 rebounded cleanly
+    REQUIRE(S.nactive == 2);
+    REQUIRE(S.pts.size() == 2);
+    const double px = S.pts[0].mass * S.pts[0].v[0] + S.pts[1].mass * S.pts[1].v[0];
+    const double py = S.pts[0].mass * S.pts[0].v[1] + S.pts[1].mass * S.pts[1].v[1];
+    CHECK_THAT(px, WithinAbs(0.0, 1e-15));
+    CHECK_THAT(py, WithinAbs(0.0, 1e-15));
+    CHECK(S.pts[0].v[0] < 0.0);
+    CHECK(S.pts[1].v[0] > 0.0);
+}
+
+

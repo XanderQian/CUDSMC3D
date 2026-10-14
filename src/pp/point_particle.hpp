@@ -149,7 +149,16 @@ private:
     Table1D drag_tbl_;
     Table1D heat_tbl_;
     double  ema_alpha_ = 1.0;
-    std::unordered_map<int, CellState> ema_;   // keyed by local cell
+    Index   n_cells_local_ = 0;
+    // Flat O(1) cell-indexed tables (allocated once in init(), zero heap
+    // churn or hash-map lookups in the coupling hot path):
+    std::vector<int>          cell_slot_;     // [n_cells_local] cell -> states idx (-1 = none)
+    std::vector<CellState>    ema_vec_;       // [n_cells_local] EMA state per cell
+    std::vector<std::uint8_t> ema_seeded_;    // [n_cells_local] 0/1 seeded flag
+    std::vector<int>          dep_slot_;      // [n_cells_local] cell -> dep_out_ idx (-1 = none)
+    std::vector<Deposit>      dep_out_;       // reused output vector for couple()
+    mutable std::vector<std::uint8_t> cell_seen_;
+    mutable std::vector<int>          touched_cells_;
 
     // ---- DEM contact state & persistent Verlet neighbor list ----
     struct ContactKey {
@@ -203,6 +212,11 @@ private:
     std::vector<int>       dem_pairs_off_;
     std::vector<double>    dem_xbuild_;
     std::vector<int>       dem_id2idx_;
+    // Persistent flat CSR bin storage for DEM spatial hashing (zero inner vector allocs)
+    std::vector<int>       bin_cnt_;
+    std::vector<int>       bin_off_;
+    std::vector<int>       bin_cursor_;
+    std::vector<BinEntry>  bin_entries_;
     int                    dem_nb_maxid_ = 0;
     int                    dem_nb_np_    = 0;
     bool                   dem_nb_valid_ = false;
@@ -547,28 +561,48 @@ public:
         const bool need_bins = nb_rebuild || nranks > 1 || !dense_ids;
         const double blo[3] = {proc_box[0]-halo, proc_box[2]-halo, proc_box[4]-halo};
         const double bhi[3] = {proc_box[1]+halo, proc_box[3]+halo, proc_box[5]+halo};
-        const double binsize = halo > 1.0e-12 ? halo : 1.0e-12;
+        // binsize = 2*halo = 4*max_r >= r_i + r_j + skin, so candidate pairs
+        // are guaranteed to lie within a 3x3x3 (+/-1) bin neighbourhood
+        // instead of 5x5x5 (+/-2) — 4.6x fewer bin visits.
+        const double binsize = (2.0 * halo > 1.0e-12) ? (2.0 * halo) : 1.0e-12;
         const bool is2d = (nglob[2] == 1 && is_periodic_axis(2));
         int nbx = std::max(1, static_cast<int>((bhi[0]-blo[0])/binsize) + 1);
         int nby = std::max(1, static_cast<int>((bhi[1]-blo[1])/binsize) + 1);
         int nbz = is2d ? 1 : std::max(1, static_cast<int>((bhi[2]-blo[2])/binsize) + 1);
+        const std::size_t nbins = static_cast<std::size_t>(nbx) * nby * nbz;
 
-        std::vector<std::vector<BinEntry>> bins;
         auto bin_coords = [&](const double x[3], int& ix, int& iy, int& iz) {
             ix = std::clamp(static_cast<int>((x[0]-blo[0])/binsize), 0, nbx-1);
             iy = std::clamp(static_cast<int>((x[1]-blo[1])/binsize), 0, nby-1);
             iz = is2d ? 0 : std::clamp(static_cast<int>((x[2]-blo[2])/binsize), 0, nbz-1);
         };
         if (need_bins) {
-            bins.resize(static_cast<std::size_t>(nbx) * nby * nbz);
+            bin_cnt_.assign(nbins, 0);
             for (int i = 0; i < np; ++i) {
                 if (!pts[i].active) continue;
                 int ix, iy, iz; bin_coords(pts[i].x, ix, iy, iz);
-                bins[(iz*nby + iy)*nbx + ix].push_back(BinEntry{0, i});
+                ++bin_cnt_[(iz*nby + iy)*nbx + ix];
             }
             for (int i = 0; i < static_cast<int>(ghost_buf.size()); ++i) {
                 int ix, iy, iz; bin_coords(ghost_buf[i].x, ix, iy, iz);
-                bins[(iz*nby + iy)*nbx + ix].push_back(BinEntry{1, i});
+                ++bin_cnt_[(iz*nby + iy)*nbx + ix];
+            }
+            bin_off_.resize(nbins + 1);
+            bin_off_[0] = 0;
+            for (std::size_t b = 0; b < nbins; ++b)
+                bin_off_[b + 1] = bin_off_[b] + bin_cnt_[b];
+            bin_cursor_.assign(bin_off_.begin(), bin_off_.begin() + nbins);
+            bin_entries_.resize(static_cast<std::size_t>(bin_off_[nbins]));
+            for (int i = 0; i < np; ++i) {
+                if (!pts[i].active) continue;
+                int ix, iy, iz; bin_coords(pts[i].x, ix, iy, iz);
+                const int b = (iz*nby + iy)*nbx + ix;
+                bin_entries_[bin_cursor_[b]++] = BinEntry{0, i};
+            }
+            for (int i = 0; i < static_cast<int>(ghost_buf.size()); ++i) {
+                int ix, iy, iz; bin_coords(ghost_buf[i].x, ix, iy, iz);
+                const int b = (iz*nby + iy)*nbx + ix;
+                bin_entries_[bin_cursor_[b]++] = BinEntry{1, i};
             }
         }
 
@@ -581,10 +615,12 @@ public:
                     const PointParticle& pi = pts[i];
                     if (!pi.active) continue;
                     int ix, iy, iz; bin_coords(pi.x, ix, iy, iz);
-                    for (int kk = std::max(0, iz-2); kk <= std::min(nbz-1, iz+2); ++kk)
-                      for (int jj = std::max(0, iy-2); jj <= std::min(nby-1, iy+2); ++jj)
-                        for (int ii = std::max(0, ix-2); ii <= std::min(nbx-1, ix+2); ++ii) {
-                            for (const auto& entry : bins[(kk*nby + jj)*nbx + ii]) {
+                    for (int kk = std::max(0, iz-1); kk <= std::min(nbz-1, iz+1); ++kk)
+                      for (int jj = std::max(0, iy-1); jj <= std::min(nby-1, iy+1); ++jj)
+                        for (int ii = std::max(0, ix-1); ii <= std::min(nbx-1, ix+1); ++ii) {
+                            const int b = (kk*nby + jj)*nbx + ii;
+                            for (int m = bin_off_[b]; m < bin_off_[b + 1]; ++m) {
+                                const BinEntry& entry = bin_entries_[m];
                                 if (entry.kind != 0 || entry.index <= i) continue;
                                 const PointParticle& pj = pts[entry.index];
                                 if (!pj.active) continue;
@@ -605,24 +641,30 @@ public:
                 std::sort(keys.begin(), keys.end());
                 keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 
-                std::unordered_map<unsigned long long, int> oldpos;
-                oldpos.reserve(old_pairs.size());
-                for (std::size_t e = 0; e < old_pairs.size(); ++e) {
-                    const unsigned long long k =
-                        (static_cast<unsigned long long>(
-                             static_cast<unsigned int>(old_pairs[e].id_lo)) << 32) |
-                        static_cast<unsigned int>(old_pairs[e].id_hi);
-                    oldpos[k] = static_cast<int>(e);
-                }
+                // Both `old_pairs` and `keys` are strictly sorted by packed
+                // (id_lo, id_hi) key — merge linearly in O(N) with zero hash-map
+                // allocation.
+                auto pack_key = [](int lo, int hi) -> unsigned long long {
+                    return (static_cast<unsigned long long>(
+                                static_cast<unsigned int>(lo)) << 32) |
+                           static_cast<unsigned int>(hi);
+                };
+                std::size_t old_i = 0;
+                const std::size_t n_old = old_pairs.size();
 
                 dem_pairs_.assign(keys.size(), DemNbPair{});
                 dem_pairs_off_.assign(maxid + 2, 0);
                 for (std::size_t k = 0; k < keys.size(); ++k) {
+                    const unsigned long long target = keys[k];
                     DemNbPair& pr = dem_pairs_[k];
-                    pr.id_lo = static_cast<int>(keys[k] >> 32);
-                    pr.id_hi = static_cast<int>(keys[k] & 0xffffffffULL);
-                    if (auto it = oldpos.find(keys[k]); it != oldpos.end()) {
-                        const DemNbPair& old = old_pairs[it->second];
+                    pr.id_lo = static_cast<int>(target >> 32);
+                    pr.id_hi = static_cast<int>(target & 0xffffffffULL);
+                    while (old_i < n_old &&
+                           pack_key(old_pairs[old_i].id_lo, old_pairs[old_i].id_hi) < target)
+                        ++old_i;
+                    if (old_i < n_old &&
+                        pack_key(old_pairs[old_i].id_lo, old_pairs[old_i].id_hi) == target) {
+                        const DemNbPair& old = old_pairs[old_i];
                         for (int d = 0; d < 3; ++d) pr.delta_t[d] = old.delta_t[d];
                     }
                     dem_pairs_off_[pr.id_lo + 1]++;
@@ -819,7 +861,9 @@ public:
             for (int kk = std::max(0, iz-1); kk <= std::min(nbz-1, iz+1); ++kk)
               for (int jj = std::max(0, iy-1); jj <= std::min(nby-1, iy+1); ++jj)
                 for (int ii = std::max(0, ix-1); ii <= std::min(nbx-1, ix+1); ++ii) {
-                    for (const auto& entry : bins[(kk*nby + jj)*nbx + ii]) {
+                    const int b = (kk*nby + jj)*nbx + ii;
+                    for (int m = bin_off_[b]; m < bin_off_[b + 1]; ++m) {
+                        const BinEntry& entry = bin_entries_[m];
                         const bool remote_pair = (entry.kind == 1);
                         if (use_nb && !remote_pair) continue;
                         if (!remote_pair && entry.index <= i) continue;
@@ -969,6 +1013,14 @@ public:
             nglob[d] = g.n_global[d]; nloc[d] = g.n_local[d];
             i0[d] = g.i0[d]; dims[d] = dm[d];
         }
+        n_cells_local_ = nloc[0] * nloc[1] * nloc[2];
+        cell_slot_.assign(static_cast<std::size_t>(n_cells_local_), -1);
+        dep_slot_.assign(static_cast<std::size_t>(n_cells_local_), -1);
+        cell_seen_.assign(static_cast<std::size_t>(n_cells_local_), 0);
+        if (cfg.smooth > 1) {
+            ema_vec_.assign(static_cast<std::size_t>(n_cells_local_), CellState{});
+            ema_seeded_.assign(static_cast<std::size_t>(n_cells_local_), 0);
+        }
         bc = bk;
         ema_alpha_ = 2.0 / (cfg.smooth + 1.0);
 
@@ -1023,64 +1075,74 @@ public:
     }
 
     /// Unique local cell indices containing owned active particles.
+    /// Uses an O(N_pp) flat bitmap instead of copying and sorting all N_pp
+    /// cell indices every coupling step.
     std::vector<int> needed_cells() const {
-        std::vector<int> cells;
-        for (const auto& p : pts)
-            if (p.active && p.icell >= 0) cells.push_back(p.icell);
-        std::sort(cells.begin(), cells.end());
-        cells.erase(std::unique(cells.begin(), cells.end()),
-                    cells.end());
-        return cells;
+        touched_cells_.clear();
+        for (const auto& p : pts) {
+            if (!p.active || p.icell < 0 || p.icell >= n_cells_local_) continue;
+            if (!cell_seen_[p.icell]) {
+                cell_seen_[p.icell] = 1;
+                touched_cells_.push_back(p.icell);
+            }
+        }
+        for (int c : touched_cells_) cell_seen_[c] = 0;
+        std::sort(touched_cells_.begin(), touched_cells_.end());
+        return touched_cells_;
     }
 
     /// Integrate owned particles over dt_eff under the gathered cell
     /// states (cells/states parallel arrays from pp_gather), and return
     /// the per-cell feedback ledger (merged: one Deposit per cell).
+    /// Zero unordered_map allocations: uses O(1) flat cell-indexed tables.
     std::vector<Deposit> couple(double dt_eff,
                                 const std::vector<int>& cells,
                                 const std::vector<CellState>& states) {
-        // instantaneous map + EMA fold
-        std::unordered_map<int, int> cell_pos;
-        for (std::size_t i = 0; i < cells.size(); ++i)
-            cell_pos[cells[i]] = static_cast<int>(i);
-        if (cfg.smooth > 1) {
-            for (std::size_t i = 0; i < cells.size(); ++i) {
+        const bool use_ema = cfg.smooth > 1;
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+            const int c = cells[i];
+            if (c < 0 || c >= n_cells_local_) continue;
+            cell_slot_[c] = static_cast<int>(i);
+            if (use_ema) {
                 const CellState& s = states[i];
-                auto [it, fresh] = ema_.try_emplace(cells[i], s);
-                if (fresh) continue;
-                CellState& a = it->second;
-                a.n = s.n;
-                for (int d = 0; d < 3; ++d)
-                    a.u[d] += ema_alpha_ * (s.u[d] - a.u[d]);
-                a.temp      += ema_alpha_*(s.temp      - a.temp);
-                a.rho       += ema_alpha_*(s.rho       - a.rho);
-                a.mmean     += ema_alpha_*(s.mmean     - a.mmean);
-                a.mu        += ema_alpha_*(s.mu        - a.mu);
-                a.kappa     += ema_alpha_*(s.kappa     - a.kappa);
-                a.lambda    += ema_alpha_*(s.lambda    - a.lambda);
-                a.rsp       += ema_alpha_*(s.rsp       - a.rsp);
-                a.cpmix     += ema_alpha_*(s.cpmix     - a.cpmix);
-                a.gamma_mix += ema_alpha_*(s.gamma_mix - a.gamma_mix);
-                a.wmix      += ema_alpha_*(s.wmix      - a.wmix);
-                a.prandtl   += ema_alpha_*(s.prandtl   - a.prandtl);
-                for (int k = 0; k < 8; ++k)
-                    a.nrho[k] += ema_alpha_*(s.nrho[k] - a.nrho[k]);
+                if (!ema_seeded_[c]) {
+                    ema_vec_[c] = s;
+                    ema_seeded_[c] = 1;
+                } else {
+                    CellState& a = ema_vec_[c];
+                    a.n = s.n;
+                    for (int d = 0; d < 3; ++d)
+                        a.u[d] += ema_alpha_ * (s.u[d] - a.u[d]);
+                    a.temp      += ema_alpha_*(s.temp      - a.temp);
+                    a.rho       += ema_alpha_*(s.rho       - a.rho);
+                    a.mmean     += ema_alpha_*(s.mmean     - a.mmean);
+                    a.mu        += ema_alpha_*(s.mu        - a.mu);
+                    a.kappa     += ema_alpha_*(s.kappa     - a.kappa);
+                    a.lambda    += ema_alpha_*(s.lambda    - a.lambda);
+                    a.rsp       += ema_alpha_*(s.rsp       - a.rsp);
+                    a.cpmix     += ema_alpha_*(s.cpmix     - a.cpmix);
+                    a.gamma_mix += ema_alpha_*(s.gamma_mix - a.gamma_mix);
+                    a.wmix      += ema_alpha_*(s.wmix      - a.wmix);
+                    a.prandtl   += ema_alpha_*(s.prandtl   - a.prandtl);
+                    for (int k = 0; k < 8; ++k)
+                        a.nrho[k] += ema_alpha_*(s.nrho[k] - a.nrho[k]);
+                }
             }
         }
-        const bool use_ema = cfg.smooth > 1;
 
         compute_dem_forces(dt_eff);
 
-        std::unordered_map<int, Deposit> ledger;
+        dep_out_.clear();
         const double tiny = 1e-14;
 
         for (auto& p : pts) {
             if (!p.active) continue;
             const int dep_cell = p.icell;   // deposit where force sampled
             const CellState* gs = nullptr;
-            if (auto it = cell_pos.find(dep_cell);
-                it != cell_pos.end()) {
-                gs = use_ema ? &ema_[dep_cell] : &states[it->second];
+            if (dep_cell >= 0 && dep_cell < n_cells_local_) {
+                const int slot = cell_slot_[dep_cell];
+                if (slot >= 0)
+                    gs = use_ema ? &ema_vec_[dep_cell] : &states[slot];
             }
             double a[3] = {cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
             double fgas[3] = {0, 0, 0};     // force ON THE GAS [N]
@@ -1245,7 +1307,7 @@ public:
             // ledger: gas-force work on the particle + heat into the
             // particle + force on gas.  Gravity/DEM work stays in the solid
             // phase (SPARTA Eq. 15 convention).
-            if (used > 0 && dep_cell >= 0) {
+            if (used > 0 && dep_cell >= 0 && dep_cell < n_cells_local_) {
                 const double dv[3] = {dvg[0]*used, dvg[1]*used,
                                       dvg[2]*used};
                 const double dke =
@@ -1253,8 +1315,15 @@ public:
                     0.5 * p.mass * (dv[0]*dv[0] + dv[1]*dv[1] +
                                     dv[2]*dv[2]);
                 const double dint = cfg.temperature ? qconv_rate * used : 0.0;
-                Deposit& d = ledger[dep_cell];
-                d.cell = dep_cell;
+                int dslot = dep_slot_[dep_cell];
+                if (dslot < 0) {
+                    dslot = static_cast<int>(dep_out_.size());
+                    dep_slot_[dep_cell] = dslot;
+                    Deposit nd{};
+                    nd.cell = dep_cell;
+                    dep_out_.push_back(nd);
+                }
+                Deposit& d = dep_out_[dslot];
                 const double frac = used / dt_eff;
                 for (int k = 0; k < 3; ++k) {
                     d.f[k] += fgas[k] * frac;
@@ -1287,15 +1356,31 @@ public:
                 lc[0] + nloc[0] * (lc[1] + nloc[1] * lc[2]));
         }
 
-        std::vector<Deposit> out;
-        out.reserve(ledger.size());
-        for (auto& [c, d] : ledger) out.push_back(d);
-        return out;
+        // Reset only the touched slots in cell_slot_ and dep_slot_
+        for (int c : cells)
+            if (c >= 0 && c < n_cells_local_) cell_slot_[c] = -1;
+        for (const auto& d : dep_out_)
+            if (d.cell >= 0 && d.cell < n_cells_local_) dep_slot_[d.cell] = -1;
+        return dep_out_;
     }
 
     /// Re-home particles whose position crossed into another rank's
-    /// block.  POD exchange via Alltoallv (population is small).
+    /// block.  Single-rank runs compact in-place with zero MPI or heap alloc.
     void migrate() {
+        if (nranks == 1) {
+            std::size_t w = 0;
+            for (std::size_t r = 0; r < pts.size(); ++r) {
+                if (!pts[r].active) continue;
+                if (w != r) pts[w] = pts[r];
+                ++w;
+            }
+            if (w != pts.size()) {
+                pts.resize(w);
+                dem_nb_valid_ = false;
+            }
+            nactive = static_cast<Index>(pts.size());
+            return;
+        }
         std::vector<PointParticle> keep;
         std::vector<std::vector<PointParticle>> send(nranks);
         for (auto& p : pts) {
