@@ -1,0 +1,55 @@
+# Forced HIT in the CONTINUUM regime: n0 = 5e22 -> lambda = 26 um,
+# Kn(L_int) = 0.004, nu = 7.6e-3 m^2/s (10x smaller than the n0=5e21
+# run -> Re ~10x higher at the same u').
+#
+# dt = 1e-8 s = 0.18 tau_mft (conservative).  130000 steps = 1.3 ms
+# ~ 20 eddy turnover times (tau_eddy ~ L_int/u' ~ 6.4e-5 s at u'~100).
+# Expected stationary state: u' ~ (eps L_int)^(1/3) ~ 100 m/s,
+# M_t ~ 0.28, Re_L ~ 80, Re_lambda ~ 40.
+#
+# 128^3, ppc 50 -> 104.9M sim particles (fn scales with n0).
+
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.0256, 0.0256, 0.0256]
+  cells: [128, 128, 128]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.06e22
+  ic: uniform
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+forcing:
+  nmodes: 96
+  kmin: 1.0
+  kmax: 2.0
+  chi: 0.0
+  eps: 1.5e8
+  tau: 1.0e-4
+  every: 1
+  seed: 20261013
+
+thermostat:
+  T0: 300.0
+  type: rescale
+  every: 10
+
+run:
+  dt: 1.0e-8
+  steps: 130000
+  ppc: 50
+  sample_every: 10
+  diag_every: 2500
+  output_every: 10000
+  seed: 20261013
+  output_prefix: output/hit128c

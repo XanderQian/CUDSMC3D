@@ -1,0 +1,55 @@
+# Forced homogeneous isotropic turbulence to statistical stationarity.
+#
+# 128^3 cells, ppc 50 -> 104.9M sim particles over 4 ranks (26M/rank).
+# N2 at n0 = 5.06e21 1/m^3: lambda ~ 350 um, dx = 200 um -> Kn_cell ~1.7
+# (DSMC-transitional regime, cf. McMullen forced-HIT); forcing in the
+# k0..2k0 shell (solenoidal), isothermal bath at 300 K.
+#
+# Stationary target: eps ~ u'^3 / L_int with L_int ~ L/2 -> u' ~ 120 m/s
+# for eps = 1.5e8 -> Ma_t ~ 0.3, tau_eddy ~ 1e-4 s.
+# 10000 steps x 2e-7 s = 2 ms ~ 20 eddy turnover times.
+
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.0256, 0.0256, 0.0256]
+  cells: [128, 128, 128]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.06e21
+  ic: uniform
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+forcing:
+  nmodes: 96
+  kmin: 1.0
+  kmax: 2.0
+  chi: 0.0
+  eps: 1.5e8
+  tau: 1.0e-4
+  every: 1
+  seed: 20261013
+
+thermostat:
+  T0: 300.0
+  type: rescale
+  every: 10
+
+run:
+  dt: 2.0e-7
+  steps: 10000
+  ppc: 50
+  sample_every: 10
+  diag_every: 250
+  output_every: 1000
+  seed: 20261013
+  output_prefix: output/hit128
