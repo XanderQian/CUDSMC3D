@@ -14,6 +14,7 @@
 #include "mesh/structured_grid.hpp"
 #include "particle/particle.hpp"
 #include "bc/boundary.hpp"
+#include "surf/stl_mesh.hpp"
 #include "device/device_ops.cuh"
 
 using namespace dsmc;
@@ -779,9 +780,11 @@ TEST_CASE("coupling: two bounces in one step tally twice", "[gpu]") {
 
 TEST_CASE("flow_frac: sphere cuts the containing cell only", "[gpu]") {
     const auto g = unit_grid();          // 4^3 cells, dx = 0.25 over [0,1]
-    // r = 0.10 centred in cell (0,0,0): the 3x3x3 subpoints sit at
-    // {1/6, 1/2, 5/6}*dx = {0.0417, 0.125, 0.2083}; centre + 6 axis
-    // neighbours are inside (7/27), edges/corners are out.
+    // r = 0.10 centred in cell (0,0,0): the 4x4x4 subpoints sit at
+    // {1/8, 3/8, 5/8, 7/8}*dx ->offsets {+-0.03125, +-0.09375} from 0.125.
+    // Inside r=0.10: all 8 inner (3*0.03125^2 = 0.00293 < 0.01) plus the 24
+    // with one 0.09375 and two 0.03125 coords (0.00879+0.00195 = 0.01074 > 0.01
+    // -> outside!).  So exactly 8/64 = 1/8 are inside -> ff = 7/8.
     const float c[3] = {0.125f, 0.125f, 0.125f};
     const float a[3] = {0.10f, 0.10f, 0.10f};
     const auto surf = one_body(SurfShape::Sphere, c, a);
@@ -795,9 +798,144 @@ TEST_CASE("flow_frac: sphere cuts the containing cell only", "[gpu]") {
                   cudaMemcpyDeviceToHost));
     cudaFree(ff);
 
-    CHECK_THAT(h[0], WithinAbs(20.f / 27.f, 1e-6f));
+    CHECK_THAT(h[0], WithinAbs(56.f / 64.f, 1e-6f));
     for (Index i = 1; i < g.n_cells; ++i)
         CHECK(h[i] == 1.f);
+}
+
+TEST_CASE("flow_frac: periodic body image cuts cells on the opposite boundary",
+          "[gpu]") {
+    auto g = unit_grid();                // [0,1]^3, 4^3 cells, dx=0.25
+    for (int f = 0; f < 6; ++f) g.wrap_face[f] = true;
+    // Sphere centred at x=0.02 (near x=0 periodic face) with r=0.18: its +x
+    // periodic image at x=1.02 intrudes into the x+ boundary cell (ix=3,
+    // x in [0.75, 1.0]) around y=0.125, z=0.125.
+    const float c[3] = {0.02f, 0.125f, 0.125f};
+    const float a[3] = {0.18f, 0.18f, 0.18f};
+    const auto surf = one_body(SurfShape::Sphere, c, a);
+
+    float* ff;
+    CK(cudaMalloc(&ff, g.n_cells * sizeof(float)));
+    Ops::flow_frac(ff, g, surf, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> h(static_cast<std::size_t>(g.n_cells));
+    CK(cudaMemcpy(h.data(), ff, h.size() * sizeof(float),
+                  cudaMemcpyDeviceToHost));
+    cudaFree(ff);
+
+    CHECK(h[0] < 1.f);                   // primary cuts cell (0,0,0)
+    CHECK(h[3] < 1.f);                   // periodic image cuts cell (3,0,0)
+}
+
+TEST_CASE("move: STL cube edge hit reflects with exact face normal", "[gpu]") {
+    // Build a unit cube [-0.2, 0.2]^3 centred at (0.5, 0.5, 0.5) with a
+    // deliberately coarse SDF (dx = 0.20) so the SDF gradient near the
+    // (+x, +y) edge is ~45 deg off the true +x face normal.
+    const float a = -0.2f, b = 0.2f;
+    const std::vector<float> tris = {
+        b,a,a, b,b,a, b,b,b,   b,a,a, b,b,b, b,a,b,
+        a,a,a, a,b,b, a,b,a,   a,a,a, a,a,b, a,b,b,
+        a,b,a, a,b,b, b,b,b,   a,b,a, b,b,b, b,b,a,
+        a,a,a, b,a,a, b,a,b,   a,a,a, b,a,b, a,a,b,
+        a,a,b, b,a,b, b,b,b,   a,a,b, b,b,b, a,b,b,
+        a,a,a, a,b,a, b,b,a,   a,a,a, b,b,a, b,a,a,
+    };
+    const auto m = surf::build_sdf(tris, 0.20f);
+
+    float* d_sdf; int* d_voff; int* d_vtri; float* d_tris;
+    CK(cudaMalloc(&d_sdf,  m.sdf.size() * sizeof(float)));
+    CK(cudaMalloc(&d_voff, m.vox_off.size() * sizeof(int)));
+    CK(cudaMalloc(&d_vtri, m.vox_tris.size() * sizeof(int)));
+    CK(cudaMalloc(&d_tris, m.tris.size() * sizeof(float)));
+    CK(cudaMemcpy(d_sdf,  m.sdf.data(),  m.sdf.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_voff, m.vox_off.data(), m.vox_off.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_vtri, m.vox_tris.data(), m.vox_tris.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tris, m.tris.data(), m.tris.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    SurfTable surf{};
+    AnalyticBody bd{};
+    bd.shape = static_cast<std::uint8_t>(SurfShape::Stl);
+    bd.center[0] = 0.5f; bd.center[1] = 0.5f; bd.center[2] = 0.5f;
+    for (int i = 0; i < 3; ++i) { bd.sdf_n[i] = m.n[i]; bd.sdf_lo[i] = m.lo[i]; }
+    bd.sdf_dx = m.dx; bd.max_axis = m.max_axis; bd.ntris = m.ntris;
+    bd.sdf = d_sdf; bd.vox_off = d_voff; bd.vox_tris = d_vtri; bd.tris = d_tris;
+    bd.quat[0] = 1.f; bd.T = 300.f; bd.alpha = 0.f;    // specular
+    surf.body[0] = bd; surf.n = 1;
+
+    // Particle flies in -x just inside the y=+0.2 edge (y = 0.695) onto the
+    // x+ = 0.7 face: specular bounce must reverse vx cleanly with vy = 0.
+    DevParticles P(1);
+    std::vector<Particle> h(1);
+    h[0].x = {0.8f, 0.695f, 0.5f};
+    h[0].v = {-100.f, 0.f, 0.f};
+    h[0].flag = 0;
+    P.put(h);
+
+    const auto g = unit_grid();
+    Ops::move(P.p, 1, 2e-3, g, bc_300(), no_phys, n2_table(),
+              surf, 1.0, nullptr, 7, 0, 0);
+    CK(cudaDeviceSynchronize());
+    h = P.get(1);
+    CHECK_THAT(h[0].v[0], WithinAbs(100.0, 1e-3));
+    CHECK_THAT(h[0].v[1], WithinAbs(0.0,   1e-3));
+    CHECK_THAT(h[0].x[0], WithinAbs(0.8,   1e-4));
+
+    cudaFree(d_sdf); cudaFree(d_voff); cudaFree(d_vtri); cudaFree(d_tris);
+}
+
+TEST_CASE("flow_frac: STL cube matches analytic cut-cell total volume",
+          "[gpu][stl]") {
+    const auto g = unit_grid();          // 4^3 cells, dx = 0.25 over [0,1]^3
+    // Cube [-0.24, 0.24]^3 centred at (0.5, 0.5, 0.5): sub-sample coords
+    // relative to 0.5 are +-{0.03125, 0.09375, 0.15625, 0.21875} inside and
+    // +-0.28125 outside -> 8^3 / 16^3 = 0.125.
+    const float a = -0.24f, b = 0.24f;
+    const std::vector<float> tris = {
+        b,a,a, b,b,a, b,b,b,   b,a,a, b,b,b, b,a,b,
+        a,a,a, a,b,b, a,b,a,   a,a,a, a,a,b, a,b,b,
+        a,b,a, a,b,b, b,b,b,   a,b,a, b,b,b, b,b,a,
+        a,a,a, b,a,a, b,a,b,   a,a,a, b,a,b, a,a,b,
+        a,a,b, b,a,b, b,b,b,   a,a,b, b,b,b, a,b,b,
+        a,a,a, a,b,a, b,b,a,   a,a,a, b,b,a, b,a,a,
+    };
+    const auto m = surf::build_sdf(tris, 0.03f);
+
+    float* d_sdf; int* d_voff; int* d_vtri; float* d_tris;
+    CK(cudaMalloc(&d_sdf,  m.sdf.size() * sizeof(float)));
+    CK(cudaMalloc(&d_voff, m.vox_off.size() * sizeof(int)));
+    CK(cudaMalloc(&d_vtri, m.vox_tris.size() * sizeof(int)));
+    CK(cudaMalloc(&d_tris, m.tris.size() * sizeof(float)));
+    CK(cudaMemcpy(d_sdf,  m.sdf.data(),  m.sdf.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_voff, m.vox_off.data(), m.vox_off.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_vtri, m.vox_tris.data(), m.vox_tris.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tris, m.tris.data(), m.tris.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    SurfTable surf{};
+    AnalyticBody bd{};
+    bd.shape = static_cast<std::uint8_t>(SurfShape::Stl);
+    bd.center[0] = 0.5f; bd.center[1] = 0.5f; bd.center[2] = 0.5f;
+    for (int i = 0; i < 3; ++i) { bd.sdf_n[i] = m.n[i]; bd.sdf_lo[i] = m.lo[i]; }
+    bd.sdf_dx = m.dx; bd.max_axis = m.max_axis; bd.ntris = m.ntris;
+    bd.sdf = d_sdf; bd.vox_off = d_voff; bd.vox_tris = d_vtri; bd.tris = d_tris;
+    bd.quat[0] = 1.f;
+    surf.body[0] = bd; surf.n = 1;
+
+    float* ff;
+    CK(cudaMalloc(&ff, g.n_cells * sizeof(float)));
+    Ops::flow_frac(ff, g, surf, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> h(static_cast<std::size_t>(g.n_cells));
+    CK(cudaMemcpy(h.data(), ff, h.size() * sizeof(float),
+                  cudaMemcpyDeviceToHost));
+    cudaFree(ff);
+    cudaFree(d_sdf); cudaFree(d_voff); cudaFree(d_vtri); cudaFree(d_tris);
+
+    double solid_vol = 0.0;
+    for (float v : h) solid_vol += (1.0 - v) * g.cell_vol;
+    // On a 4^3 grid with 4^3 sub-samples/cell, the sub-sample spacing is
+    // 1/16 = 0.0625; [-0.22,0.22]^3 around 0.5 spans the 8 sub-samples per
+    // axis at +-0.03125, +-0.09375, +-0.15625, +-0.21875 -> 8^3 / 16^3 = 0.125
+    CHECK_THAT(solid_vol, WithinAbs(0.125, 1e-6));
 }
 
 TEST_CASE("init tgv: Taylor-Green velocity field statistics", "[gpu]") {

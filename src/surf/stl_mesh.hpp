@@ -192,7 +192,9 @@ inline bool tri_hit_uv(const float* T, const float o[3], const float d[3],
     const float py = d[2]*e2[0] - d[0]*e2[2];
     const float pz = d[0]*e2[1] - d[1]*e2[0];
     const float det = e1[0]*px + e1[1]*py + e1[2]*pz;
-    if (det > -1e-12f && det < 1e-12f) return false;
+    const float scale2 = (e1[0]*e1[0] + e1[1]*e1[1] + e1[2]*e1[2]) *
+                         (px*px + py*py + pz*pz);
+    if (det * det <= 1e-16f * scale2) return false;
     const float inv = 1.f / det;
     const float tv[3] = {o[0]-T[0], o[1]-T[1], o[2]-T[2]};
     u = (tv[0]*px + tv[1]*py + tv[2]*pz) * inv;
@@ -302,18 +304,18 @@ inline StlMesh build_sdf(std::vector<float> tris, float dx) {
             for (int i = 0; i < nx; ++i) {
                 const float p[3] = {m.lo[0] + i*dx, m.lo[1] + j*dx,
                                     m.lo[2] + k*dx};
-                // distance: only computed inside band voxels
+                // distance: symmetric 4x4x4 voxel neighbourhood [i-2 .. i+1]
+                // covers the full [-2*dx, +2*dx]^3 box around node (i,j,k).
                 const int vi = std::min(i, mx[0]-1),
                           vj = std::min(j, mx[1]-1),
                           vk = std::min(k, mx[2]-1);
                 float d2 = 4.f*dx*dx;                    // clamp 2dx
                 if (band[static_cast<std::size_t>(
                         vi + mx[0]*(vj + mx[1]*vk))]) {
-                    // gather tris in the 3x3x3 voxel neighbourhood
-                    for (int dk = -1; dk <= 1; ++dk)
-                        for (int dj = -1; dj <= 1; ++dj)
-                            for (int di = -1; di <= 1; ++di) {
-                                const int a=vi+di,b=vj+dj,c=vk+dk;
+                    for (int dk = -2; dk <= 1; ++dk)
+                        for (int dj = -2; dj <= 1; ++dj)
+                            for (int di = -2; di <= 1; ++di) {
+                                const int a=i+di, b=j+dj, c=k+dk;
                                 if (a<0||b<0||c<0||a>=mx[0]||b>=mx[1]||
                                     c>=mx[2]) continue;
                                 const int vv = a + mx[0]*(b + mx[1]*c);
@@ -328,25 +330,36 @@ inline StlMesh build_sdf(std::vector<float> tris, float dx) {
                 // sign: ray parity.  A hit on a shared edge/vertex counts
                 // twice (both adjacent tris report it), so retry with a
                 // deterministic jitter until every hit is interior.
+                // Shift the ray origin by a tiny irrational fraction of dx
+                // so axis-aligned node rows never land squarely on coplanar
+                // edges, and scan the symmetric 4x4 (j-2..j+1, k-2..k+1)
+                // voxel slab from a = max(0, i-1) so triangles touching the
+                // node plane x = p[0] from either side are never missed.
                 int crossings = -1;
-                const float o[3] = {p[0], p[1], p[2]};
+                const float o[3] = {p[0] + 1.13e-5f * dx,
+                                    p[1] + 1.71e-5f * dx,
+                                    p[2] + 2.39e-5f * dx};
                 const float t_exit = 4.f * (ahi[0] - alo[0] + 4.f*dx);
+                const float slope = 0.2f / static_cast<float>(std::max(mx[0], 4));
                 const int id = i + nx*(j + ny*k);
-                for (int att = 0; att < 4 && crossings < 0; ++att) {
-                    float dvec[3] = {1.f, 1e-3f * att, 7e-4f * att};
+                const int a_start = std::max(0, i - 1);
+                for (int att = 0; att < 8 && crossings < 0; ++att) {
+                    const float sy = (att & 1) ? -1.f : 1.f;
+                    const float sz = (att & 2) ? -1.f : 1.f;
+                    float dvec[3] = {1.f,
+                                     sy * slope * static_cast<float>(att) * 0.37f,
+                                     sz * slope * static_cast<float>(att) * 0.29f};
                     const float dm = std::sqrt(dvec[0]*dvec[0] +
                         dvec[1]*dvec[1] + dvec[2]*dvec[2]);
                     for (int dd = 0; dd < 3; ++dd) dvec[dd] /= dm;
                     int n_cross = 0; bool edge_on = false;
                     std::fill(stamp.begin(), stamp.end(), -1);
-                    // scan a 3x3 slab of rows: the jittered ray can drift
-                    // into neighbouring (j,k) rows over long distances
-                    for (int dk = -1; dk <= 1 && !edge_on; ++dk)
-                     for (int dj = -1; dj <= 1 && !edge_on; ++dj) {
-                        const int bj = vj + dj, bk = vk + dk;
+                    for (int dk = -2; dk <= 1 && !edge_on; ++dk)
+                     for (int dj = -2; dj <= 1 && !edge_on; ++dj) {
+                        const int bj = j + dj, bk = k + dk;
                         if (bj < 0 || bk < 0 || bj >= mx[1] || bk >= mx[2])
                             continue;
-                        for (int a = vi; a < mx[0]; ++a) {
+                        for (int a = a_start; a < mx[0]; ++a) {
                             const int vv = a + mx[0]*(bj + mx[1]*bk);
                             for (int q = m.vox_off[vv];
                                  q < m.vox_off[vv+1]; ++q) {
@@ -357,7 +370,7 @@ inline StlMesh build_sdf(std::vector<float> tris, float dx) {
                             float u, v, th;
                             if (detail::tri_hit_uv(m.tris.data() + 9*t,
                                                    o, dvec, u, v, th) &&
-                                th > 1e-7f && th < t_exit) {
+                                th > 1e-6f * dx && th < t_exit) {
                                 if (u < 1e-5f || v < 1e-5f ||
                                     u + v > 1.f - 1e-5f) {
                                     edge_on = true; break;   // ambiguous

@@ -32,6 +32,16 @@
 
 namespace dsmc {
 
+/// Replicated surface table in constant memory.  upload_surf_table()
+/// copies the host table here once per solver phase so kernels never take
+/// a 64-body argument.
+__constant__ SurfTable g_surf;
+
+static void upload_surf_table(const SurfTable& surf, cudaStream_t s) {
+    cudaMemcpyToSymbolAsync(g_surf, &surf, sizeof(surf), 0,
+                            cudaMemcpyHostToDevice, s);
+}
+
 namespace { // ----------------------------------------------------- helpers --
 
 /// PCG-XSH-RR 32-bit RNG.  Cheap, deterministic, seedable per use-site.
@@ -127,7 +137,8 @@ __device__ bool inside_any_body(const SurfTable& surf, const Grid& g,
 __global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
                        SpeciesTable gas, float T0,
                        float tx, float ty, float tz, float tgv_u0,
-                       SurfTable surf, std::uint64_t seed) {
+                       std::uint64_t seed) {
+    const SurfTable& surf = g_surf;
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     Pcg rng; rng.seed(seed, i, 0);
@@ -194,8 +205,9 @@ __global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
 __global__ void k_emit(Particle* p, Index tail, Index n_emit,
                        const Index* emit_cnt, const Index* emit_off,
                        Grid g, BCParams bc, SpeciesTable gas,
-                       SurfTable surf, float dt,
+                       float dt,
                        std::uint64_t seed, Index step) {
+    const SurfTable& surf = g_surf;
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_emit) return;
     Pcg rng; rng.seed(seed, i, 0x9E37 + static_cast<std::uint64_t>(step));
@@ -367,9 +379,10 @@ __device__ void tally_impulse(double* body_ft, int b, float pm,
 
 __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                        BCParams bc, std::array<BCKind,6> kinds,
-                       SpeciesTable gas, SurfTable surf,
+                       SpeciesTable gas,
                        float fn, double* body_ft,
                        std::uint64_t seed, Index step) {
+    const SurfTable& surf = g_surf;
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     Particle q = p[i];
@@ -468,6 +481,7 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
         int      h_face = -1;          // face id 0..5 when hit is a face
         int      h_body = -1;          // body index when hit is a body
         float    h_shift[3] = {0.f, 0.f, 0.f};
+        float    h_nrm[3]   = {0.f, 0.f, 0.f};
 
         // ---- physical faces: plane crossing inside the segment ----------
         for (std::size_t f = 0; f < 6; ++f) {
@@ -528,12 +542,15 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                                         xc[2]-bb.center[2]};
                     const float reach = sweep + 2.f*body.max_axis;
                     if (m[0]*m[0]+m[1]*m[1]+m[2]*m[2] > reach*reach) continue;
+                    float cnrm[3];
                     const float t =
-                        surf::ray_entry(bb, xc, drel, root_tol);
+                        surf::ray_entry(bb, xc, drel, root_tol, cnrm);
                     if (t < t_hit) {
                         t_hit = t; h_body = b; h_face = -1;
                         h_shift[0]=xs[ix]; h_shift[1]=ys[iy];
                         h_shift[2]=zs[iz];
+                        h_nrm[0]=cnrm[0]; h_nrm[1]=cnrm[1];
+                        h_nrm[2]=cnrm[2];
                     }
                 }
             }
@@ -578,8 +595,9 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
             const AnalyticBody bb = surf::at(body, dt - t_rem);
             const float xc[3] = {x[0]-h_shift[0], x[1]-h_shift[1],
                                  x[2]-h_shift[2]};
-            float nrm[3];
-            surf::normal(bb, xc, nrm);
+            float nrm[3] = {h_nrm[0], h_nrm[1], h_nrm[2]};
+            if (static_cast<SurfShape>(body.shape) != SurfShape::Stl)
+                surf::normal(bb, xc, nrm);
             const float lever[3] = {xc[0]-bb.center[0],
                                     xc[1]-bb.center[1],
                                     xc[2]-bb.center[2]};
@@ -713,8 +731,10 @@ __global__ void k_collide(Particle* p, const Index* cell_off, Index n_cells,
     const Index beg = cell_off[cell];
     const Index N   = cell_off[cell + 1] - beg;
     if (N < 2) return;
-    const float ff = flow_frac[cell];
-    if (ff <= 0.f) return;                 // fully inside a body
+    // A shallow cut cell whose sub-samples all fell inside the body can
+    // still hold particles that entered the true geometric corner; floor
+    // ff at 1/64 so their collisions are not silently skipped.
+    const float ff = fmaxf(flow_frac[cell], 1.f / 64.f);
     const float inv_v = inv_vol / ff;      // NTC uses the FLOW volume
 
     Pcg rng; rng.seed(seed, cell, 0xC011 + static_cast<std::uint64_t>(step));
@@ -812,10 +832,12 @@ __global__ void k_sample(const Particle* p, const Index* cell_off,
     a.v2sum += s2; a.esum_rot += er; a.esum_vib += ev;
 }
 
-/// Cut-cell flow fraction: per cell, the fraction of 3^3 sub-samples lying
-/// OUTSIDE every surface body.  Written once at init and again after any
-/// body moves; k_collide/k_macro consume it as the effective cell volume.
-__global__ void k_flow_frac(float* ff, Grid g, SurfTable surf) {
+/// Cut-cell flow fraction: per cell, the fraction of 4^3 sub-samples lying
+/// OUTSIDE every surface body (including periodic images).  Written once at
+/// init and again after any body moves; k_collide/k_macro consume it as the
+/// effective cell volume.
+__global__ void k_flow_frac(float* ff, Grid g) {
+    const SurfTable& surf = g_surf;
     const Index c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= g.n_cells) return;
     if (surf.n == 0) { ff[c] = 1.f; return; }
@@ -825,21 +847,16 @@ __global__ void k_flow_frac(float* ff, Grid g, SurfTable surf) {
         static_cast<float>(g.lo[1]) + cc[1] * static_cast<float>(g.dx[1]),
         static_cast<float>(g.lo[2]) + cc[2] * static_cast<float>(g.dx[2])};
     int inside = 0;
-    for (int k = 0; k < 3; ++k)
-        for (int j = 0; j < 3; ++j)
-            for (int i = 0; i < 3; ++i) {
+    for (int k = 0; k < 4; ++k)
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) {
                 const float p[3] = {
-                    x0[0] + (i + 0.5f) * static_cast<float>(g.dx[0]) / 3.f,
-                    x0[1] + (j + 0.5f) * static_cast<float>(g.dx[1]) / 3.f,
-                    x0[2] + (k + 0.5f) * static_cast<float>(g.dx[2]) / 3.f};
-                for (std::uint8_t b = 0; b < surf.n; ++b)
-                    if (surf::level_set(surf.body[b], p) < 0.f) {
-                        ++inside;
-                        goto next_sample;
-                    }
-                next_sample:;
+                    x0[0] + (i + 0.5f) * static_cast<float>(g.dx[0]) * 0.25f,
+                    x0[1] + (j + 0.5f) * static_cast<float>(g.dx[1]) * 0.25f,
+                    x0[2] + (k + 0.5f) * static_cast<float>(g.dx[2]) * 0.25f};
+                if (inside_any_body(surf, g, p)) ++inside;
             }
-    ff[c] = 1.f - static_cast<float>(inside) / 27.f;
+    ff[c] = 1.f - static_cast<float>(inside) * (1.f / 64.f);
 }
 
 __global__ void k_macro(CellAccum* accum, Real* fields, Index n_cells,
@@ -850,7 +867,10 @@ __global__ void k_macro(CellAccum* accum, Real* fields, Index n_cells,
     CellAccum& a = accum[c];
     const Real nb = a.n / static_cast<Real>(nsamp);   // mean sim-particle count
     Real* F = fields + static_cast<std::size_t>(c) * kFieldCount;
-    const Real v_eff = vol * static_cast<Real>(flow_frac[c]);
+    const Real ff = (nb >= 1e-9)
+        ? static_cast<Real>(fmaxf(flow_frac[c], 1.f / 64.f))
+        : static_cast<Real>(flow_frac[c]);
+    const Real v_eff = vol * ff;
     if (nb < 1e-9 || v_eff <= 0.0) {
         for (int k = 0; k < kFieldCount; ++k) F[k] = 0;
     } else {
@@ -888,7 +908,7 @@ __global__ void k_pp_cellstate(const Particle* p, const Index* cell_off,
     pp::CellState s{};
     const Index beg = cell_off[c], end = cell_off[c + 1];
     const double vol = static_cast<double>(g.cell_vol) *
-                       static_cast<double>(flow_frac[c]);
+                       static_cast<double>(fmaxf(flow_frac[c], 1.f / 64.f));
     double nsp[kMaxSpecies] = {};
     double sm = 0, smv[3] = {0, 0, 0};
     int cnt = 0;
@@ -1221,9 +1241,10 @@ void DeviceOps<Coll>::init(Particle* p, Index n, Index ppc,
                            Real T0, const Vec<VReal,3>& vd, Real tgv_u0,
                            const SurfTable& surf,
                            std::uint64_t seed, cudaStream_t s) {
+    upload_surf_table(surf, s);
     k_init<<<blocks(n), 256, 0, s>>>(p, n, ppc, g, gas,
         static_cast<float>(T0),
-        vd[0], vd[1], vd[2], static_cast<float>(tgv_u0), surf, seed);
+        vd[0], vd[1], vd[2], static_cast<float>(tgv_u0), seed);
 }
 
 template <class Coll>
@@ -1233,10 +1254,12 @@ void DeviceOps<Coll>::emit(Particle* p, Index tail, Index n_emit,
                            const SpeciesTable& gas, const SurfTable& surf,
                            Real dt, std::uint64_t seed, Index step,
                            cudaStream_t s) {
-    if (n_emit > 0)
+    if (n_emit > 0) {
+        upload_surf_table(surf, s);
         k_emit<<<blocks(n_emit), 256, 0, s>>>(p, tail, n_emit,
-            emit_cnt, emit_off, g, bc, gas, surf,
+            emit_cnt, emit_off, g, bc, gas,
             static_cast<float>(dt), seed, step);
+    }
 }
 
 template <class Coll>
@@ -1246,8 +1269,9 @@ void DeviceOps<Coll>::move(Particle* p, Index n, Real dt,
                            const SpeciesTable& gas, const SurfTable& surf,
                            Real fn, double* body_ft,
                            std::uint64_t seed, Index step, cudaStream_t s) {
+    upload_surf_table(surf, s);
     k_move<<<blocks(n), 256, 0, s>>>(p, n, static_cast<float>(dt), g, bc,
-                                   kinds, gas, surf,
+                                   kinds, gas,
                                    static_cast<float>(fn), body_ft,
                                    seed, step);
 }
@@ -1385,7 +1409,8 @@ void DeviceOps<Coll>::macro(CellAccum* accum, Real* fields,
 template <class Coll>
 void DeviceOps<Coll>::flow_frac(float* ff, const Grid& g,
                                 const SurfTable& surf, cudaStream_t s) {
-    k_flow_frac<<<blocks(g.n_cells), 256, 0, s>>>(ff, g, surf);
+    upload_surf_table(surf, s);
+    k_flow_frac<<<blocks(g.n_cells), 256, 0, s>>>(ff, g);
 }
 
 template <class Coll>

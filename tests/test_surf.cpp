@@ -495,3 +495,59 @@ TEST_CASE("stl: project_to_surface pushes an inside point to the face",
     CHECK_THAT(out[2], WithinAbs(0.f, 0.04f));
     CHECK(std::fabs(surf::level_set(b, out)) < 0.05f);
 }
+
+TEST_CASE("stl: fine SDF on axis-aligned cube with diagonal shared edges has no interior sign flip",
+          "[surf][stl]") {
+    // At dx=0.05 the unit cube [-0.5, 0.5]^3 has 23 nodes per axis; nodes on
+    // the diagonal plane y == z lie directly in front of the +x face's shared
+    // diagonal edge (b,a,a)-(b,b,b).  Without the irrational ray-origin
+    // micro-shift and bounded slope, those rays hit the shared edge or walk
+    // out of the 3x3 slab and flip interior nodes to positive.
+    const auto m = surf::build_sdf(cube_tris(), 0.05f);
+    for (int k = -8; k <= 8; ++k)
+        for (int j = -8; j <= 8; ++j)
+            for (int i = -8; i <= 8; ++i) {
+                const float p[3] = {i * 0.05f, j * 0.05f, k * 0.05f};
+                REQUIRE(m.level(p) < 0.f);
+            }
+}
+
+TEST_CASE("stl: ray_entry returns exact triangle normal even near sharp cube edge",
+          "[surf][stl]") {
+    // Coarse SDF (dx=0.25) smears the normal near the (+x,+y) edge at
+    // (0.5, 0.48, 0.0) to roughly (0.7, 0.7, 0).  ray_entry must return the
+    // exact hit triangle normal (+1, 0, 0), not the smeared SDF gradient.
+    const auto m = surf::build_sdf(cube_tris(), 0.25f);
+    const float c[3] = {0.f, 0.f, 0.f};
+    const auto b = stl_body(m, c);
+
+    const float o[3] = {1.0f, 0.48f, 0.0f};
+    const float d[3] = {-1.0f, 0.0f, 0.0f};
+    float hit_nrm[3] = {0.f, 0.f, 0.f};
+    const float t = surf::ray_entry(b, o, d, 1e-6f, hit_nrm);
+    REQUIRE_THAT(t, WithinAbs(0.5f, 1e-5f));
+    CHECK_THAT(hit_nrm[0], WithinAbs(1.f, 1e-5f));
+    CHECK_THAT(hit_nrm[1], WithinAbs(0.f, 1e-5f));
+    CHECK_THAT(hit_nrm[2], WithinAbs(0.f, 1e-5f));
+}
+
+TEST_CASE("stl: millimetre-scale mesh with micrometre step does not underflow tri_hit det",
+          "[surf][stl]") {
+    // Regression for |det| = |d . (e1 x e2)| ~ L_step * L_tri^2 << 1e-12 m^3:
+    // a 0.2 mm cube with a 10 um step has det ~ 1e-5 * (2e-4)^2 = 4e-13 m^3,
+    // which the old fixed |det| < 1e-12 guard rejected as parallel.
+    std::vector<float> tris = cube_tris();
+    for (float& v : tris) v *= 2e-4f;               // [-1e-4, 1e-4]^3 m
+    const auto m = surf::build_sdf(tris, 2e-5f);
+    const float c[3] = {0.f, 0.f, 0.f};
+    const auto b = stl_body(m, c);
+
+    const float o[3] = {-1.05e-4f, 0.f, 0.f};
+    const float d[3] = { 1.00e-5f, 0.f, 0.f};       // crosses x = -1e-4 at t = 0.5
+    float hit_nrm[3] = {0.f, 0.f, 0.f};
+    const float t = surf::ray_entry(b, o, d, 1e-6f, hit_nrm);
+    REQUIRE_THAT(t, WithinAbs(0.5f, 1e-4f));
+    CHECK_THAT(hit_nrm[0], WithinAbs(-1.f, 1e-5f));
+}
+
+

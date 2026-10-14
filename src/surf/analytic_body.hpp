@@ -78,8 +78,10 @@ struct AnalyticBody {
     float pad3;
 };
 
-/// Fixed-capacity body list; small enough to pass BY VALUE to kernels.
-inline constexpr unsigned kMaxBodies = 8;
+/// Fixed-capacity body list (host layout).  Device kernels do NOT take it
+/// by value — the whole table is staged in __constant__ g_surf by
+/// upload_surf_table() before each launch (64 bodies ~ 12 KB fits easily).
+inline constexpr unsigned kMaxBodies = 64;
 template <unsigned MaxB>
 struct SurfTable_ {
     std::array<AnalyticBody, MaxB> body{};
@@ -274,7 +276,9 @@ DSMC_HD inline float tri_hit(const float* T, const float o[3],
     const float py = d[2]*e2[0] - d[0]*e2[2];
     const float pz = d[0]*e2[1] - d[1]*e2[0];
     const float det = e1[0]*px + e1[1]*py + e1[2]*pz;
-    if (det > -1e-12f && det < 1e-12f) return kNoHit;
+    const float scale2 = (e1[0]*e1[0] + e1[1]*e1[1] + e1[2]*e1[2]) *
+                         (px*px + py*py + pz*pz);
+    if (det * det <= 1e-16f * scale2) return kNoHit;
     const float inv = 1.f / det;
     const float tv[3] = {o[0]-T[0], o[1]-T[1], o[2]-T[2]};
     const float u = (tv[0]*px + tv[1]*py + tv[2]*pz) * inv;
@@ -292,8 +296,11 @@ DSMC_HD inline float tri_hit(const float* T, const float o[3],
 /// against the SDF AABB, then voxel-walk (3D DDA) the triangle lists with
 /// Möller–Trumbore tests.  Falls back to an SDF bisection when the tri
 /// test misses a sign change (thin features / degenerate indexing).
+/// When `hit_nrm` is non-null, writes the outward world-frame unit normal
+/// of the hit triangle (or the SDF gradient normal on the fallback path).
 DSMC_HD inline float ray_entry_stl(const AnalyticBody& b, const float x0[3],
-                                   const float d[3], float root_tol) {
+                                   const float d[3], float root_tol,
+                                   float* hit_nrm = nullptr) {
     float l[3], dl[3], r[9];
     to_local(b, x0, l);
     quat_rot(b.quat, r);
@@ -338,15 +345,17 @@ DSMC_HD inline float ray_entry_stl(const AnalyticBody& b, const float x0[3],
         td[i] = st[i] != 0 ? b.sdf_dx / fabsf(dl[i]) : 1e30f;
     }
     float best = kNoHit;
+    int best_tri = -1;
     const int max_iter = m[0] + m[1] + m[2] + 2;
     for (int it = 0; it < max_iter; ++it) {
         const float t_exit = fminf(tn[0], fminf(tn[1], tn[2]));
         const float t_lim  = fminf(t_exit, t1);
         const int v = iv[0] + m[0] * (iv[1] + m[1] * iv[2]);
         for (int q = b.vox_off[v]; q < b.vox_off[v+1]; ++q) {
-            const float th = tri_hit(b.tris + 9 * b.vox_tris[q],
+            const int ti = b.vox_tris[q];
+            const float th = tri_hit(b.tris + 9 * ti,
                                      l, dl, root_tol, t_lim);
-            if (th < best) best = th;
+            if (th < best) { best = th; best_tri = ti; }
         }
         if (best <= t_exit || t_exit >= t1) break;
         int ax = 0;
@@ -356,7 +365,29 @@ DSMC_HD inline float ray_entry_stl(const AnalyticBody& b, const float x0[3],
         tn[ax] += td[ax];
         if (iv[ax] < 0 || iv[ax] >= m[ax]) break;
     }
-    if (best <= 1.f) return best;
+    if (best <= 1.f) {
+        if (hit_nrm && best_tri >= 0) {
+            const float* T = b.tris + 9 * best_tri;
+            const float e1[3] = {T[3]-T[0], T[4]-T[1], T[5]-T[2]};
+            const float e2[3] = {T[6]-T[0], T[7]-T[1], T[8]-T[2]};
+            float nl[3] = {e1[1]*e2[2] - e1[2]*e2[1],
+                           e1[2]*e2[0] - e1[0]*e2[2],
+                           e1[0]*e2[1] - e1[1]*e2[0]};
+            const float nm = sqrtf(nl[0]*nl[0] + nl[1]*nl[1] + nl[2]*nl[2]);
+            if (nm > 1e-30f) {
+                const float sgn = (nl[0]*dl[0] + nl[1]*dl[1] + nl[2]*dl[2] > 0.f)
+                                  ? -1.f / nm : 1.f / nm;
+                nl[0] *= sgn; nl[1] *= sgn; nl[2] *= sgn;
+                for (int i = 0; i < 3; ++i)
+                    hit_nrm[i] = r[i*3+0]*nl[0] + r[i*3+1]*nl[1] + r[i*3+2]*nl[2];
+            } else {
+                const float xh[3] = {x0[0]+best*d[0], x0[1]+best*d[1],
+                                     x0[2]+best*d[2]};
+                normal(b, xh, hit_nrm);
+            }
+        }
+        return best;
+    }
     // SDF fallback: locate the first sign change on [t0, t1], bisect.
     float lp[3] = {l[0] + t0*dl[0], l[1] + t0*dl[1], l[2] + t0*dl[2]};
     float pa = sdf_at(b, lp);
@@ -376,18 +407,27 @@ DSMC_HD inline float ray_entry_stl(const AnalyticBody& b, const float x0[3],
             if (sdf_at(b, pm) >= 0.f) lo_t = tm; else hi_t = tm;
         }
         const float t = hi_t;
-        return (t > root_tol && t <= 1.f) ? t : kNoHit;
+        if (t > root_tol && t <= 1.f) {
+            if (hit_nrm) {
+                const float xh[3] = {x0[0]+t*d[0], x0[1]+t*d[1], x0[2]+t*d[2]};
+                normal(b, xh, hit_nrm);
+            }
+            return t;
+        }
+        return kNoHit;
     }
     return kNoHit;
 }
 
 /// Earliest entry parameter t in (root_tol, 1] of the segment
 /// p(t) = x0 + t*d against the quadric, or NO_HIT (> 1).  Caller handles
-/// the t=0 / inside-start case first.
+/// the t=0 / inside-start case first.  When `hit_nrm` is non-null, writes
+/// the outward world-frame unit normal at the entry point.
 DSMC_HD inline float ray_entry(const AnalyticBody& b, const float x0[3],
-                               const float d[3], float root_tol) {
+                               const float d[3], float root_tol,
+                               float* hit_nrm = nullptr) {
     if (static_cast<SurfShape>(b.shape) == SurfShape::Stl)
-        return ray_entry_stl(b, x0, d, root_tol);
+        return ray_entry_stl(b, x0, d, root_tol, hit_nrm);
     // transform to scaled unit space: u_i = local_i * sqrt(inv_axes2_i)
     float l[3], dl[3], r[9];
     to_local(b, x0, l);
@@ -409,7 +449,14 @@ DSMC_HD inline float ray_entry(const AnalyticBody& b, const float x0[3],
     if (disc <= 0.f) return kNoHit;            // miss or exact tangent
     const float sq = sqrtf(disc);
     const float t = (-B - sq) / (2.f * A);     // entry = smaller root
-    return (t > root_tol && t <= 1.f) ? t : kNoHit;
+    if (t > root_tol && t <= 1.f) {
+        if (hit_nrm) {
+            const float xh[3] = {x0[0]+t*d[0], x0[1]+t*d[1], x0[2]+t*d[2]};
+            normal(b, xh, hit_nrm);
+        }
+        return t;
+    }
+    return kNoHit;
 }
 
 // ------------------------------------------------------ rigid kinematics --

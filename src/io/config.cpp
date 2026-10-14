@@ -179,7 +179,7 @@ AnalyticBody parse_surface(const YAML::Node& s, Config& c, Real min_dx) {
         const float scale =
             static_cast<float>(get<Real>(s, "scale", 1.0));
         const float sdx =
-            static_cast<float>(get<Real>(s, "sdf_dx", min_dx));
+            static_cast<float>(get<Real>(s, "sdf_dx", 0.5 * min_dx));
         c.stl.push_back(surf::build_sdf(surf::load_stl(file, scale), sdx));
         const surf::StlMesh& m = c.stl.back();
         b.shape = static_cast<std::uint8_t>(SurfShape::Stl);

@@ -86,8 +86,10 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   `circle`/`ellipse` are z-extruded (`inv_axes2[2] = 0`); `sphere`/`ellipsoid`
   finite in all 3.  Orientation: quaternion (w,x,y,z); ellipse accepts a
   planar `angle` (degrees, about z) in YAML.
-- `SurfTable` (<= 8 bodies) is passed BY VALUE to kernels — fixed capacity,
-  POD, no device allocation.
+- `SurfTable` (<= 64 bodies) is staged in `__constant__ g_surf` via
+  `upload_surf_table()` before each kernel launch — fixed capacity, POD,
+  no dynamic device allocation and well under the 64 KB constant-memory
+  budget (~12 KB for 64 bodies).
 - `k_move` is a bounded (<=8) segment walk: earliest of {physical face,
   body entry} wins each leg; `exclude` + `root_tol` prevent t=0 re-hits;
   `exclude` must be RESET on face hits; leftover `v*t_rem` flies free
@@ -149,30 +151,31 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   min).  All contact math is deterministic host code, so the replicated
   body state stays consistent across ranks without communication.
 - STL surfaces (`type: stl`, `surf/stl_mesh.hpp`): route C — the SDF
-  decides inside/outside everywhere (level_set/normal/project/volume),
-  while particle-surface hits use the exact triangle lists.
-  `build_sdf(load_stl(file), sdf_dx)` makes a node-centred SDF on the
-  body-local AABB (1-voxel pad) + per-voxel CSR triangle lists; sign is
-  +x ray parity with edge/vertex-hit detection and deterministic jitter
-  retries (a ray through a shared edge counts 2 and flips the sign —
-  always jitter, always scan a 3x3 slab of voxel rows since the jittered
-  ray drifts).  `sdf_at` trilerps inside the box and returns the
-  clamped-point value + gap distance outside so gradients stay outward.
-  `ray_entry_stl` clips the segment to the SDF box, walks voxels with a
-  3D DDA testing `tri_hit` (Moller-Trumbore), then falls back to SDF
-  sign-change bisection.  The solver uploads the four arrays once
-  (`upload_stl`) and patches device pointers into `surf_.body[b]` —
-  `mesh` indexes `Config::stl`.  Free stl bodies need explicit
-  `inertia`; `sdf_dx` defaults to the gas cell size.
-- Cut-cell flow volume (`sc_.flow_frac`, `k_flow_frac`): 3x3x3 sub-point
-  sampling per gas cell against every body's level set; recomputed after
-  any body move.  `k_collide` uses `inv_vol / flow_frac` (skips ff=0
-  cells), `k_macro` divides by `vol * flow_frac` — cut cells with a
-  handful of particles show noisy density spikes at the surface; that's
-  expected (the volume really is tiny), not a bug.  When adding a new
-  per-cell device buffer also add its bytes to `cell_bytes` in
-  `allocate()` — the arena budget undercounts otherwise and `carve`
-  throws std::bad_alloc at larger grids.
+  decides inside/outside everywhere (level_set/project/volume), while
+  particle-surface hits use the exact triangle lists AND return the hit
+  triangle's exact outward geometric normal (`ray_entry_stl` -> `hit_nrm`,
+  used directly in `k_move` so sharp edges are not smeared by SDF finite
+  differences).  `build_sdf(load_stl(file), sdf_dx)` makes a node-centred
+  SDF on the body-local AABB (1-voxel pad, symmetric 4x4x4 voxel distance
+  stencil `[i-2..i+1]`) + per-voxel CSR triangle lists; sign is +x ray
+  parity with an irrational `O(1e-5*dx)` ray-origin micro-shift, adaptive
+  jitter slope `< 0.2/mx[0]`, and a symmetric 4x4 slab scan from
+  `a = max(0, i-1)`.  NEVER use a fixed dimensional `|det| < 1e-12` guard
+  in `tri_hit`/`tri_hit_uv`: `det = d . (e1 x e2)` has units of `L^3`
+  (~1e-14 m^3 on mm-scale meshes with um-scale steps, which once rejected
+  every triangle hit and silently fell back to coarse SDF bisection);
+  use the dimensionless `det*det <= 1e-16 * |e1|^2 * |d x e2|^2` check.
+  Free stl bodies need explicit `inertia`; `sdf_dx` defaults to
+  `0.5 * min_dx`.
+- Cut-cell flow volume (`sc_.flow_frac`, `k_flow_frac`): 4x4x4 (64)
+  sub-point sampling per gas cell via `inside_any_body` (includes
+  periodic images); recomputed after any body move.  `k_collide`,
+  `k_macro`, and `k_pp_cellstate` floor `flow_frac` at `1/64` whenever a
+  cell actually contains particles (`N > 0`), so shallow cut corners
+  where all 64 sub-points fall inside the body never skip collisions or
+  zero out macroscopic fields.  When adding a new per-cell device buffer
+  also add its bytes to `cell_bytes` in `allocate()` — the arena budget
+  undercounts otherwise and `carve` throws std::bad_alloc at larger grids.
 
 ## Point particles (src/pp/, SPARTA fix point/particle port)
 
