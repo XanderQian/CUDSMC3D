@@ -208,17 +208,34 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   in the domain (fnum_s=1e8 on 4 grains in the pp_drag box once kicked
   cells to 1e7 m/s — check solid/gas mass ratio before scaling up).
 - YAML `point_particles:` {file, every, feedback, drag: singh|table,
-  drag_table, fnum_s, gravity, smooth, sigma, surf, surf_e, max_pp,
-  traj, traj_every}; file rows are `id type x y z vx vy vz d T rho cp`.
-  `pc.on` must be set explicitly when filling `pp::Config` — the flag
-  defaults false and silently disables the coupling loop.
-- Diagnostics: `pp | N=.. |p|=.. KE=.. cum|imp|=..` line under the step
-  line; `cum|imp|` is the total applied interphase impulse (real units,
-  fnum_s folded in) and matches the gas momentum delta in the drag
-  smoke test.
-- Deferred to later phases: GSS heat transfer + particle T evolution
-  (sigma is parsed but only enters Singh's cdfm term), DEM soft-sphere
-  contacts, HDF5 particle dump (CSV trajectory exists via traj).
+  drag_table, temperature, heat: gss|table|off, heat_table, dem, kn,
+  kt, gn, gt, mu, fnum_s, gravity, smooth, sigma, surf, surf_e, max_pp,
+  traj, traj_every, h5_prefix, h5_every}; file rows are
+  `id type x y z vx vy vz d T rho cp`.  `pc.on` must be set explicitly
+  when filling `pp::Config` — the flag defaults false and silently
+  disables the coupling loop.
+- Diagnostics: `pp | N=.. |p|=.. KE=.. Eth=.. cum|imp|=.. cumQ=..` line
+  under the step line; `cum|imp|` and `cumQ` are the total applied
+  interphase impulse and heat transfer (real units, `fnum_s` folded in).
+- GSS heat transfer + particle T evolution (`gss_heat_rate`): Sherman
+  harmonic interpolation between Ozawa/Whitaker/Huang continuum $Q_{cm}$
+  and multi-species Gallis free-molecular $Q_{fm}$ using `CellState::kappa`
+  and `CellState::nrho[k]`; evolves `p.temp += dt * Q / (m * cp)` and
+  books `d.dint = Q * used` into the cell feedback ledger so gas
+  translational + rotational reservoirs absorb `-fnum_s * dint`.
+- DEM soft-sphere contacts (`compute_dem_forces`): LSD linear spring-
+  dashpot (`kn`, `kt`, `gn`, `gt`, stability-capped at `m_eff / dt_eff`)
+  with tangential displacement history `delta_t` projected onto the
+  contact plane and Coulomb cone `|ft| <= mu * fn` for both particle-
+  particle and particle-wall (`is_wall`) contacts.  Uses a persistent
+  CSR Verlet neighbor list (`DemNbPair`, rebuilt when any grain moves
+  `> skin/2`) for local pairs and MPI `Allgather`+`Alltoallv` halo
+  ghosts + `ContactHistoryUpdate` sync for cross-rank contacts.
+- HDF5 + XDMF point-particle dump (`dump_h5`): gathers active grains
+  onto rank 0 sorted by `id` and writes `<h5_prefix>_<step:06d>.{h5,xdmf}`
+  with 12 datasets (`id`, `type`, `coords`, `velocity`, `omega`,
+  `dem_force`, `dem_torque`, `diameter`, `mass`, `temperature`,
+  `rho_material`, `cp`) matching SPARTA `dump point_particle_hdf5`.
 
 ## Isothermal bath (thermostat:)
 

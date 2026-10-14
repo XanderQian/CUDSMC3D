@@ -435,6 +435,25 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             P.max_pp     = get<Index>(ppn, "max_pp", 65536);
             P.traj       = get<std::string>(ppn, "traj", "");
             P.traj_every = get<int>(ppn, "traj_every", 0);
+            P.h5_prefix  = get<std::string>(ppn, "h5_prefix", "");
+            P.h5_every   = get<int>(ppn, "h5_every", 0);
+            P.temperature = get<bool>(ppn, "temperature", false);
+            if (const auto ht = ppn["heat"]) {
+                const std::string hm = ht.as<std::string>();
+                if (hm == "gss")        { P.heat = 1; P.temperature = true; }
+                else if (hm == "table") { P.heat = 0; P.temperature = true; }
+                else if (hm == "off")   { P.temperature = false; }
+                else return std::unexpected(
+                    "point_particles.heat must be gss|table|off");
+            }
+            P.heat_table = get<std::string>(ppn, "heat_table", "");
+            P.dem        = get<bool>(ppn, "dem", false);
+            P.kn         = get<double>(ppn, "kn", 0.0);
+            P.kt         = get<double>(ppn, "kt", 0.0);
+            P.gn         = get<double>(ppn, "gn", 0.0);
+            P.gt         = get<double>(ppn, "gt", 0.0);
+            P.mu         = get<double>(ppn, "mu", 0.0);
+            if (P.kn > 0.0) P.dem = true;
             if (const auto dr = ppn["drag"]) {
                 const std::string dm = dr.as<std::string>();
                 if (dm == "singh")      P.drag = 1;
@@ -459,6 +478,15 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             if (P.drag == 0 && P.drag_table.empty())
                 return std::unexpected(
                     "point_particles: drag table needs 'drag_table'");
+            if (P.temperature && P.heat == 0 && P.heat_table.empty())
+                return std::unexpected(
+                    "point_particles: heat table needs 'heat_table'");
+            if (P.dem && P.kn <= 0.0)
+                return std::unexpected(
+                    "point_particles: dem requires kn > 0");
+            if (P.kt < 0.0 || P.gn < 0.0 || P.gt < 0.0 || P.mu < 0.0)
+                return std::unexpected(
+                    "point_particles: kt/gn/gt/mu must be >= 0");
             if (P.sigma <= 0 || P.sigma > 1)
                 return std::unexpected(
                     "point_particles.sigma must be in (0,1]");

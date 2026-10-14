@@ -955,6 +955,7 @@ __global__ void k_pp_cellstate(const Particle* p, const Index* cell_off,
         double ntot = 0;
         for (int k = 0; k < nsp_g; ++k) {
             nrho[k] = nsp[k] * fn / vol;
+            s.nrho[k] = nrho[k];
             ntot += nrho[k];
         }
         double wmix = 0, cpmix = 0;
@@ -987,7 +988,7 @@ __global__ void k_pp_cellstate(const Particle* p, const Index* cell_off,
             mu    += y[k] * muk[k] / phik;
             kappa += y[k] * kk[k]  / akk;
         }
-        s.mu = mu; s.wmix = wmix; s.cpmix = cpmix;
+        s.mu = mu; s.kappa = kappa; s.wmix = wmix; s.cpmix = cpmix;
         s.rsp = kBoltzmann / s.mmean;
         const double cv = cpmix - s.rsp;
         s.gamma_mix = (cv > 0) ? cpmix / cv : 5.0/3.0;

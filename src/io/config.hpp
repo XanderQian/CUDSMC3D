@@ -58,6 +58,15 @@ struct Config {
         bool        feedback  = true;  ///< two-way momentum/energy dump
         int         drag      = 1;     ///< 1 = Singh analytic, 0 = Cd table
         std::string drag_table;
+        bool        temperature = false; ///< evolve particle T via Q_conv
+        int         heat      = 1;     ///< 1 = GSS analytic, 0 = St table
+        std::string heat_table;
+        bool        dem       = false; ///< DEM soft-sphere contacts
+        double      kn        = 0.0;   ///< normal stiffness [N/m]
+        double      kt        = 0.0;   ///< tangential stiffness [N/m]
+        double      gn        = 0.0;   ///< normal damping [kg/s]
+        double      gt        = 0.0;   ///< tangential damping [kg/s]
+        double      mu        = 0.0;   ///< Coulomb friction coeff
         double      fnum_s    = 1.0;   ///< real grains per point particle
         double      gravity[3]{};
         int         smooth    = 1;     ///< EMA smoothing window
@@ -67,6 +76,8 @@ struct Config {
         Index       max_pp    = 65536; ///< staging capacity per rank
         std::string traj;              ///< CSV trajectory dump path
         int         traj_every = 0;    ///< dump cadence [steps], 0 = off
+        std::string h5_prefix;         ///< HDF5+XDMF dump prefix (empty=off)
+        int         h5_every  = 0;     ///< HDF5 dump cadence [steps], 0=off
     } pp{};
 
     /// Isothermal bath for driven/forced runs: every `every` steps the

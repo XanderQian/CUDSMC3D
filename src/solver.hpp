@@ -92,12 +92,19 @@ public:
             pc.file = cfg_.pp.file; pc.every = cfg_.pp.every;
             pc.feedback = cfg_.pp.feedback; pc.drag = cfg_.pp.drag;
             pc.drag_table = cfg_.pp.drag_table;
+            pc.temperature = cfg_.pp.temperature;
+            pc.heat = cfg_.pp.heat; pc.heat_table = cfg_.pp.heat_table;
+            pc.dem = cfg_.pp.dem;
+            pc.kn = cfg_.pp.kn; pc.kt = cfg_.pp.kt;
+            pc.gn = cfg_.pp.gn; pc.gt = cfg_.pp.gt; pc.mu = cfg_.pp.mu;
             pc.fnum_s = cfg_.pp.fnum_s;
             for (int i = 0; i < 3; ++i) pc.gravity[i] = cfg_.pp.gravity[i];
             pc.smooth = cfg_.pp.smooth; pc.sigma = cfg_.pp.sigma;
             pc.surf = cfg_.pp.surf; pc.surf_e = cfg_.pp.surf_e;
             pc.max_pp = cfg_.pp.max_pp; pc.traj = cfg_.pp.traj;
             pc.traj_every = cfg_.pp.traj_every;
+            pc.h5_prefix = cfg_.pp.h5_prefix;
+            pc.h5_every  = cfg_.pp.h5_every;
             ppsys_.init(pc, g_, dims, kinds_, cart_, surf_, cfg_.stl,
                         cfg_.gas);
             if (mpi_.is_root() && !pc.traj.empty()) {
@@ -107,9 +114,11 @@ public:
             if (mpi_.is_root())
                 std::fprintf(stderr,
                     "[dsmc] point-particle coupling on: %lld particles, "
-                    "every=%d drag=%s feedback=%d\n",
+                    "every=%d drag=%s heat=%s dem=%d feedback=%d\n",
                     static_cast<long long>(ppsys_.nactive), pc.every,
-                    pc.drag == 1 ? "singh" : "table", pc.feedback);
+                    pc.drag == 1 ? "singh" : "table",
+                    !pc.temperature ? "off" : (pc.heat == 1 ? "gss" : "table"),
+                    pc.dem ? 1 : 0, pc.feedback);
         }
         if (cfg_.th.on && mpi_.is_root()) {
             if (cfg_.th.type == 1)
@@ -190,6 +199,9 @@ public:
             if (ppsys_.cfg.traj_every > 0 &&
                 step_ % cfg_.pp.traj_every == 0)
                 ppsys_.dump_traj(pp_traj_, step_, step_ * cfg_.dt);
+            if (ppsys_.cfg.h5_every > 0 && !ppsys_.cfg.h5_prefix.empty() &&
+                step_ % cfg_.pp.h5_every == 0)
+                ppsys_.dump_h5(cfg_.pp.h5_prefix, step_, step_ * cfg_.dt);
             advance_bodies();
             // cut-cell volumes follow any body that actually moved
             for (std::uint8_t b = 0; b < surf_.n; ++b)

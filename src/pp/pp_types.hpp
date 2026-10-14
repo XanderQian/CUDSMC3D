@@ -19,11 +19,14 @@ struct PointParticle {
     double x[3]{};
     double v[3]{};
     double omega[3]{};
-    double radius = 0.0;          ///< [m]
-    double mass   = 0.0;          ///< real kg of ONE grain
-    double moment = 0.0;          ///< moment of inertia
-    double temp   = 0.0;          ///< grain temperature [K]
-    double cp     = 0.0;          ///< specific heat [J/(kg K)]
+    double demf[3]{};             ///< DEM contact force [N]
+    double demtorque[3]{};        ///< DEM contact torque [N m]
+    double radius  = 0.0;         ///< [m]
+    double mass    = 0.0;         ///< real kg of ONE grain
+    double moment  = 0.0;         ///< moment of inertia [kg m^2]
+    double temp    = 0.0;         ///< grain temperature [K]
+    double rho_mat = 0.0;         ///< material density [kg/m^3]
+    double cp      = 0.0;         ///< specific heat [J/(kg K)]
 };
 
 /// Per-cell sampled gas state (real units), written by k_pp_cellstate,
@@ -39,8 +42,9 @@ struct CellState {
     double real_mass = 0;         ///< real gas mass in cell [kg]
     double frac_th = 0, frac_rot = 0;   ///< equipartition splits
     // transport properties (VSS, Wilke mixture rules):
-    double mu = 0, lambda = 0, gamma_mix = 0, rsp = 0, cpmix = 0,
+    double mu = 0, kappa = 0, lambda = 0, gamma_mix = 0, rsp = 0, cpmix = 0,
            prandtl = 0, wmix = 0;
+    double nrho[8]{};             ///< per-species number density [1/m^3]
 };
 
 /// Feedback ledger entry — one per touched cell (host merges duplicate
