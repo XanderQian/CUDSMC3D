@@ -1,0 +1,60 @@
+# Shock-dispersed point-particle cloud — 2048x512 channel, Ma=3.0 N2,
+# ppc=50, 4 ranks x 4 GPUs.
+#
+# 10,000 UNRESOLVED grains (pp model: analytic Singh drag + two-way
+# momentum/energy feedback, mean-field cell source): disc cloud
+# r=15 mm at (80, 25.6) mm, d=2 um rho=2500 -> dust/gas mass ~17%
+# global, ~2.4x local in the cloud: visible feedback, still dilute.
+#
+#   mpirun -n 4 --mca opal_cuda_support 1 ./build/dsmc \
+#       examples/shock_dust10k_2048x512.yaml
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.2048, 0.0512, 0.0001]
+  cells: [2048, 512, 1]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.2940e+22
+  v0: [1059.2, 0.0, 0.0]
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [1059.2, 0.0, 0.0], n_in: 1.2940e+22}
+  x+: {type: outlet}
+  y-: {type: wall_diffuse, T: 300.0, alpha: 1.0}
+  y+: {type: wall_diffuse, T: 300.0, alpha: 1.0}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+# dust slab rides the same non-uniform cuts as the gas grid
+# (pp::Sys::update_partition is wired into balance_tick).
+balance: {every: 500, thresh: 1.10, grow: 1.5, leaf_w: 4.0}
+
+run:
+  dt: 1.0e-8
+  steps: 30000
+  ppc: 50
+  sample_every: 10
+  diag_every: 500
+  output_every: 2500
+  seed: 20261016
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/dust10k_fb50_2048x512
+
+point_particles:
+  file: examples/dust10k.txt
+  every: 5
+  feedback: true
+  drag: singh
+  fnum_s: 50.0
+  smooth: 4
+  sigma: 0.7
+  surf: false
+  max_pp: 12000
+  h5_prefix: output/dust10k_fb50_pp
+  h5_every: 2500
+  traj: output/dust10k_fb50_traj.csv
+  traj_every: 1000
