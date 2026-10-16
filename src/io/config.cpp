@@ -554,6 +554,22 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             F.amax   = get<double>(fn, "amax", 0.0);
             F.every  = get<int>(fn, "every", 1);
             F.seed   = get<std::uint64_t>(fn, "seed", 0);
+            F.ramp   = get<int>(fn, "ramp", 0);
+            F.stripes= get<int>(fn, "stripes", 0);
+            if (const auto w = fn["window"]) {
+                if (!w.IsSequence() || w.size() != 2)
+                    return std::unexpected(
+                        "forcing.window must be [t0,t1]");
+                F.t0 = w[0].as<long>();
+                F.t1 = w[1].as<long>();
+            }
+            if (F.t1 >= 0 && F.t1 <= F.t0)
+                return std::unexpected(
+                    "forcing.window needs t1 > t0 (or t1 = -1)");
+            if (F.ramp < 0)
+                return std::unexpected("forcing.ramp must be >=0");
+            if (F.stripes < 0)
+                return std::unexpected("forcing.stripes must be >=0");
             if (F.kmin <= 0 || F.kmax <= F.kmin)
                 return std::unexpected(
                     "forcing: needs 0 < kmin < kmax");

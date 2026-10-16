@@ -115,6 +115,19 @@ struct Config {
         double amax   = 0.0;   ///< optional |A| cap [m/s^2], 0 = off
         int    every  = 1;     ///< kick cadence [steps]
         std::uint64_t seed = 0;///< wave-table seed (0 -> run.seed)
+        // Tripping schedule: kick only for step in [t0,t1) with linear
+        // `ramp`-step edges on both ends (t1 < 0 -> open-ended, ramp 0
+        // -> sharp switch).  Outside the window force_step() is a no-op
+        // and the amplitude resets — the turbulence must self-sustain.
+        long   t0     = 0;     ///< window start step
+        long   t1     = -1;    ///< window end step (-1 = open-ended)
+        long   ramp   = 0;     ///< ramp-in/out length [steps]
+        // Streak-mode tripping (Schoppa & Hussain style): append one
+        // deterministic mode k=(0,0,stripes*2pi/Lz), e=(1,0,0) — a
+        // spanwise-alternating streamwise force, div-free by
+        // construction, that manufactures high/low-speed streaks
+        // directly.  stripes = number of stripe periods across Lz.
+        int    stripes= 0;     ///< streak mode spanwise wavenumber (0=off)
     } fc{};
 
     /// Uniform constant body force on the gas (pressure-gradient drive

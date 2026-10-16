@@ -327,9 +327,24 @@ mismatched tags (test_exchange_mpi.cpp already does this).
 - Pair with `thermostat:` — forcing without a bath warns at start-up
   (T drifts, no stationary state).  At stationarity:
   P_in = eps*M = |P_th| = dissipation.
+- Tripping schedule: `window: [t0,t1]` gates the kick by step index
+  (`t1=-1` open-ended), `ramp` [steps] puts a linear edge on both
+  window ends (fc::envelope, pure function of step).  Outside the
+  window force_step() is a full no-op AND the lagged amplitude
+  resets to 0 — the field cannot linger past t1, which is exactly
+  what a tripping experiment needs (trip on -> withdraw -> check
+  self-sustainment).  eps is scaled by the envelope inside solve_A.
+- Streak-mode tripping: `stripes: n` appends ONE deterministic mode
+  k=(0,0,n*2pi/Lz), e=(1,0,0), phi=0 AFTER the nmodes cap — a
+  Schoppa-Hussain spanwise force that manufactures high/low-speed
+  streaks directly (div-free since dFx/dx=0, zero spanwise-mean
+  momentum, orthogonal to the body_force drive).  The wave table
+  uses GLOBAL bounds (glo/ghi) — a load-balanced non-uniform cut
+  must not change it.
 - YAML `forcing:` {nmodes, kmin, kmax (units of k0=2*pi/L_min),
   chi in [0,1], eps [m^2/s^3 per unit mass], tau [s] (0=static),
-  amax [m/s^2] (0=off), every, seed}.  Smoke:
+  amax [m/s^2] (0=off), every, seed, window: [t0,t1], ramp,
+  stripes}.  Smoke:
   examples/hit_forced.yaml (HIT from rest, solenoidal shell).
 
 ## GPU-native octree/quadtree AMR (amr:, src/mesh/octree_grid.hpp)

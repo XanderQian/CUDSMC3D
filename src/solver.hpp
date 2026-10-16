@@ -77,7 +77,8 @@ public:
             const std::uint64_t fs =
                 cfg_.fc.seed ? cfg_.fc.seed : cfg_.seed;
             fc_modes_ = fc::build_modes(g_, cfg_.fc.kmin, cfg_.fc.kmax,
-                                        cfg_.fc.chi, cfg_.fc.nmodes, fs);
+                                        cfg_.fc.chi, cfg_.fc.nmodes, fs,
+                                        cfg_.fc.stripes);
             fc_rng_.seed(fs + 0x9e3779b9ULL);
             if (fc_modes_.empty())
                 throw std::runtime_error(
@@ -849,6 +850,11 @@ private:
     /// rather than exactly per step (the variance is O(dt)).
     void force_step() {
         using Ops = DeviceOps<Coll>;
+        // tripping schedule: outside [t0,t1) nothing happens and the
+        // lagged amplitude resets so the field cannot linger
+        const double env = fc::envelope(step_, cfg_.fc.t0, cfg_.fc.t1,
+                                        cfg_.fc.ramp);
+        if (env <= 0.0) { fc_A_ = 0.0; return; }
         const double dt_eff = cfg_.fc.every * cfg_.dt;
         fc::ou_advance(fc_modes_, dt_eff, cfg_.fc.tau, fc_rng_);
         cudaMemcpyAsync(sc_.fc_modes, fc_modes_.data(),
@@ -870,9 +876,10 @@ private:
                     + 0.5 * fc_A_ * fc_A_ * dt_eff * dt_eff * g[2]) * fn_;
         fc_Q_ = g[1];
         fc_A_ = cfg_.fc.amax > 0
-            ? std::min(fc::solve_A(g[1], g[2], g[0], cfg_.fc.eps, dt_eff),
+            ? std::min(fc::solve_A(g[1], g[2], g[0],
+                                   cfg_.fc.eps * env, dt_eff),
                        cfg_.fc.amax)
-            : fc::solve_A(g[1], g[2], g[0], cfg_.fc.eps, dt_eff);
+            : fc::solve_A(g[1], g[2], g[0], cfg_.fc.eps * env, dt_eff);
     }
 
     void migrate() {

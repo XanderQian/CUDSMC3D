@@ -364,3 +364,41 @@ balance: {every: 500, thresh: 1.3, grow: 1.5, leaf_w: 4.0}
         std::string(kBase) + "balance: {every: 10, leaf_w: -1}\n"))
         .has_value());
 }
+
+TEST_CASE("config: forcing window/ramp/stripes parse + validate", "[config]") {
+    const std::string y = std::string(kBase) + R"yaml(
+forcing: {nmodes: 8, kmin: 1.0, kmax: 2.0, chi: 0.0, eps: 1.0e8,
+          every: 1, window: [0, 30000], ramp: 1000, stripes: 4}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE(r.has_value());
+    REQUIRE(r->fc.on);
+    CHECK(r->fc.t0 == 0);
+    CHECK(r->fc.t1 == 30000);
+    CHECK(r->fc.ramp == 1000);
+    CHECK(r->fc.stripes == 4);
+
+    // defaults: no window -> always on after t0
+    const std::string y0 = std::string(kBase) +
+        "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8}\n";
+    auto r0 = Config::load(write_tmp(y0));
+    REQUIRE(r0.has_value());
+    CHECK(r0->fc.t0 == 0);
+    CHECK(r0->fc.t1 == -1);
+    CHECK(r0->fc.ramp == 0);
+    CHECK(r0->fc.stripes == 0);
+
+    // t1 <= t0, malformed window, negative ramp/stripes all rejected
+    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+        "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
+        "window: [30000, 0]}\n")).has_value());
+    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+        "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
+        "window: [5]}\n")).has_value());
+    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+        "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
+        "ramp: -1}\n")).has_value());
+    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+        "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
+        "stripes: -1}\n")).has_value());
+}

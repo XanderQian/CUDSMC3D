@@ -63,12 +63,15 @@ inline double solve_A(double Q, double R, double M, double eps,
 /// Enumerate commensurate wave vectors in the shell kmin..kmax
 /// (multiples of 2 pi / L_min) and assign polarisation + phase.
 /// Deterministic given `seed` — call on every rank with the same seed
-/// so the force field is domain-global.
+/// so the force field is domain-global.  Uses the GLOBAL bounds:
+/// the local partition (esp. a load-balanced non-uniform cut) must
+/// never change the wave table.
 inline std::vector<Mode> build_modes(const Grid& g, double kmin,
                                      double kmax, double chi,
-                                     int nmodes, std::uint64_t seed) {
-    const double L[3] = {g.hi[0] - g.lo[0], g.hi[1] - g.lo[1],
-                         g.hi[2] - g.lo[2]};
+                                     int nmodes, std::uint64_t seed,
+                                     int stripes = 0) {
+    const double L[3] = {g.ghi[0] - g.glo[0], g.ghi[1] - g.glo[1],
+                         g.ghi[2] - g.glo[2]};
     const double Lref = std::min({L[0], L[1], L[2]});
     const double klo = kmin * 2.0 * M_PI / Lref;
     const double khi = kmax * 2.0 * M_PI / Lref;
@@ -126,7 +129,32 @@ inline std::vector<Mode> build_modes(const Grid& g, double kmin,
         }
         m.phi = static_cast<float>(uphi(rng));
     }
+    // deterministic streak mode appended LAST so the nmodes cap and the
+    // polarisation loop never drop or overwrite it
+    if (stripes > 0) {
+        Mode s{};
+        s.k[2] = static_cast<float>(stripes * 2.0 * M_PI / L[2]);
+        s.e[0] = 1.0f;
+        s.phi  = 0.0f;
+        cand.push_back(s);
+    }
     return cand;
+}
+
+/// Tripping envelope: 0 outside [t0, t1), linear `ramp`-step edges at
+/// both ends, 1 inside.  t1 < 0 = open-ended; ramp <= 0 = sharp
+/// on/off.  Pure function of the step index — identical on every rank.
+inline double envelope(long t, long t0, long t1, long ramp) {
+    if (t < t0 || (t1 >= 0 && t >= t1)) return 0.0;
+    double s = 1.0;
+    if (ramp > 0) {
+        s = std::min(s, (t - t0 + 1.0) / static_cast<double>(ramp));
+        if (t1 >= 0)
+            s = std::min(s, static_cast<double>(t1 - t) /
+                            static_cast<double>(ramp));
+        s = std::clamp(s, 0.0, 1.0);
+    }
+    return s;
 }
 
 /// Wiener diffusion of phases.  The mode correlation then decays as
