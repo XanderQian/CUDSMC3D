@@ -621,6 +621,31 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
                 }
             }
         }
+
+        // ---- dynamic MPI load balancing -----------------------------------
+        // balance:
+        //   every: 500          # repartition cadence [steps]
+        //   thresh: 1.25        # trigger when rank w_max/w_mean > thresh
+        //   grow: 1.5           # per-axis block growth cap (buffer sizing)
+        //   leaf_w: 4.0         # per-cell overhead weight [particle units]
+        if (const auto bn = root["balance"]) {
+            if (!bn.IsMap())
+                return std::unexpected("balance: expected a map");
+            auto& B = c.bal;
+            B.on     = true;
+            B.every  = get<int>(bn, "every", 0);
+            B.thresh = get<double>(bn, "thresh", 1.25);
+            B.grow   = get<double>(bn, "grow", 1.5);
+            B.leaf_w = get<double>(bn, "leaf_w", 4.0);
+            if (B.every <= 0)
+                return std::unexpected("balance.every must be >0");
+            if (B.thresh < 1.0)
+                return std::unexpected("balance.thresh must be >=1");
+            if (B.grow < 1.0)
+                return std::unexpected("balance.grow must be >=1");
+            if (B.leaf_w < 0.0)
+                return std::unexpected("balance.leaf_w must be >=0");
+        }
     } catch (const std::exception& e) {
         return std::unexpected(std::string("config: ") + e.what());
     }

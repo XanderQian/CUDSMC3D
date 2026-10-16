@@ -132,6 +132,22 @@ struct Config {
         std::array<AmrBox, kMaxAmrBoxes> boxes{};
     } amr{};
 
+    /// Dynamic MPI load balancing via non-uniform Cartesian product cuts
+    /// (see parallel/balance.hpp).  Every `every` steps the per-axis cell
+    /// boundaries are re-partitioned by a particle-count+leaf weight field;
+    /// the product topology is preserved so each face keeps exactly one
+    /// neighbour and the whole migration machinery is reused as-is.
+    /// Repartition resets the sampling accumulators (sigcrmax re-adapts
+    /// within a few collide steps, bounded by the 4N cap) and re-seeds AMR
+    /// refinement from the root grid.
+    struct BalCfg {
+        bool   on      = false;
+        int    every   = 0;     ///< repartition cadence [steps]
+        double thresh  = 1.25;  ///< trigger only when w_max/w_mean > thresh
+        double grow    = 1.5;   ///< per-axis block growth cap (buffer sizing)
+        double leaf_w  = 4.0;   ///< per-cell overhead weight [particle units]
+    } bal{};
+
     static std::expected<Config, std::string> load(const std::string& path);
 };
 

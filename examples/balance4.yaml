@@ -1,0 +1,52 @@
+# Phase-A load-balance smoke: a fat ellipsoid sits mostly inside the
+# middle rank's slab while a Ma~5 inlet front sweeps the channel — both
+# create a persistent particle-count imbalance that the non-uniform
+# product-cut repartitioner must absorb.  Run with 3 ranks:
+#   mpirun -n 3 --mca opal_cuda_support 1 ./build/dsmc examples/balance4.yaml --exchange mpi
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.60, 0.20, 0.20]      # 60 x 20 x 20 cm channel
+  cells: [96, 24, 24]
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.0e19
+  v0: [0.0, 0.0, 0.0]
+
+# fat ellipsoid centred inside the middle rank's uniform slab
+# [0.20,0.40]: ~45% of that slab's cell volume is body -> the rank
+# carries ~55% of the mean particle weight before the balancer widens it.
+surfaces:
+  - {type: ellipsoid, center: [0.30, 0.10, 0.10],
+     axes: [0.09, 0.06, 0.06], T: 300.0}
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [1500.0, 0.0, 0.0], n_in: 3.0e20}
+  x+: {type: outlet}
+  y-: {type: wall_specular}
+  y+: {type: wall_specular}
+  z-: {type: wall_specular}
+  z+: {type: wall_specular}
+
+# non-uniform Cartesian product cuts (Phase A):
+#   the tick is evaluated at output steps at/after the nominal `every`
+#   cadence (so a repartition never truncates a sampling window); it
+#   repartitions when the per-rank weight imbalance w_max/w_mean exceeds
+#   `thresh`; each slab may grow at most `grow` x its initial width
+#   (buffer sizing); `leaf_w` adds a per-active-cell overhead weight in
+#   particle units (AMR accounting).
+balance: {every: 100, thresh: 1.10, grow: 1.6, leaf_w: 1.0}
+
+run:
+  steps: 600
+  dt: 2.0e-8
+  ppc: 12
+  sample_every: 10
+  diag_every: 100
+  output_every: 100
+  seed: 20261012
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/balance4

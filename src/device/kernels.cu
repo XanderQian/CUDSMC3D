@@ -720,6 +720,23 @@ __global__ void k_hist(const Index* cell_id_sorted, Index n, Index* cnt) {
     atomicAdd(&cnt[cell_id_sorted[i]], 1);
 }
 
+/// Per-axis slab weights for the load balancer: one thread per active cell
+/// (AMR leaf or root cell) adds (cell_cnt[c] + extra) into the GLOBAL
+/// column sums wx[i0+cx], wy[i0+cy], wz[i0+cz].  Runs once per balance
+/// tick — per-cell (not per-particle) atomics, bounded by n_active.
+__global__ void k_axis_weights(const Index* cell_cnt, const AmrLeaf* leaves,
+                               Index n_active, bool amr, float extra,
+                               Grid g, double* wx, double* wy, double* wz) {
+    const Index c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_active) return;
+    const Index rc = amr ? leaves[c].root_cell : c;
+    Index cc[3]; g.cell_coords(rc, cc);
+    const double w = static_cast<double>(cell_cnt[c]) + extra;
+    atomicAdd(wx + g.i0[0] + cc[0], w);
+    atomicAdd(wy + g.i0[1] + cc[1], w);
+    atomicAdd(wz + g.i0[2] + cc[2], w);
+}
+
 // ------------------------------------------------------------ collide ------
 
 struct KeepAlive {
@@ -2416,6 +2433,16 @@ void DeviceOps<Coll>::amr_macro_to_root(DeviceScratch& sc, Real* fields,
         static_cast<float>(gas.mass_avg),
         static_cast<float>(gas.zeta_rot_avg),
         static_cast<float>(gas.zeta_vib_avg), nsamp, root_ff);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::axis_weights(const DeviceScratch& sc, const Grid& g,
+                                   float extra, double* wx, double* wy,
+                                   double* wz, cudaStream_t s) {
+    const bool  amr = sc.amr_n_leaves > 0;
+    const Index nc  = amr ? sc.amr_n_leaves : g.n_cells;
+    k_axis_weights<<<blocks(nc), 256, 0, s>>>(
+        sc.cell_cnt, sc.amr_leaves, nc, amr, extra, g, wx, wy, wz);
 }
 
 // ------------------------------------------------ explicit instantiation ---

@@ -132,6 +132,10 @@ public:
     double  glo[3]{}, ghi[3]{}, dx[3]{};
     Index   nglob[3]{}, nloc[3]{}, i0[3]{};
     int     dims[3]{};
+    /// Per-axis global cell boundaries (uniform until a load-balance
+    /// repartition moves them); cuts_[d][c] = first global cell index of
+    /// the rank at Cartesian coordinate c along axis d, size dims[d]+1.
+    std::array<std::vector<Index>,3> cuts_{};
     std::array<BCKind,6> bc{};
     MPI_Comm cart = MPI_COMM_WORLD;
     int     rank = 0, nranks = 1;
@@ -144,6 +148,40 @@ public:
     double  cum_imp[3]{};             ///< applied interphase impulse [N s]
     double  cum_heat = 0.0;           ///< applied thermal/rot transfer [J]
     Index   nactive = 0;
+
+    /// Re-seat the decomposition after a dynamic load-balance repartition:
+    /// replaces the cut tables + local extents, clears the cell-indexed
+    /// caches (sizes change with n_local), and re-maps owned particles'
+    /// icell.  Particles now outside the block get icell = -1 — they are
+    /// skipped by needed_cells()/couple() until migrate() re-homes them.
+    void update_partition(const Grid& g,
+                          const std::array<std::vector<Index>,3>& cuts) {
+        for (int d = 0; d < 3; ++d) {
+            i0[d]   = g.i0[d];
+            nloc[d] = g.n_local[d];
+            cuts_[d] = cuts[d];
+        }
+        n_cells_local_ = nloc[0] * nloc[1] * nloc[2];
+        cell_slot_.assign(static_cast<std::size_t>(n_cells_local_), -1);
+        dep_slot_.assign(static_cast<std::size_t>(n_cells_local_), -1);
+        cell_seen_.assign(static_cast<std::size_t>(n_cells_local_), 0);
+        touched_cells_.clear();
+        if (cfg.smooth > 1) {
+            ema_vec_.assign(static_cast<std::size_t>(n_cells_local_),
+                            CellState{});
+            ema_seeded_.assign(static_cast<std::size_t>(n_cells_local_), 0);
+        }
+        dem_nb_valid_ = false;
+        for (auto& p : pts) {
+            if (!p.active) continue;
+            Index gix[3]; cell_triple(p.x, gix);
+            if (owner_of(gix) != rank) { p.icell = -1; continue; }
+            Index lc[3];
+            for (int d = 0; d < 3; ++d) lc[d] = gix[d] - i0[d];
+            p.icell = static_cast<int>(
+                lc[0] + nloc[0] * (lc[1] + nloc[1] * lc[2]));
+        }
+    }
 
 private:
     Table1D drag_tbl_;
@@ -247,15 +285,27 @@ private:
     }
 
     /// Owner rank of the global cell triple (block decomposition).
+    /// Uses the per-axis cut tables — identical results on every rank
+    /// since the tables are computed deterministically from Allreduce'd
+    /// weights.
     int owner_of(const Index gix[3]) const {
         int cd[3];
         for (int d = 0; d < 3; ++d) {
-            const Index base = nglob[d] / dims[d];
-            const Index rem  = nglob[d] % dims[d];
-            const Index thr  = rem * (base + 1);
-            cd[d] = (gix[d] < thr) ? static_cast<int>(gix[d] / (base + 1))
-                                   : static_cast<int>(rem + (gix[d] - thr)
-                                                            / base);
+            const auto& ct = cuts_[d];
+            if (ct.size() < 2) {           // tables not seeded yet: uniform
+                const Index base = nglob[d] / dims[d];
+                const Index rem  = nglob[d] % dims[d];
+                const Index thr  = rem * (base + 1);
+                cd[d] = (gix[d] < thr)
+                    ? static_cast<int>(gix[d] / (base + 1))
+                    : static_cast<int>(rem + (gix[d] - thr) / base);
+                continue;
+            }
+            // c with ct[c] <= gix < ct[c+1]
+            const auto it = std::upper_bound(ct.begin() + 1, ct.end(),
+                                             gix[d]);
+            cd[d] = static_cast<int>(it - ct.begin()) - 1;
+            cd[d] = std::clamp(cd[d], 0, dims[d] - 1);
         }
         int r = 0;
         MPI_Cart_rank(cart, cd, &r);
@@ -1012,6 +1062,13 @@ public:
             glo[d] = g.glo[d]; ghi[d] = g.ghi[d]; dx[d] = g.dx[d];
             nglob[d] = g.n_global[d]; nloc[d] = g.n_local[d];
             i0[d] = g.i0[d]; dims[d] = dm[d];
+            // uniform start-up partition (replaced by update_partition on
+            // a load-balance repartition)
+            const Index base = nglob[d] / dims[d];
+            const Index rem  = nglob[d] % dims[d];
+            cuts_[d].resize(static_cast<std::size_t>(dims[d]) + 1);
+            for (int c = 0; c <= dims[d]; ++c)
+                cuts_[d][c] = c * base + std::min<Index>(c, rem);
         }
         n_cells_local_ = nloc[0] * nloc[1] * nloc[2];
         cell_slot_.assign(static_cast<std::size_t>(n_cells_local_), -1);

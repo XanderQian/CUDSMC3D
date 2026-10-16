@@ -41,6 +41,7 @@
 #include "device/device_ops.cuh"
 #include "parallel/mpi_env.hpp"
 #include "parallel/exchange.hpp"
+#include "parallel/balance.hpp"
 #include "io/config.hpp"
 #include "io/hdf5_writer.hpp"
 #include "pp/point_particle.hpp"
@@ -71,6 +72,7 @@ public:
         : cfg_(cfg), mpi_(mpi), cart_(cart), ex_(exch), s_(stream) {
         surf_ = cfg.surf;
         build_grid(dims, coords);
+        bal_next_ = cfg_.bal.every > 0 ? cfg_.bal.every : 1 << 30;
         if (cfg_.fc.on) {
             const std::uint64_t fs =
                 cfg_.fc.seed ? cfg_.fc.seed : cfg_.seed;
@@ -244,6 +246,12 @@ public:
             lap(5);
             if (step_ % c.diag_every == 0)    diagnostics();
             if (step_ % c.output_every == 0)  write_output();
+            // repartition at output steps only: the sampling window just
+            // closed (accum reset inside write_output), so the state
+            // restart below never truncates a frame's statistics
+            if (cfg_.bal.on && mpi_.size() > 1 && step_ >= bal_next_ &&
+                step_ % c.output_every == 0)
+                balance_tick();
             if (ppsys_.cfg.traj_every > 0 &&
                 step_ % cfg_.pp.traj_every == 0) {
                 sync_pp_to_host();
@@ -310,24 +318,63 @@ private:
         }
     }
 
+    /// Refresh g_.i0 / n_local / lo / hi / n_cells and the HDF5 slab
+    /// descriptors from the current per-axis cut tables.  Shared by
+    /// build_grid() (uniform cuts) and balance_tick() (moved cuts).
+    void apply_bounds() {
+        const auto& c = cfg_;
+        for (std::size_t d = 0; d < 3; ++d) {
+            g_.i0[d]      = cuts_[d][static_cast<std::size_t>(coords_[d])];
+            g_.n_local[d] = cuts_[d][static_cast<std::size_t>(coords_[d]) + 1]
+                            - g_.i0[d];
+            g_.lo[d] = c.lo[d] + g_.i0[d] * g_.dx[d];
+            g_.hi[d] = g_.lo[d] + g_.n_local[d] * g_.dx[d];
+        }
+        g_.n_cells = g_.n_local[0] * g_.n_local[1] * g_.n_local[2];
+        for (std::size_t d = 0; d < 3; ++d) {
+            goff_[d]  = g_.i0[d];
+            ldims_[d] = g_.n_local[d];
+        }
+    }
+
     void build_grid(const std::array<int,3>& dims,
                     const std::array<int,3>& coords) {
         const auto& c = cfg_;
+        dims_ = dims; coords_ = coords;
         for (std::size_t d = 0; d < 3; ++d) {
             g_.glo[d] = c.lo[d];  g_.ghi[d] = c.hi[d];
             g_.dx[d]  = (c.hi[d] - c.lo[d]) / c.cells[d];
             g_.inv_dx[d] = 1.0 / g_.dx[d];
-            // block distribution: first rem ranks take one extra cell
+            g_.n_global[d] = c.cells[d];
+            // uniform start-up partition: first rem ranks take one extra
+            // cell — expressed as the initial cut table so load balancing
+            // can move the boundaries later.
             const Index base = c.cells[d] / dims[d];
             const Index rem  = c.cells[d] % dims[d];
-            g_.n_local[d]  = base + (coords[d] < static_cast<Index>(rem) ? 1 : 0);
-            g_.i0[d]       = coords[d] * base +
-                             std::min<Index>(coords[d], rem);
-            g_.n_global[d] = c.cells[d];
-            g_.lo[d] = c.lo[d] + g_.i0[d] * g_.dx[d];
-            g_.hi[d] = g_.lo[d] + g_.n_local[d] * g_.dx[d];
+            cuts_[d].resize(static_cast<std::size_t>(dims[d]) + 1);
+            bal_caps_[d].resize(static_cast<std::size_t>(dims[d]));
+            for (int cidx = 0; cidx <= dims[d]; ++cidx)
+                cuts_[d][cidx] = cidx * base + std::min<Index>(cidx, rem);
+            // Per-slab growth caps for the cell buffers — derived from the
+            // uniform split formula so every rank computes identical caps.
+            // A slab may grow by up to `grow`x its initial width; when the
+            // balancer is off (or the axis undecomposed) the cap is the
+            // current width exactly -> zero memory overhead.
+            for (int cidx = 0; cidx < dims[d]; ++cidx) {
+                const Index iw = cuts_[d][cidx + 1] - cuts_[d][cidx];
+                bal_caps_[d][cidx] = (cfg_.bal.on && dims[d] > 1)
+                    ? std::max(iw, std::min(c.cells[d],
+                         static_cast<Index>(std::ceil(iw * cfg_.bal.grow))))
+                    : iw;
+            }
+            ncap_[d] = bal_caps_[d][static_cast<std::size_t>(coords[d])];
         }
-        g_.n_cells  = g_.n_local[0] * g_.n_local[1] * g_.n_local[2];
+        n_cells_cap_ = ncap_[0] * ncap_[1] * ncap_[2];
+        bal_off_[0] = 0;
+        bal_off_[1] = g_.n_global[0];
+        bal_off_[2] = g_.n_global[0] + g_.n_global[1];
+        bal_w_n_    = bal_off_[2] + g_.n_global[2];
+        apply_bounds();
         g_.cell_vol = g_.dx[0] * g_.dx[1] * g_.dx[2];
 
         // faces: physical vs internal vs periodic-edge
@@ -347,11 +394,8 @@ private:
             }
         }
         // output slab description
-        for (std::size_t d = 0; d < 3; ++d) {
+        for (std::size_t d = 0; d < 3; ++d)
             gdims_[d] = g_.n_global[d];
-            goff_[d]  = g_.i0[d];
-            ldims_[d] = g_.n_local[d];
-        }
         for (std::size_t f = 0; f < 6; ++f) {
             kinds_[f]         = c.bc_kind[f];
             bc_params_.T[f]   = c.bc[f].T;
@@ -367,17 +411,22 @@ private:
         std::size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
 
+        // Root-cell arrays are padded to the largest block this rank may
+        // ever own (n_cells_cap_ = ncap product); with balance off that
+        // equals n_cells exactly — zero memory overhead.
+        const Index root_cap = std::max(n_cells_cap_, g_.n_cells);
         const Index cell_cap = cfg_.amr.on
             ? (cfg_.amr.max_cells > 0
-                   ? std::max(cfg_.amr.max_cells, g_.n_cells)
-                   : std::max<Index>(8 * g_.n_cells, 4096))
-            : g_.n_cells;
+                   ? std::max(cfg_.amr.max_cells, root_cap)
+                   : std::max<Index>(8 * root_cap, 4096))
+            : root_cap;
+        cell_cap_ = cell_cap;
         const Index node_cap = cfg_.amr.on ? (4 * cell_cap) : 0;
 
         std::size_t cell_bytes =
             static_cast<std::size_t>(cell_cap) *
                 (sizeof(CellAccum) + sizeof(Index) * 2 + sizeof(float)) +
-            static_cast<std::size_t>(g_.n_cells) * (sizeof(Real) * kFieldCount);
+            static_cast<std::size_t>(root_cap) * (sizeof(Real) * kFieldCount);
         if (cfg_.amr.on) {
             cell_bytes +=
                 static_cast<std::size_t>(node_cap) *
@@ -387,8 +436,9 @@ private:
                      sizeof(std::int8_t) + 4 * sizeof(Index));
         }
         if (cfg_.pp.on)
-            cell_bytes += g_.n_cells * (2 * sizeof(pp::CellState) +
-                                        5 * sizeof(double)) +
+            cell_bytes += static_cast<std::size_t>(root_cap) *
+                              (2 * sizeof(pp::CellState) +
+                               5 * sizeof(double)) +
                 cfg_.pp.max_pp * (sizeof(pp::CellState) + sizeof(Index) +
                                   sizeof(pp::Deposit) +
                                   sizeof(pp::PointParticle)) +
@@ -399,6 +449,8 @@ private:
         if (cfg_.fc.on)
             cell_bytes += fc_modes_.size() * sizeof(fc::Mode)
                           + 4 * sizeof(double);
+        if (cfg_.bal.on)
+            cell_bytes += static_cast<std::size_t>(bal_w_n_) * sizeof(double);
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
         budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
 
@@ -463,13 +515,13 @@ private:
             sc_.amr_node_off    = arena_->carve<Index>(cell_cap + 1);
         }
         if (cfg_.pp.on) {
-            sc_.pp_cell     = arena_->carve<pp::CellState>(g_.n_cells);
-            sc_.pp_ema      = arena_->carve<pp::CellState>(g_.n_cells);
+            sc_.pp_cell     = arena_->carve<pp::CellState>(root_cap);
+            sc_.pp_ema      = arena_->carve<pp::CellState>(root_cap);
             sc_.pp_gather   = arena_->carve<pp::CellState>(cfg_.pp.max_pp);
             sc_.pp_idx      = arena_->carve<Index>(cfg_.pp.max_pp);
             sc_.pp_dep      = arena_->carve<pp::Deposit>(cfg_.pp.max_pp);
             sc_.pp_pts      = arena_->carve<pp::PointParticle>(cfg_.pp.max_pp);
-            sc_.pp_cell_buf = arena_->carve<double>(5 * g_.n_cells);
+            sc_.pp_cell_buf = arena_->carve<double>(5 * root_cap);
             sc_.pp_diag     = arena_->carve<double>(4);
         }
         if (cfg_.th.on) {
@@ -480,7 +532,9 @@ private:
             sc_.fc_modes = arena_->carve<fc::Mode>(fc_modes_.size());
             sc_.fc_acc   = arena_->carve<double>(4);
         }
-        fields_dev_   = arena_->carve<Real>(kFieldCount * g_.n_cells);
+        if (cfg_.bal.on)
+            sc_.bal_w = arena_->carve<double>(bal_w_n_);
+        fields_dev_   = arena_->carve<Real>(kFieldCount * root_cap);
         sc_.cub_temp_bytes = cub_bytes;
         sc_.cub_temp = arena_->carve_bytes(cub_bytes + 256);
 
@@ -852,6 +906,124 @@ private:
         std::swap(cur_, alt_);
     }
 
+    /// Re-home particles until a full x/y/z pass sends nothing anywhere —
+    /// a repartition can leave a migrant beyond its first-hop neighbour
+    /// when the receiving slab is narrower than the slab it shed (chain
+    /// transfer), so the per-axis exchange repeats to a fixed point.
+    /// Flag bits prevent double-sends; each call compacts in between.
+    void migrate_settled() {
+        bool settled = false;
+        for (int hop = 0; hop < mpi_.size(); ++hop) {
+            const Count before = migrated_;
+            migrate();
+            if (mpi_.allreduce_sum(migrated_ - before) == 0) {
+                settled = true;
+                break;
+            }
+        }
+        // Any stragglers are clamped into the boundary cell next step and
+        // re-attempted by the regular migrate() — warn so a pathological
+        // case stays visible instead of silently polluting one frame.
+        if (!settled && mpi_.is_root())
+            std::fprintf(stderr,
+                "[dsmc] WARNING: balance re-homing did not settle in %d "
+                "hops\n", mpi_.size());
+    }
+
+    /// Dynamic load balancing (Phase A — non-uniform product cuts):
+    ///   1. device per-axis slab weights (this step's cell_cnt histogram
+    ///      + leaf_w per active cell) -> host -> world Allreduce
+    ///      (disjoint union of owned cells, so a plain SUM is exact)
+    ///   2. exact imbalance I = w_max/w_mean over the same weight model
+    ///      (n_ + leaf_w * n_active — no device work needed)
+    ///   3. deterministic greedy cuts per axis, identical on all ranks
+    ///   4. apply: new i0/n_local/bounds -> reset cell-resident state
+    ///      (accum + nsamp restart, sigcrmax transient bounded by the 4N
+    ///      collide clamp; flow_frac/AMR rebuilt) -> pp tables re-seated
+    ///   5. re-home particles through the ordinary migration path
+    /// The product topology is preserved — every face keeps exactly one
+    /// neighbour, so exchange routes and mark/pack kernels are unchanged.
+    void balance_tick() {
+        using Ops = DeviceOps<Coll>;
+        bal_next_ = step_ + cfg_.bal.every;          // schedule next tick
+        const auto t0 = clk::now();
+        const Index nc = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves
+                                              : g_.n_cells;
+        const float extra = static_cast<float>(cfg_.bal.leaf_w);
+
+        cudaMemsetAsync(sc_.bal_w, 0,
+                        bal_w_n_ * sizeof(double), s_);
+        Ops::axis_weights(sc_, g_, extra, sc_.bal_w + bal_off_[0],
+                          sc_.bal_w + bal_off_[1],
+                          sc_.bal_w + bal_off_[2], s_);
+        std::vector<double> w(static_cast<std::size_t>(bal_w_n_));
+        cudaMemcpyAsync(w.data(), sc_.bal_w,
+                        bal_w_n_ * sizeof(double), cudaMemcpyDeviceToHost, s_);
+        cudaStreamSynchronize(s_);
+        MPI_Allreduce(MPI_IN_PLACE, w.data(), bal_w_n_, MPI_DOUBLE, MPI_SUM,
+                      MPI_COMM_WORLD);
+
+        // measured imbalance (same weight model as the axis sums)
+        const double wl = static_cast<double>(n_) + extra * nc;
+        double wmax = wl, wsum = wl;
+        MPI_Allreduce(MPI_IN_PLACE, &wmax, 1, MPI_DOUBLE, MPI_MAX,
+                      MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &wsum, 1, MPI_DOUBLE, MPI_SUM,
+                      MPI_COMM_WORLD);
+        bal_Ilast_ = wmax / (wsum / mpi_.size());
+
+        // new per-axis cuts — identical on every rank (same reduced
+        // weights, same deterministic greedy, same per-slab caps)
+        std::array<std::vector<Index>,3> ncut;
+        bool changed = false;
+        for (std::size_t d = 0; d < 3; ++d) {
+            ncut[d] = partition_axis(w.data() + bal_off_[d], g_.n_global[d],
+                                     bal_caps_[d].data(),
+                                     dims_[d]);
+            if (ncut[d].empty()) return;         // infeasible caps -> keep
+            if (ncut[d] != cuts_[d]) changed = true;
+        }
+        if (bal_Ilast_ <= cfg_.bal.thresh || !changed) return;
+
+        for (std::size_t d = 0; d < 3; ++d) cuts_[d] = std::move(ncut[d]);
+        apply_bounds();
+
+        // cell-resident state restart (accum is post-output already, this
+        // additionally clears sigcrmax — a bounded transient over-sample)
+        cudaMemsetAsync(sc_.accum, 0, cell_cap_ * sizeof(CellAccum), s_);
+        nsamp_ = 0;
+        if (cfg_.amr.on) {
+            Ops::amr_init(sc_, g_, surf_, amr_prm_.is_2d != 0, s_);
+            for (int l = 0; l < cfg_.amr.max_level; ++l)
+                if (!Ops::amr_adapt(sc_, g_, cfg_.gas, surf_, amr_prm_, fn_,
+                                    0, s_))
+                    break;
+        } else {
+            Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
+        }
+        pp_ema_seeded_ = false;
+        if (ppsys_.cfg.on) ppsys_.update_partition(g_, cuts_);
+
+        migrate_settled();
+
+        if (mpi_.is_root()) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  clk::now() - t0).count();
+            auto join = [](const std::vector<Index>& v, std::string& s) {
+                for (std::size_t i = 0; i < v.size(); ++i) {
+                    if (i) s += ',';
+                    s += std::to_string(v[i]);
+                }
+            };
+            std::string cx, cy, cz;
+            join(cuts_[0], cx); join(cuts_[1], cy); join(cuts_[2], cz);
+            std::fprintf(stderr,
+                "[dsmc] balance @%d: I=%.2f -> repartitioned (%.1f ms)\n"
+                "[dsmc]   cuts x={%s} y={%s} z={%s}\n",
+                step_, bal_Ilast_, ms, cx.c_str(), cy.c_str(), cz.c_str());
+        }
+    }
+
     void diagnostics() {
         double h[7];
         DeviceOps<Coll>::diagnostics(cur_, n_, sc_, h, s_);
@@ -861,6 +1033,21 @@ private:
         // collective: must be called on EVERY rank (never inside is_root)
         const Count migrated_tot =
             mpi_.allreduce_sum(static_cast<Count>(migrated_));
+        // per-rank load imbalance I = w_max/w_mean — same weight model the
+        // balancer partitions (particles + leaf_w per active cell)
+        double bal_I = 0.0;
+        if (cfg_.bal.on) {
+            const Index nac = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves
+                                                   : g_.n_cells;
+            const double wl = static_cast<double>(n_) +
+                              cfg_.bal.leaf_w * nac;
+            double mx = wl, sm = wl;
+            MPI_Allreduce(MPI_IN_PLACE, &mx, 1, MPI_DOUBLE, MPI_MAX,
+                          MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, &sm, 1, MPI_DOUBLE, MPI_SUM,
+                          MPI_COMM_WORLD);
+            bal_I = mx / (sm / mpi_.size());
+        }
         const Real m = cfg_.gas.mass_avg, fn = fn_;
         const Real KE = gsum[4] * m * fn;
         const Real ER = gsum[5] * fn, EV = gsum[6] * fn;
@@ -921,6 +1108,10 @@ private:
                 "[dsmc]   amr: leaves=%d / %d (root=%d)\n",
                 sc_.amr_n_leaves, sc_.amr_max_cells, g_.n_cells);
         }
+        if (cfg_.bal.on && mpi_.is_root())
+            std::fprintf(stderr,
+                "[dsmc]   load: I=%.2f (thresh=%.2f)\n",
+                bal_I, cfg_.bal.thresh);
         overflow_ = 0; migrated_ = 0;
         phase_ms_.fill(0.0);
     }
@@ -1129,6 +1320,18 @@ private:
     std::vector<Real> hbuf_, hvel_;
     std::array<std::vector<Real>,5> hfields_;
     std::array<Index,3> gdims_{}, goff_{}, ldims_{};
+
+    // --- load balancing (Phase A: non-uniform product cuts) ---
+    std::array<int,3>          dims_{}, coords_{};   ///< cart decomposition
+    std::array<std::vector<Index>,3> cuts_{};        ///< per-axis cell cuts
+    std::array<std::vector<Index>,3> bal_caps_{};    ///< per-slab cap [cells]
+    std::array<Index,3>        ncap_{};              ///< this rank's caps
+    Index n_cells_cap_ = 0;    ///< max local root cells (allocation bound)
+    Index cell_cap_    = 0;    ///< allocated accum/flow_frac entries
+    int   bal_next_    = 0;    ///< next step balance_tick may fire
+    double bal_Ilast_  = 1.0;  ///< imbalance factor at last tick
+    int   bal_off_[3]  = {};   ///< axis offsets into sc_.bal_w
+    int   bal_w_n_     = 0;    ///< nx+ny+nz when balance is on
 
     // --- point-particle coupling (host-side system + ofstream sink) ---
     pp::Sys        ppsys_{};

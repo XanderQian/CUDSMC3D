@@ -80,6 +80,9 @@ struct DeviceScratch {
     Index         amr_max_cells   = 0;       ///< Arena leaf capacity
     Index         amr_max_nodes   = 0;       ///< Arena tree-node capacity
     bool          amr_is_2d       = false;   ///< true = 2-D quadtree (K=4), false = 3-D octree (K=8)
+    // --- dynamic load balance (allocated only when balance is enabled) ---
+    double*    bal_w      = nullptr;   ///< [nxg+nyg+nzg] global per-axis
+                                       ///< slab weights (x | y | z packed)
     void*      cub_temp   = nullptr;   ///< cub temp storage (fixed size)
     std::size_t cub_temp_bytes = 0;
 };
@@ -282,6 +285,15 @@ struct DeviceOps {
                                   const Grid& g, Real fn,
                                   const SpeciesTable& gas, Index nsamp,
                                   cudaStream_t s);
+
+    /// Per-axis global-column weight sums for the load-balance
+    /// repartitioner: one thread per active cell adds
+    /// `cell_cnt[c] + extra` into wx/wy/wz at the GLOBAL column index.
+    /// Needs a valid sc.cell_cnt (run after sort_by_cell).  wx/wy/wz are
+    /// pre-zeroed device arrays covering the whole global axes.
+    static void axis_weights(const DeviceScratch& sc, const Grid& g,
+                             float extra, double* wx, double* wy, double* wz,
+                             cudaStream_t s);
 };
 
 } // namespace dsmc

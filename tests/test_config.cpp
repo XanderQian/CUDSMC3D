@@ -333,3 +333,34 @@ surfaces:
 )yaml";
     REQUIRE_FALSE(Config::load(write_tmp(y)).has_value());
 }
+
+TEST_CASE("config: balance block parses and validates", "[config]") {
+    const std::string y = std::string(kBase) + R"yaml(
+balance: {every: 500, thresh: 1.3, grow: 1.5, leaf_w: 4.0}
+)yaml";
+    auto r = Config::load(write_tmp(y));
+    REQUIRE(r.has_value());
+    REQUIRE(r->bal.on);
+    CHECK(r->bal.every == 500);
+    CHECK_THAT(r->bal.thresh, WithinAbs(1.3, 1e-12));
+    CHECK_THAT(r->bal.grow,   WithinAbs(1.5, 1e-12));
+    CHECK_THAT(r->bal.leaf_w, WithinAbs(4.0, 1e-12));
+
+    // balance off by default
+    auto r0 = Config::load(write_tmp(kBase));
+    REQUIRE(r0.has_value());
+    REQUIRE_FALSE(r0->bal.on);
+
+    // invalid knobs rejected
+    REQUIRE_FALSE(Config::load(write_tmp(
+        std::string(kBase) + "balance: {every: 0}\n")).has_value());
+    REQUIRE_FALSE(Config::load(write_tmp(
+        std::string(kBase) + "balance: {every: 10, thresh: 0.5}\n"))
+        .has_value());
+    REQUIRE_FALSE(Config::load(write_tmp(
+        std::string(kBase) + "balance: {every: 10, grow: 0.5}\n"))
+        .has_value());
+    REQUIRE_FALSE(Config::load(write_tmp(
+        std::string(kBase) + "balance: {every: 10, leaf_w: -1}\n"))
+        .has_value());
+}

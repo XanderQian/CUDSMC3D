@@ -367,6 +367,49 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   (0=static at t=0), surf_level, surf_band, kn_split, kn_merge, min_ppc,
   boxes: [{lo, hi, level}]}.
 
+## Dynamic load balancing (balance:, src/parallel/balance.hpp)
+
+- Phase A — non-uniform Cartesian product cuts.  The MPI topology stays
+  `dims[0] x dims[1] x dims[2]` contiguous blocks (one neighbour per
+  face, so `migrate()`/`exchange_axis`/NCCL routes are untouched); only
+  the per-axis cut tables `cuts_[d][0..dims[d]]` move.  `Grid.i0/n_local/
+  lo/hi` are rebuilt by `Solver::apply_bounds()`; `pp::Sys::owner_of`
+  resolves owners via the same cut tables (never assume uniform
+  base/rem partitioning — always go through the cut tables).
+- Tick: evaluated at output steps at/after `balance.every` (so a
+  repartition never truncates a sampling window — `write_output` already
+  reset `accum`/`nsamp_`).  On a tick: `k_axis_weights` sums
+  `cell_cnt + leaf_w` per active cell (leaf or root) into GLOBAL column
+  weights on device -> one `MPI_Allreduce` (disjoint owned cells, so SUM
+  is exact) -> `partition_axis` per axis (pure host, deterministic greedy
+  with running-remainder target, unit-tested) -> if
+  `I = w_max/w_mean > thresh` and any cut moved: `apply_bounds` -> reset
+  cell-resident state -> `migrate_settled` re-homes particles through the
+  ordinary per-axis path (loops to a fixed point for chain transfers).
+- Weight model: `w_rank = n_particles + leaf_w * n_active_cells` — the
+  same model used for the axis sums AND the printed `load: I=` factor.
+- Buffer sizing: `balance.grow` caps each slab's axis width at
+  `grow x` its initial uniform width (per-slab `bal_caps_`), so all
+  root-cell arrays are allocated once at `n_cells_cap_`; a cut can never
+  overflow a rank's allocation.  Infeasible-cap axes return empty and are
+  skipped.  With `balance:` absent the caps equal the initial widths —
+  zero memory overhead.
+- State handling on repartition (documented Phase-A semantics):
+  `accum`+`nsamp_` restart (sigcrmax transient is bounded by the 4N
+  collide clamp); `flow_frac` recomputed; AMR re-seeded at root level +
+  immediate geometric re-refinement (`amr_init` + up to `max_level`
+  `amr_adapt` passes with `nsamp=0`); pp host tables + DEM bins re-seated
+  via `Sys::update_partition` (device `pp_dev_mode_` is single-rank only
+  and never coexists with balancing); th/fc cell buffers recompute from
+  the sorted array each call.
+- YAML `balance:` {every (>0, steps), thresh (>=1, default 1.25),
+  grow (>=1, default 1.5), leaf_w (>=0, default 4.0)}.  Diagnostics print
+  `load: I=..` each `diag_every`; a repartition prints the new cut
+  tables.  Smoke case: `examples/balance4.yaml` (3-rank channel, ellipsoid
+  inside the middle slab + Ma5 inlet front).  NOTE: 4+ node-local ranks
+  sharing this box's 2 GPUs hang on MPI/GPU contention independent of
+  balancing — validate larger rank counts on school-pc.
+
 ## Layout
 
 ```
