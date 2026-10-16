@@ -569,6 +569,28 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
                 return std::unexpected("forcing.nmodes must be >0");
         }
 
+        // ---- uniform body force ----------------------------------------
+        // body_force:
+        //   g: [5e5, 0, 0]      # acceleration [m/s^2]
+        //   every: 1            # kick cadence [steps]
+        if (const auto bn = root["body_force"]) {
+            if (!bn.IsMap())
+                return std::unexpected("body_force: expected a map");
+            auto& B = c.bf;
+            B.on    = true;
+            B.every = get<int>(bn, "every", 1);
+            if (const auto g3 = bn["g"]) {
+                if (!g3.IsSequence() || g3.size() != 3)
+                    return std::unexpected(
+                        "body_force.g must be [x,y,z]");
+                for (int i = 0; i < 3; ++i)
+                    B.g[i] = g3[i].as<double>();
+            }
+            if (B.every <= 0)
+                return std::unexpected(
+                    "body_force.every must be >0");
+        }
+
         // ---- GPU-native octree/quadtree AMR ----------------------------
         // amr:
         //   max_level: 2        # max depth (1 .. 6)

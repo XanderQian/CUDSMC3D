@@ -117,6 +117,17 @@ struct Config {
         std::uint64_t seed = 0;///< wave-table seed (0 -> run.seed)
     } fc{};
 
+    /// Uniform constant body force on the gas (pressure-gradient drive
+    /// for force-driven channel flow etc.): v_p += g*dt_eff applied
+    /// every `every` steps to every live particle.  Net-momentum
+    /// injection is intentional — it is balanced by wall friction,
+    /// not by an energetics controller (unlike `forcing:`).
+    struct BfCfg {
+        bool   on     = false;
+        double g[3]   = {0, 0, 0};   ///< acceleration [m/s^2]
+        int    every  = 1;           ///< kick cadence [steps]
+    } bf{};
+
     /// GPU-native 2-D quadtree / 3-D octree adaptive mesh refinement (AMR).
     struct AmrCfg {
         bool   on         = false;

@@ -187,6 +187,11 @@ public:
                     "[dsmc] WARNING: forcing without thermostat — T will "
                     "drift, no statistically stationary state\n");
         }
+        if (cfg_.bf.on && mpi_.is_root())
+            std::fprintf(stderr,
+                "[dsmc] body_force on: g=(%.3e %.3e %.3e) m/s^2 "
+                "every=%d\n",
+                cfg_.bf.g[0], cfg_.bf.g[1], cfg_.bf.g[2], cfg_.bf.every);
     }
     Solver(const Solver&) = delete;
     Solver& operator=(const Solver&) = delete;
@@ -230,6 +235,11 @@ public:
             // velocity forcing — analytic in x, does not need sorted order
             if (cfg_.fc.on && step_ % cfg_.fc.every == 0)
                 force_step();
+            // uniform body force — constant pressure-gradient drive,
+            // balanced by wall friction, no energetics controller
+            if (cfg_.bf.on && step_ % cfg_.bf.every == 0)
+                Ops::body_kick(cur_, n_, cfg_.bf.g,
+                               cfg_.bf.every * cfg_.dt, s_);
 
             if (step_ % c.sample_every == 0) {
                 const Index nc = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves

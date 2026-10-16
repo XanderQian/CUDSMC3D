@@ -249,6 +249,10 @@ struct DeviceOps {
     /// F(x) = sum e_i cos(k_i.x + phi_i); accumulate {sum m, sum m v.F,
     /// sum m F^2} into fc_acc[0..2] (pre-kick v), then v += Adt*F.
     /// Works on the live array — no sorting needed, F is analytic in x.
+    /// Uniform body-force kick: v += g*dt_eff for every live particle.
+    static void body_kick(Particle* p, Index n, const double g[3],
+                          Real dt_eff, cudaStream_t s);
+
     static void force_kick(Particle* p, Index n, const DeviceScratch& sc,
                            const SpeciesTable& gas, Index nmodes,
                            float Adt, cudaStream_t s);

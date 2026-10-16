@@ -1697,6 +1697,20 @@ __global__ void k_force_kick(Particle* p, Index n, const fc::Mode* modes,
     }
 }
 
+/// Uniform constant body-force kick (pressure-gradient channel drive):
+/// v += g*dt_eff.  No energetics controller — the momentum input is
+/// meant to be balanced by wall friction.
+__global__ void k_body_kick(Particle* p, Index n, float gx, float gy,
+                            float gz, float dt_eff) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !p[i].flag) {
+        Particle& q = p[i];
+        q.v[0] = static_cast<VReal>(q.v[0] + gx * dt_eff);
+        q.v[1] = static_cast<VReal>(q.v[1] + gy * dt_eff);
+        q.v[2] = static_cast<VReal>(q.v[2] + gz * dt_eff);
+    }
+}
+
 // --------------------------------------------------------- diagnostics -----
 
 /// 7-component accumulator reduced on device by cub::DeviceReduce.
@@ -1830,6 +1844,14 @@ void DeviceOps<Coll>::force_kick(Particle* p, Index n,
     k_force_kick<<<blocks(n), 256, 0, s>>>(
         p, n, sc.fc_modes, static_cast<int>(nmodes), Adt, gas,
         sc.fc_acc);
+}
+
+template <class Coll>
+void DeviceOps<Coll>::body_kick(Particle* p, Index n, const double g[3],
+                                Real dt_eff, cudaStream_t s) {
+    k_body_kick<<<blocks(n), 256, 0, s>>>(
+        p, n, static_cast<float>(g[0]), static_cast<float>(g[1]),
+        static_cast<float>(g[2]), static_cast<float>(dt_eff));
 }
 
 template <class Coll>
