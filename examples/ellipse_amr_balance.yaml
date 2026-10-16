@@ -1,0 +1,64 @@
+# Ma-5 ellipse cross-flow, Kn_a = 0.01 — GPU-native quadtree AMR + Phase-A
+# load balancing.  School-pc 4-rank validation of AMR x repartition:
+# the bow-shock / surface-band leaves concentrate in the left-middle slab
+# so leaf_w * n_leaves dominates the weight model; watch `load: I=` and
+# `balance @` lines track the refined region.
+#
+#   mpirun -n 4 --mca opal_cuda_support 1 ./build/dsmc \
+#       examples/ellipse_amr_balance.yaml
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [0.0512, 0.0512, 4.0e-4]
+  cells: [64, 64, 1]            # root 64x64x1 -> quadtree AMR
+
+surfaces:
+  - type: ellipse               # elliptical cylinder extruded along z
+    center: [0.015, 0.0256, 2.0e-4]
+    axes: [0.005, 0.0025]       # a (x) : b (y) = 2:1
+    angle: 0.0
+    T: 300.0
+    alpha: 1.0
+
+gas:
+  species: {name: N2}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.294e22
+  v0: [1766.0, 0.0, 0.0]        # Ma 5
+
+boundaries:
+  x-: {type: inlet, T: 300.0, vel: [1766.0, 0.0, 0.0], n_in: 1.294e22}
+  x+: {type: outlet}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+amr:
+  max_level: 4
+  max_cells: 65536
+  every: 250
+  surf_level: 4
+  surf_band: 1.8
+  kn_split: 8.5
+  kn_merge: 3.5
+  min_ppc: 2
+
+# non-uniform product cuts; leaf_w=4 prices each active leaf at 4 particle
+# weights so the refinement hot spots actually show up in I.  thresh=1.05
+# is deliberately tight so the smoke run actually repartitions (measured
+# I peaks ~1.09 on this geometry; 1.15 never triggers — use a looser
+# value for production runs).
+balance: {every: 250, thresh: 1.05, grow: 1.5, leaf_w: 4.0}
+
+run:
+  steps: 4000
+  dt: 2.0e-8
+  ppc: 256
+  sample_every: 5
+  diag_every: 250
+  output_every: 500
+  seed: 20261014
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/ellipse_amr_balance
