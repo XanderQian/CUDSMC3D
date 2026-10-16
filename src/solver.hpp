@@ -1125,7 +1125,7 @@ private:
         std::vector<AmrLeaf>   h_leaves;
         std::vector<CellAccum> h_lacc;
         std::vector<float>     h_lff;
-        if (n_amr > 0 && mpi_.size() == 1) {
+        if (n_amr > 0) {
             h_leaves.resize(static_cast<std::size_t>(n_amr));
             h_lacc.resize(static_cast<std::size_t>(n_amr));
             h_lff.resize(static_cast<std::size_t>(n_amr));
@@ -1177,16 +1177,13 @@ private:
                    gdims_, goff_, ldims_, g_.glo, g_.dx,
                    fields, hvel_.data());
 
-        if (n_amr > 0 && mpi_.size() == 1 && mpi_.is_root()) {
-            const std::string h5file =
-                std::format("{}_{:06d}.h5", cfg_.output_prefix, step_);
-            hid_t f = H5Fopen(h5file.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
-            if (f >= 0) {
-                const hsize_t nl = static_cast<hsize_t>(n_amr);
-                std::vector<float>  lo_v(3 * nl), dx_v(3 * nl);
-                std::vector<int>    lvl_v(nl);
-                std::vector<double> nd_v(nl, 0.0), tt_v(nl, 0.0),
-                                    vel_v(3 * nl, 0.0);
+        if (n_amr > 0) {
+            const hsize_t nl = static_cast<hsize_t>(n_amr);
+            std::vector<float>  lo_v(3 * nl), dx_v(3 * nl);
+            std::vector<int>    lvl_v(nl);
+            std::vector<double> nd_v(nl, 0.0), tt_v(nl, 0.0),
+                                vel_v(3 * nl, 0.0);
+            {
                 const double mass = cfg_.gas.mass_avg;
                 for (hsize_t i = 0; i < nl; ++i) {
                     for (int d = 0; d < 3; ++d) {
@@ -1216,6 +1213,8 @@ private:
                         vel_v[3*i + 2] = uz;
                     }
                 }
+            }
+            auto write_amr = [&](hid_t f) {
                 auto wr2_f32 = [&](const char* nm, const std::vector<float>& v) {
                     hsize_t dm[2] = {nl, 3};
                     hid_t sp = H5Screate_simple(2, dm, nullptr);
@@ -1258,7 +1257,44 @@ private:
                 wr1_f64("amr_number_density", nd_v);
                 wr1_f64("amr_temperature_tr", tt_v);
                 wr2_f64("amr_velocity",       vel_v);
-                H5Fclose(f);
+            };
+            if (mpi_.size() == 1) {
+                if (mpi_.is_root()) {
+                    const std::string h5file =
+                        std::format("{}_{:06d}.h5", cfg_.output_prefix, step_);
+                    hid_t f = H5Fopen(h5file.c_str(), H5F_ACC_RDWR,
+                                      H5P_DEFAULT);
+                    if (f >= 0) { write_amr(f); H5Fclose(f); }
+                }
+            } else {
+                // multi-rank: each rank serially dumps its own leaves +
+                // owning slab descriptor (no collectives involved)
+                const std::string pf =
+                    std::format("{}_rank{}_{:06d}.h5", cfg_.output_prefix,
+                                mpi_.rank(), step_);
+                hid_t f = H5Fcreate(pf.c_str(), H5F_ACC_TRUNC,
+                                    H5P_DEFAULT, H5P_DEFAULT);
+                if (f >= 0) {
+                    write_amr(f);
+                    hsize_t one = 1;
+                    hid_t sp = H5Screate_simple(1, &one, nullptr);
+                    int rk = mpi_.rank();
+                    hid_t ds = H5Dcreate2(f, "amr_rank", H5T_NATIVE_INT, sp,
+                                          H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                    H5Dwrite(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL,
+                             H5P_DEFAULT, &rk);
+                    H5Dclose(ds); H5Sclose(sp);
+                    hsize_t six = 6;
+                    sp = H5Screate_simple(1, &six, nullptr);
+                    int slab[6] = {g_.i0[0], g_.i0[1], g_.i0[2],
+                                   g_.n_local[0], g_.n_local[1], g_.n_local[2]};
+                    ds = H5Dcreate2(f, "amr_slab", H5T_NATIVE_INT, sp,
+                                    H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                    H5Dwrite(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL,
+                             H5P_DEFAULT, slab);
+                    H5Dclose(ds); H5Sclose(sp);
+                    H5Fclose(f);
+                }
             }
         }
     }

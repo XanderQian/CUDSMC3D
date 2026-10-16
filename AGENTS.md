@@ -363,6 +363,11 @@ mismatched tags (test_exchange_mpi.cpp already does this).
 - Output (`Ops::amr_macro_to_root`): folds adaptive leaf accumulators
   onto the `g.n_cells` root Cartesian grid before HDF5/XDMF write so
   existing structured post-processing scripts work unchanged.
+  Leaf-resolved `amr_lo/dx/level/number_density/temperature_tr/velocity`
+  datasets are ALSO written: single-rank runs append them into the main
+  .h5; multi-rank runs write `<prefix>_rank{r}_<step:06d>.h5` per rank
+  (serial HDF5, plus `amr_rank` + `amr_slab` = {i0[3], n_local[3]}) —
+  see analysis/ellipse_amr_bal4.py for merging/rank-map plotting.
 - YAML `amr:` {max_level (1..6), max_cells (0=auto 8*n_root), every
   (0=static at t=0), surf_level, surf_band, kn_split, kn_merge, min_ppc,
   boxes: [{lo, hi, level}]}.
