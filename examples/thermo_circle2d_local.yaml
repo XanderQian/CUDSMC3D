@@ -1,0 +1,48 @@
+# thermo_circle2d_local.yaml — 1/2-scale local smoke of thermo_circle2d.yaml.
+# Same physics (n0, Th/Tc, r, Kn_d ~ 0.5, dt) in a 2x2 mm box so the
+# conduction transient (~6k steps) and the drift to the cold wall fit in
+# a short single-GPU run on the local V100 (5.0 M particles).
+
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [2.0e-3, 2.0e-3, 7.8125e-6]
+  cells: [256, 256, 1]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.2e21
+  v0: [0.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: wall_diffuse, T: 400.0}
+  x+: {type: wall_diffuse, T: 200.0}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+surfaces:
+  - type: circle
+    center: [1.0e-3, 1.0e-3, 3.90625e-6]
+    radius: 2.5e-4
+    T: 300.0
+    alpha: 1.0
+    mass: 1.5e-10
+    free_trans: [1, 1, 0]
+    free_rot:   [0, 0, 1]
+    restitution: 0.3
+    friction: 0.3
+
+run:
+  steps: 80000
+  dt: 1.0e-8
+  ppc: 76
+  sample_every: 10
+  diag_every: 500
+  output_every: 10000
+  seed: 20261116
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/thermo_circle2d_local

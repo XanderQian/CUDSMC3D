@@ -1,6 +1,6 @@
-# AGENTS.md — MordenCPPNS3D
+# AGENTS.md — CUDSMC3D
 
-Modernized 3-D DSMC solver (port of ../CUDSMC3D).  C++23 host / CUDA C++20
+Modernized 3-D DSMC solver (formerly MordenCPPNS3D).  C++23 host / CUDA C++20
 device, single GPU per rank, sorted-particle (SPARTA-style) organization,
 VSS + Larsen-Borgnakke internal energy, multi-species, NCCL intra-node +
 CUDA-aware MPI inter-node migration, analytic level-set immersed bodies.

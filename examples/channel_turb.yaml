@@ -1,0 +1,37 @@
+# Force-driven turbulent channel — Ar, n0=5e23, Ma_b~3 target.
+# 256x128x128 cubic cells, dx = lambda = 2.59 um (the sweet spot:
+# physical mfp = cell size, maximum achievable Re_tau on this grid).
+# delta = 64*dx = 0.166 mm;  domain = 4d x 2d x 2d.
+# u_tau ~ 75 m/s -> g = u_tau^2/delta ~ 3.4e7 m/s^2;  U_b ~ 3*c_s ~ 967.
+# Expected Re_tau ~ 20-40 (grid-limited) — transitional channel.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [6.625e-4, 3.3125e-4, 3.3125e-4]
+  cells: [256, 128, 128]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.0e23
+  v0: [967.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: wall_diffuse, T: 300.0, vel: [0.0, 0.0, 0.0]}
+  y+: {type: wall_diffuse, T: 300.0, vel: [0.0, 0.0, 0.0]}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 200000
+  dt: 5.0e-10
+  ppc: 30
+  sample_every: 5
+  diag_every: 1000
+  output_every: 10000
+  seed: 20261016
+  output_prefix: output/channel_turb
+
+body_force: {g: [3.4e7, 0.0, 0.0], every: 1}

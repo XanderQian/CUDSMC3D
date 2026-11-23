@@ -1,0 +1,243 @@
+[dsmc] 4 ranks (4 node-local), device 0 on rank 0
+[dsmc] capacity = 103670880 particles/rank (32056 MiB free VRAM, 256 B/slot, cub temp 799.5 MiB)
+[dsmc] GPU-native 3-D octree AMR on: max_level=3 initial_leaves=97232/1179648 (root=65536) every=250
+[dsmc] step  250 | N=1.7352e+18  mom=(1.423e-04 1.220e-09 7.312e-09)  E=1.5088e-01 J  migrated=4054676  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=2.1 sort=2.2 coll=0.5 samp=0.2
+[dsmc]   body0  F=(2.7401e-02 -6.8365e-04 -2.0766e-03) N  T=(1.835e-06 -1.776e-06 3.295e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=108096 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step  500 | N=1.7351e+18  mom=(1.422e-04 5.670e-09 8.804e-09)  E=1.5080e-01 J  migrated=4035440  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.5 samp=0.2
+[dsmc]   body0  F=(2.3902e-02 -1.9202e-03 -3.5434e-03) N  T=(-7.447e-07 -4.584e-06 5.470e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=108096 / 1179648 (root=65536)
+[dsmc]   load: I=1.02 (thresh=1.05)
+[dsmc] step  750 | N=1.7348e+18  mom=(1.420e-04 5.872e-09 3.327e-09)  E=1.5070e-01 J  migrated=4035998  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.6 samp=0.2
+[dsmc]   body0  F=(2.7767e-02 2.1853e-03 1.6253e-03) N  T=(4.709e-06 5.581e-06 2.619e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=140527 / 1179648 (root=65536)
+[dsmc]   load: I=1.02 (thresh=1.05)
+[dsmc] step 1000 | N=1.7362e+18  mom=(1.420e-04 -9.324e-09 -1.133e-09)  E=1.5077e-01 J  migrated=4053347  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=2.0 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.4002e-02 -1.8482e-03 3.1679e-05) N  T=(-1.195e-06 1.089e-06 7.498e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=140527 / 1179648 (root=65536)
+[dsmc]   load: I=1.02 (thresh=1.05)
+[dsmc] step 1250 | N=1.7387e+18  mom=(1.421e-04 -1.206e-08 -1.038e-08)  E=1.5090e-01 J  migrated=4053417  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=2.0 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.6409e-02 2.7174e-03 -1.5760e-04) N  T=(-3.213e-06 3.920e-06 -1.064e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=157803 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 1500 | N=1.7433e+18  mom=(1.424e-04 -1.692e-08 -1.209e-08)  E=1.5118e-01 J  migrated=4057649  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.8630e-02 3.1005e-03 9.8573e-05) N  T=(-1.036e-06 3.504e-06 -1.028e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=157803 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 1750 | N=1.7460e+18  mom=(1.425e-04 -1.949e-08 -1.671e-08)  E=1.5134e-01 J  migrated=4057390  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.5359e-02 2.9674e-03 -1.9284e-05) N  T=(-2.714e-06 1.203e-05 -8.952e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=178425 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 2000 | N=1.7472e+18  mom=(1.426e-04 -1.802e-08 -1.761e-08)  E=1.5141e-01 J  migrated=4066651  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.2958e-02 7.5062e-04 6.2570e-04) N  T=(-8.935e-07 -3.181e-06 -4.290e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=178425 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 2250 | N=1.7475e+18  mom=(1.426e-04 -1.359e-08 -9.249e-09)  E=1.5141e-01 J  migrated=4061432  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.1790e-02 1.6160e-03 -2.3464e-03) N  T=(4.865e-06 -5.048e-06 7.242e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=192502 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 2500 | N=1.7479e+18  mom=(1.426e-04 -5.969e-09 -8.696e-09)  E=1.5144e-01 J  migrated=4063038  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.6315e-02 2.0544e-04 -1.2848e-03) N  T=(-5.183e-07 -9.397e-07 -1.533e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=192502 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 2750 | N=1.7475e+18  mom=(1.426e-04 4.396e-10 -6.793e-10)  E=1.5142e-01 J  migrated=4064267  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(3.0642e-02 2.6226e-03 -1.7005e-03) N  T=(-3.263e-06 2.145e-07 -1.039e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=210380 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 3000 | N=1.7477e+18  mom=(1.426e-04 1.049e-08 -6.359e-09)  E=1.5141e-01 J  migrated=4062737  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.3850e-02 -6.2726e-05 -2.3677e-03) N  T=(-4.628e-07 -2.353e-06 8.655e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=210380 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 3250 | N=1.7477e+18  mom=(1.426e-04 1.671e-08 -5.736e-09)  E=1.5142e-01 J  migrated=4059543  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(3.1727e-02 5.4177e-04 2.1741e-03) N  T=(1.132e-06 -3.992e-06 2.273e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=223071 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 3500 | N=1.7479e+18  mom=(1.426e-04 1.366e-08 -3.707e-09)  E=1.5145e-01 J  migrated=4063690  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.9281e-02 1.3590e-03 -1.2357e-03) N  T=(-5.943e-07 -3.745e-06 8.841e-08) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=223071 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 3750 | N=1.7479e+18  mom=(1.426e-04 1.540e-08 -1.891e-09)  E=1.5145e-01 J  migrated=4066416  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.2 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.4851e-02 -5.8011e-04 1.4099e-03) N  T=(-2.499e-06 -1.309e-06 6.134e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=240291 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 4000 | N=1.7480e+18  mom=(1.426e-04 1.275e-08 -5.654e-10)  E=1.5145e-01 J  migrated=4061844  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.2295e-02 3.1218e-03 -1.4817e-03) N  T=(2.918e-07 -5.219e-06 -7.984e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=240291 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 4250 | N=1.7480e+18  mom=(1.426e-04 1.382e-08 3.075e-09)  E=1.5147e-01 J  migrated=4062148  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.6661e-02 7.6255e-05 -1.6360e-03) N  T=(8.511e-07 3.643e-06 3.564e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=250959 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 4500 | N=1.7480e+18  mom=(1.426e-04 9.066e-09 1.110e-08)  E=1.5146e-01 J  migrated=4062812  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.3581e-02 -2.0245e-03 3.5770e-03) N  T=(1.148e-06 5.954e-06 3.461e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=250959 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 4750 | N=1.7477e+18  mom=(1.426e-04 9.961e-09 6.151e-09)  E=1.5144e-01 J  migrated=4060946  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.6842e-02 -3.8565e-04 1.9375e-03) N  T=(2.547e-06 8.999e-07 -4.402e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=266849 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 5000 | N=1.7477e+18  mom=(1.426e-04 9.696e-09 7.712e-09)  E=1.5143e-01 J  migrated=4061564  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.5262e-02 1.0948e-03 -3.6879e-03) N  T=(2.247e-06 6.133e-06 -5.573e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=266849 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 5250 | N=1.7478e+18  mom=(1.426e-04 5.819e-09 -4.535e-09)  E=1.5143e-01 J  migrated=4061054  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.1524e-02 -1.3206e-03 -2.7074e-04) N  T=(-2.074e-06 -1.045e-05 1.098e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=276964 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 5500 | N=1.7477e+18  mom=(1.426e-04 1.190e-08 -1.972e-09)  E=1.5142e-01 J  migrated=4064652  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.5442e-02 -3.0483e-03 5.1376e-04) N  T=(-3.997e-07 -5.607e-06 1.307e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=276964 / 1179648 (root=65536)
+[dsmc]   load: I=1.00 (thresh=1.05)
+[dsmc] step 5750 | N=1.7478e+18  mom=(1.426e-04 6.637e-09 -4.135e-09)  E=1.5142e-01 J  migrated=4062215  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.1759e-02 -2.5614e-03 -1.0512e-03) N  T=(1.628e-06 5.431e-06 6.070e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=291580 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 6000 | N=1.7478e+18  mom=(1.426e-04 5.065e-09 -4.785e-09)  E=1.5142e-01 J  migrated=4063913  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.6515e-02 1.3763e-06 4.4380e-04) N  T=(1.597e-06 -4.657e-06 3.860e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=291580 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 6250 | N=1.7479e+18  mom=(1.426e-04 3.092e-09 -2.694e-09)  E=1.5143e-01 J  migrated=4062525  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.5802e-02 -1.1170e-03 2.6877e-03) N  T=(-2.746e-06 -3.184e-06 3.387e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=301191 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 6500 | N=1.7480e+18  mom=(1.426e-04 1.176e-09 1.293e-09)  E=1.5145e-01 J  migrated=4065289  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.7158e-02 6.4064e-04 1.0193e-03) N  T=(-2.068e-06 6.857e-06 -4.099e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=301191 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 6750 | N=1.7480e+18  mom=(1.426e-04 5.831e-09 1.317e-08)  E=1.5145e-01 J  migrated=4064396  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.7107e-02 -1.1536e-03 2.5973e-03) N  T=(-2.829e-06 -8.401e-07 2.360e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=314176 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 7000 | N=1.7480e+18  mom=(1.426e-04 -2.239e-10 1.136e-08)  E=1.5144e-01 J  migrated=4068440  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.7476e-02 -4.3639e-04 -2.3620e-03) N  T=(-3.389e-06 -6.896e-06 -9.365e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=314176 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 7250 | N=1.7479e+18  mom=(1.426e-04 -6.192e-10 9.067e-09)  E=1.5143e-01 J  migrated=4064564  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.3702e-02 -1.6564e-04 -3.0756e-04) N  T=(4.513e-06 -2.798e-06 -5.029e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=321610 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 7500 | N=1.7478e+18  mom=(1.426e-04 2.804e-09 5.658e-09)  E=1.5141e-01 J  migrated=4064179  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.4301e-02 -2.1048e-03 8.4282e-04) N  T=(-2.746e-07 1.057e-06 3.861e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=321610 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 7750 | N=1.7477e+18  mom=(1.426e-04 2.651e-09 3.785e-09)  E=1.5140e-01 J  migrated=4061705  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.3472e-02 -1.1231e-03 3.9609e-04) N  T=(-1.087e-06 7.448e-06 -8.091e-07) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=334245 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 8000 | N=1.7477e+18  mom=(1.426e-04 -4.003e-09 -6.040e-10)  E=1.5141e-01 J  migrated=4059374  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.3256e-02 1.9302e-03 -1.2846e-03) N  T=(-4.408e-06 -1.133e-06 1.720e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=334245 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 8250 | N=1.7480e+18  mom=(1.426e-04 -3.116e-09 -3.459e-09)  E=1.5142e-01 J  migrated=4066933  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.1122e-02 -2.3768e-03 -6.8705e-04) N  T=(7.321e-07 -3.591e-06 1.034e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=341693 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 8500 | N=1.7481e+18  mom=(1.426e-04 2.117e-09 9.139e-10)  E=1.5145e-01 J  migrated=4068685  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.5001e-02 -1.1559e-03 3.9459e-04) N  T=(1.460e-07 2.757e-06 -1.957e-07) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=341693 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 8750 | N=1.7484e+18  mom=(1.427e-04 5.411e-09 2.097e-09)  E=1.5147e-01 J  migrated=4060542  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.6761e-02 1.6670e-03 -3.6518e-04) N  T=(1.677e-06 -5.317e-06 -8.151e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=352921 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 9000 | N=1.7482e+18  mom=(1.426e-04 6.634e-09 2.080e-11)  E=1.5146e-01 J  migrated=4066779  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.7178e-02 3.4810e-03 -2.5594e-03) N  T=(-2.455e-06 -7.388e-06 -7.154e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=352921 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 9250 | N=1.7477e+18  mom=(1.426e-04 8.229e-09 -1.076e-09)  E=1.5142e-01 J  migrated=4063645  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.1618e-02 -1.5905e-03 3.4010e-03) N  T=(-3.580e-06 3.596e-06 1.355e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=358787 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 9500 | N=1.7478e+18  mom=(1.426e-04 1.069e-08 -5.038e-10)  E=1.5144e-01 J  migrated=4065259  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.4306e-02 2.5505e-03 -5.0246e-04) N  T=(-2.989e-06 -1.001e-06 5.641e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=358787 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 9750 | N=1.7477e+18  mom=(1.426e-04 1.199e-08 -5.141e-09)  E=1.5143e-01 J  migrated=4064920  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.7468e-02 1.3686e-03 -3.2662e-04) N  T=(3.677e-06 2.463e-06 7.002e-07) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=369945 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 10000 | N=1.7479e+18  mom=(1.426e-04 6.612e-09 -1.192e-08)  E=1.5145e-01 J  migrated=4065251  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.4861e-02 1.4280e-03 -1.2469e-03) N  T=(3.886e-06 1.227e-05 -1.116e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=369945 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 10250 | N=1.7481e+18  mom=(1.427e-04 2.774e-09 -1.324e-08)  E=1.5147e-01 J  migrated=4063225  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.1167e-02 1.3975e-03 2.3533e-03) N  T=(5.332e-06 6.679e-07 -6.475e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=375300 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 10500 | N=1.7479e+18  mom=(1.426e-04 1.328e-09 -1.770e-08)  E=1.5146e-01 J  migrated=4061722  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.6674e-02 2.9888e-04 2.0265e-03) N  T=(9.707e-07 -8.681e-08 -8.334e-07) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=375300 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 10750 | N=1.7476e+18  mom=(1.426e-04 3.633e-09 -1.739e-08)  E=1.5142e-01 J  migrated=4067982  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(3.0879e-02 -1.7436e-03 -7.1792e-04) N  T=(-1.837e-06 -6.116e-06 2.492e-07) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=385597 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 11000 | N=1.7478e+18  mom=(1.426e-04 4.640e-09 -1.723e-08)  E=1.5144e-01 J  migrated=4062683  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.5419e-02 1.2960e-03 2.8973e-03) N  T=(-4.532e-07 7.883e-06 -5.611e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=385597 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 11250 | N=1.7478e+18  mom=(1.426e-04 7.790e-09 -1.554e-08)  E=1.5144e-01 J  migrated=4058664  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.1666e-02 -2.0389e-03 4.4298e-03) N  T=(2.926e-06 1.697e-06 -2.579e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=390273 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 11500 | N=1.7475e+18  mom=(1.426e-04 8.258e-09 -1.448e-08)  E=1.5139e-01 J  migrated=4064344  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.5642e-02 2.4040e-03 8.8213e-04) N  T=(-2.261e-06 -7.049e-07 -3.828e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=390273 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 11750 | N=1.7475e+18  mom=(1.426e-04 5.077e-09 -1.406e-08)  E=1.5142e-01 J  migrated=4064642  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.2
+[dsmc]   body0  F=(2.3257e-02 1.8692e-03 -7.1004e-04) N  T=(-5.411e-06 -4.959e-07 -1.632e-06) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=399436 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)
+[dsmc] step 12000 | N=1.7481e+18  mom=(1.426e-04 1.075e-09 -2.731e-09)  E=1.5145e-01 J  migrated=4060473  dropped=0
+[dsmc]   ms/step: emit=0.0 move=1.9 mig=1.9 sort=2.1 coll=0.4 samp=0.1
+[dsmc]   body0  F=(2.9318e-02 1.4264e-03 -1.0454e-03) N  T=(-3.811e-07 -5.067e-06 -1.078e-05) N m  c=(0.0150 0.0256 0.0256)  v=(0.00e+00 0.00e+00 0.00e+00)
+[dsmc]   amr: leaves=399436 / 1179648 (root=65536)
+[dsmc]   load: I=1.01 (thresh=1.05)

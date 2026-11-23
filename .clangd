@@ -1,0 +1,37 @@
+# Generate/update build/compile_commands.json with:
+#   source env.sh
+#   cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+CompileFlags:
+  # Preserve C++23, include paths and target definitions from CMake.
+  CompilationDatabase: build
+
+Index:
+  Background: Build
+
+Completion:
+  HeaderInsertion: Never
+
+---
+If:
+  PathMatch: .*\.(cu|cuh)
+CompileFlags:
+  # Reuse the host toolchain's GCC 14 headers and Conda sysroot.
+  Compiler: /home/xinxiangsama/miniforge3/envs/hpc/bin/x86_64-conda-linux-gnu-c++
+  Remove:
+    - -x
+    - -std=*
+    - -forward-unknown-to-host-compiler
+    - --forward-unknown-to-host-compiler
+    - --generate-code=*
+    - -gencode=*
+    - -lineinfo
+    - --expt-relaxed-constexpr
+    - --expt-extended-lambda
+  Add:
+    - -xcuda
+    - -std=c++20
+    - --cuda-path=/home/xinxiangsama/miniforge3/envs/hpc
+    # clangd analyzes one architecture; the real build still targets 70 and 75.
+    - --cuda-gpu-arch=sm_75
+    # Keep CUDA syntax and kernel declarations while parsing the host pass.
+    - --cuda-host-only

@@ -1,0 +1,53 @@
+# drag_circle_fig3.yaml — Gallis et al. 2001 Fig.3 validation (2-D cylinder).
+# Uniform Ar gas drifts at u_p past a PINNED z-extruded circle in a fully
+# periodic box — Galilean-equivalent to a particle translating through
+# still gas.  No walls: a wall would brake the bulk drift on a timescale
+# ~L*sqrt(pi)/c0 ~ 20 us.  Drag force is read from the k_move impulse
+# tally (body_ft/dt), Galilean-invariant, exact same conditions as
+# Gallis Table I for Fig.3: Ar, T=273 K, p=13.33 Pa, lambda=0.377 mm,
+# c0=337.2 m/s.  Circle Kn_r = lambda/r = 1.5.
+#
+#   __UP__ is substituted by the sweep driver (m/s).
+#
+#   mpirun -n 4 --mca opal_cuda_support 1 ./build/dsmc \
+#       examples/drag_circle_fig3_s<S>.yaml
+
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [4.0e-3, 4.0e-3, 7.8125e-6]
+  cells: [512, 512, 1]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 273.0
+  n0: 3.54e21                        # p = n*k*T = 13.33 Pa (Gallis Fig.3 gas)
+  v0: [__UP__, 0.0, 0.0]             # bulk drift = particle relative speed
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+surfaces:
+  - type: circle
+    center: [2.0e-3, 2.0e-3, 3.90625e-6]
+    radius: 2.5e-4
+    T: 273.0                         # isothermal, same as gas -> Q ~ 0
+    alpha: 1.0                       # diffuse = eps_p=0, alpha_p=1 in paper
+    mass: 0.0                        # prescribed/static; impulse tally still runs
+
+run:
+  steps: __STEPS__
+  dt: 1.0e-8
+  ppc: 500                           # 512^2 * 500 = 131 M particles
+  sample_every: 10
+  diag_every: 500
+  output_every: 1000000              # diag lines only; no h5 dumps needed
+  seed: 20261119
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/drag_fig3_s__STAG__

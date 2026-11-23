@@ -1,0 +1,57 @@
+# thermo_circle2d.yaml — thermophoresis drift test (2-D, two-way coupled).
+# A free z-extruded circle sits between a hot (x-) and cold (x+) diffuse
+# wall in still Ar gas.  Heat conduction builds a steady T gradient
+# (VSS: ~T^{1+omega} profile); the asymmetric molecular momentum flux
+# pushes the circle toward the COLD wall — the resolved thermophoretic
+# force, captured by the k_move impulse tally -> kick_body, no external
+# force model.  Kn_d = lambda/(2r) ~ 0.5 (transition regime).
+#
+#   mpirun -n 4 --mca opal_cuda_support 1 ./build/dsmc \
+#       examples/thermo_circle2d.yaml
+#
+# Watch "[dsmc]   body0  F=(...) v=(...) c=(...)" — c_x should drift +x
+# and clamp at hi - r = 3.75 mm after contact with the cold wall.
+
+domain:
+  lo:    [0.0, 0.0, 0.0]
+  hi:    [4.0e-3, 4.0e-3, 7.8125e-6]  # Lz = one cell -> true 2-D
+  cells: [512, 512, 1]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 300.0
+  n0: 5.2e21                         # lambda ~ 0.25 mm
+  v0: [0.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: wall_diffuse, T: 400.0} # hot wall — must be diffuse
+  x+: {type: wall_diffuse, T: 200.0} # cold wall
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+surfaces:
+  - type: circle                     # z-extruded cylinder, length = Lz
+    center: [2.0e-3, 2.0e-3, 3.90625e-6]
+    radius: 2.5e-4                   # Kn_d ~ 0.5
+    T: 300.0
+    alpha: 1.0
+    mass: 1.0e-12                    # very light -> reaches cold wall in ~120k steps
+    free_trans: [1, 1, 0]
+    free_rot:   [0, 0, 1]
+    restitution: 0.3                 # low bounce: settles at cold wall
+    friction: 0.3
+
+run:
+  steps: 200000
+  dt: 1.0e-8
+  ppc: 76                            # ~19.9 M particles on 512^2
+  sample_every: 10
+  diag_every: 500
+  output_every: 20000
+  seed: 20261116
+  collision_model: vss
+  exchange: auto
+  output_prefix: output/thermo_circle2d

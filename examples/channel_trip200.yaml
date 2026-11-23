@@ -1,0 +1,56 @@
+# Force-driven channel + finite-duration solenoidal TRIP experiment.
+# Same Re_tau=200 base as channel_turb200 (Ar, n0=1e24, delta=1mm,
+# g=6e6, ppc=50).  Question: does turbulence SELF-SUSTAIN after the
+# forcing window closes at step 80000 (~9 flow-throughs)?
+#
+# Trip design:
+#   - chi=0: pure solenoidal modal field (no acoustic contamination)
+#   - stripes=4: deterministic spanwise streak mode, streak spacing
+#     Lz/4 = 0.5 mm ~ 115 wall units — the natural streak scale
+#   - eps=3e9 m^2/s^3 ~ half the drive dissipation g*U_b ~ 5.4e9
+#   - ramp=4000 steps (~0.5 FT) on both window edges, no step shocks
+#   - window [0,80000): ~9 FT of forcing, then pure body_force only
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [4.0e-3, 2.0e-3, 2.0e-3]
+  cells: [256, 128, 128]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e24
+  v0: [1000.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: wall_diffuse, T: 300.0, vel: [0.0, 0.0, 0.0]}
+  y+: {type: wall_diffuse, T: 300.0, vel: [0.0, 0.0, 0.0]}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 240000
+  dt: 5.0e-10
+  ppc: 50
+  sample_every: 5
+  diag_every: 1000
+  output_every: 8000
+  seed: 20261016
+  output_prefix: output/channel_trip200
+
+body_force: {g: [6.0e6, 0.0, 0.0], every: 1}
+
+forcing:
+  nmodes: 48
+  kmin: 1.0
+  kmax: 2.0
+  chi: 0.0
+  eps: 3.0e9
+  tau: 0.0
+  every: 1
+  seed: 20261017
+  window: [0, 80000]
+  ramp: 4000
+  stripes: 4

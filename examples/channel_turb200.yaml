@@ -1,0 +1,37 @@
+# Force-driven turbulent channel — Ar, n0=1e24, Ma_b~3.2, Re_tau=200 target.
+# 256x128x128 cubic cells.  delta = 1 mm; domain = 4d x 2d x 2d.
+# dx = 15.6 um = 12*lambda — intentionally coarse (grid-scale transport
+# accepted);  nominal Re_tau = u_tau*delta/nu = 200 by construction,
+# achieved effective Re_tau to be measured from the run.
+# u_tau = 200*nu/delta = 69 m/s -> g = u_tau^2*(rho_w/rho)/delta ~ 6e6.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [4.0e-3, 2.0e-3, 2.0e-3]
+  cells: [256, 128, 128]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e24
+  v0: [1000.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: wall_diffuse, T: 300.0, vel: [0.0, 0.0, 0.0]}
+  y+: {type: wall_diffuse, T: 300.0, vel: [0.0, 0.0, 0.0]}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 200000
+  dt: 5.0e-10
+  ppc: 50
+  sample_every: 5
+  diag_every: 1000
+  output_every: 10000
+  seed: 20261016
+  output_prefix: output/channel_turb200
+
+body_force: {g: [6.0e6, 0.0, 0.0], every: 1}

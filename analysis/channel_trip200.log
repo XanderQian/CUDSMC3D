@@ -1,0 +1,17 @@
+[dsmc] 4 ranks (4 node-local), device 0 on rank 0
+[dsmc] capacity = 104433248 particles/rank (32056 MiB free VRAM, 256 B/slot, cub temp 805.4 MiB)
+[dsmc] forcing on: 49 modes k/k0 in [1.00,2.00] chi=0.00 eps=3.000e+09 m^2/s^3 every=1 (static field)
+[dsmc] WARNING: forcing without thermostat — T will drift, no statistically stationary state
+[dsmc] body_force on: g=(6.000e+06 0.000e+00 0.000e+00) m/s^2 every=1
+[dsmc] step 1000 | N=1.5999e+16  mom=(1.040e-06 3.164e-11 1.330e-11)  E=6.2154e-04 J  migrated=72912304  dropped=0
+[dsmc]   ms/step: emit=0.0 move=18.9 mig=21.6 sort=25.0 coll=9.8 samp=26.2
+[dsmc]   forcing: A=8.668e+06 m/s^2  E_in=1.9952e-07 J  P_in=3.9903e-01 W  Q=1.2041e-15
+[dsmc] step 2000 | N=1.5998e+16  mom=(1.033e-06 1.644e-11 1.395e-10)  E=6.2014e-04 J  migrated=72550499  dropped=0
+[dsmc]   ms/step: emit=0.0 move=18.9 mig=21.4 sort=25.0 coll=9.7 samp=26.2
+[dsmc]   forcing: A=1.125e+07 m/s^2  E_in=7.9688e-07 J  P_in=1.1947e+00 W  Q=1.8553e-15
+[dsmc] step 3000 | N=1.5997e+16  mom=(1.029e-06 -3.327e-11 4.267e-10)  E=6.2034e-04 J  migrated=72479488  dropped=0
+[dsmc]   ms/step: emit=0.0 move=18.9 mig=21.5 sort=25.0 coll=9.7 samp=26.2
+[dsmc]   forcing: A=1.237e+07 m/s^2  E_in=1.7922e-06 J  P_in=1.9906e+00 W  Q=2.5294e-15
+[dsmc] step 4000 | N=1.5997e+16  mom=(1.026e-06 -1.624e-10 9.039e-10)  E=6.2154e-04 J  migrated=72464863  dropped=0
+[dsmc]   ms/step: emit=0.0 move=18.9 mig=21.5 sort=25.0 coll=9.8 samp=26.3
+[dsmc]   forcing: A=1.310e+07 m/s^2  E_in=3.1854e-06 J  P_in=2.7864e+00 W  Q=3.1830e-15

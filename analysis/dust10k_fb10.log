@@ -1,0 +1,243 @@
+[dsmc] 4 ranks (4 node-local), device 0 on rank 0
+[dsmc] capacity = 103552475 particles/rank (32056 MiB free VRAM, 256 B/slot, cub temp 798.6 MiB)
+[dsmc] point-particle coupling on: 10000 particles, every=5 drag=singh heat=off dem=0 feedback=1
+[dsmc] step  500 | N=1.3571e+16  mom=(6.592e-07 4.608e-11 -4.143e-11)  E=5.4679e-04 J  migrated=630423639  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.5 sort=6.5 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.380e-10 kg m/s  KE=9.0968e-11 J  Eth=2.5133e-05 J  cum|imp|=6.795e-10 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.00 (thresh=1.10)
+[dsmc] step 1000 | N=1.3576e+16  mom=(6.543e-07 4.791e-11 -4.641e-11)  E=5.4502e-04 J  migrated=634413499  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.1 sort=6.5 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=2.738e-10 kg m/s  KE=3.5806e-10 J  Eth=2.5133e-05 J  cum|imp|=1.349e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.00 (thresh=1.10)
+[dsmc] step 1500 | N=1.3583e+16  mom=(6.504e-07 2.374e-11 -4.337e-11)  E=5.4372e-04 J  migrated=637636805  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.1 sort=6.5 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=4.083e-10 kg m/s  KE=7.9606e-10 J  Eth=2.5133e-05 J  cum|imp|=2.010e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.00 (thresh=1.10)
+[dsmc] step 2000 | N=1.3593e+16  mom=(6.472e-07 1.100e-11 -4.037e-11)  E=5.4277e-04 J  migrated=640475994  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.2 sort=6.5 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=5.419e-10 kg m/s  KE=1.4027e-09 J  Eth=2.5133e-05 J  cum|imp|=2.668e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.00 (thresh=1.10)
+[dsmc] step 2500 | N=1.3604e+16  mom=(6.445e-07 2.570e-11 -4.125e-11)  E=5.4202e-04 J  migrated=643216338  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.2 sort=6.5 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=6.752e-10 kg m/s  KE=2.1777e-09 J  Eth=2.5133e-05 J  cum|imp|=3.324e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 3000 | N=1.3615e+16  mom=(6.420e-07 5.929e-11 -3.668e-11)  E=5.4139e-04 J  migrated=645901689  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.2 sort=6.6 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=8.087e-10 kg m/s  KE=3.1243e-09 J  Eth=2.5133e-05 J  cum|imp|=3.982e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 3500 | N=1.3628e+16  mom=(6.398e-07 7.650e-11 -3.668e-11)  E=5.4091e-04 J  migrated=648532984  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.3 sort=6.6 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=9.430e-10 kg m/s  KE=4.2481e-09 J  Eth=2.5133e-05 J  cum|imp|=4.643e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 4000 | N=1.3642e+16  mom=(6.378e-07 6.878e-11 -2.749e-11)  E=5.4055e-04 J  migrated=651079757  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.8 mig=6.3 sort=6.6 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.078e-09 kg m/s  KE=5.5545e-09 J  Eth=2.5133e-05 J  cum|imp|=5.309e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 4500 | N=1.3657e+16  mom=(6.360e-07 4.737e-11 -2.231e-11)  E=5.4025e-04 J  migrated=653680575  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.9 mig=6.3 sort=6.6 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.214e-09 kg m/s  KE=7.0471e-09 J  Eth=2.5133e-05 J  cum|imp|=5.979e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 5000 | N=1.3673e+16  mom=(6.343e-07 4.733e-11 -4.025e-11)  E=5.4006e-04 J  migrated=656239533  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.9 mig=6.4 sort=6.7 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.352e-09 kg m/s  KE=8.7291e-09 J  Eth=2.5133e-05 J  cum|imp|=6.654e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 5500 | N=1.3691e+16  mom=(6.327e-07 4.498e-11 -4.203e-11)  E=5.3993e-04 J  migrated=658830698  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.9 mig=6.4 sort=6.7 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.490e-09 kg m/s  KE=1.0603e-08 J  Eth=2.5133e-05 J  cum|imp|=7.333e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 6000 | N=1.3709e+16  mom=(6.313e-07 2.928e-11 -2.794e-11)  E=5.3987e-04 J  migrated=661427065  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.9 mig=6.4 sort=6.7 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.628e-09 kg m/s  KE=1.2670e-08 J  Eth=2.5133e-05 J  cum|imp|=8.016e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 6500 | N=1.3728e+16  mom=(6.299e-07 2.036e-11 -9.437e-12)  E=5.3985e-04 J  migrated=664047535  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.9 mig=6.4 sort=6.7 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.768e-09 kg m/s  KE=1.4938e-08 J  Eth=2.5133e-05 J  cum|imp|=8.703e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 7000 | N=1.3748e+16  mom=(6.286e-07 3.230e-11 -1.776e-13)  E=5.3990e-04 J  migrated=666795538  dropped=0
+[dsmc]   ms/step: emit=0.0 move=4.9 mig=6.4 sort=6.7 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=1.909e-09 kg m/s  KE=1.7412e-08 J  Eth=2.5133e-05 J  cum|imp|=9.396e-09 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 7500 | N=1.3768e+16  mom=(6.274e-07 3.788e-11 -1.359e-11)  E=5.3998e-04 J  migrated=669438704  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.0 mig=6.5 sort=6.8 coll=0.9 samp=2.4
+[dsmc]   pp | N=10000  |p|=2.051e-09 kg m/s  KE=2.0099e-08 J  Eth=2.5133e-05 J  cum|imp|=1.010e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 8000 | N=1.3789e+16  mom=(6.263e-07 2.202e-11 -9.220e-12)  E=5.4013e-04 J  migrated=672049468  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.0 mig=6.5 sort=6.8 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=2.194e-09 kg m/s  KE=2.3002e-08 J  Eth=2.5133e-05 J  cum|imp|=1.080e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 8500 | N=1.3812e+16  mom=(6.252e-07 1.165e-11 -1.011e-11)  E=5.4036e-04 J  migrated=674791906  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.0 mig=6.5 sort=6.8 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=2.338e-09 kg m/s  KE=2.6124e-08 J  Eth=2.5133e-05 J  cum|imp|=1.151e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 9000 | N=1.3836e+16  mom=(6.243e-07 6.380e-12 4.384e-12)  E=5.4068e-04 J  migrated=677566888  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.0 mig=6.5 sort=6.8 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=2.483e-09 kg m/s  KE=2.9467e-08 J  Eth=2.5133e-05 J  cum|imp|=1.223e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 9500 | N=1.3861e+16  mom=(6.236e-07 2.023e-12 -5.468e-12)  E=5.4112e-04 J  migrated=680391804  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.0 mig=6.6 sort=6.9 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=2.629e-09 kg m/s  KE=3.3036e-08 J  Eth=2.5133e-05 J  cum|imp|=1.294e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 10000 | N=1.3889e+16  mom=(6.230e-07 -1.156e-11 -8.644e-12)  E=5.4168e-04 J  migrated=683217718  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.0 mig=6.6 sort=6.9 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=2.776e-09 kg m/s  KE=3.6829e-08 J  Eth=2.5133e-05 J  cum|imp|=1.367e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 10500 | N=1.3920e+16  mom=(6.226e-07 -3.746e-12 -1.765e-11)  E=5.4238e-04 J  migrated=686303132  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.0 mig=6.6 sort=6.9 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=2.924e-09 kg m/s  KE=4.0847e-08 J  Eth=2.5133e-05 J  cum|imp|=1.439e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 11000 | N=1.3953e+16  mom=(6.223e-07 1.004e-11 -1.596e-11)  E=5.4320e-04 J  migrated=689331281  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.1 mig=6.6 sort=6.9 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=3.072e-09 kg m/s  KE=4.5092e-08 J  Eth=2.5133e-05 J  cum|imp|=1.512e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 11500 | N=1.3994e+16  mom=(6.224e-07 -1.960e-11 -9.891e-12)  E=5.4422e-04 J  migrated=692620628  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.1 mig=6.6 sort=6.9 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=3.220e-09 kg m/s  KE=4.9568e-08 J  Eth=2.5133e-05 J  cum|imp|=1.585e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.04 (thresh=1.10)
+[dsmc] step 12000 | N=1.4041e+16  mom=(6.229e-07 -2.648e-11 -1.838e-11)  E=5.4547e-04 J  migrated=696010586  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.1 mig=6.7 sort=7.0 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=3.370e-09 kg m/s  KE=5.4274e-08 J  Eth=2.5133e-05 J  cum|imp|=1.659e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 12500 | N=1.4096e+16  mom=(6.238e-07 -4.195e-11 -1.751e-12)  E=5.4694e-04 J  migrated=699689795  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.1 mig=6.7 sort=7.0 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=3.519e-09 kg m/s  KE=5.9211e-08 J  Eth=2.5133e-05 J  cum|imp|=1.733e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 13000 | N=1.4156e+16  mom=(6.250e-07 -4.024e-11 -1.110e-11)  E=5.4854e-04 J  migrated=703410597  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.1 mig=6.7 sort=7.0 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=3.670e-09 kg m/s  KE=6.4382e-08 J  Eth=2.5133e-05 J  cum|imp|=1.807e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 13500 | N=1.4221e+16  mom=(6.264e-07 -2.513e-11 -3.077e-12)  E=5.5026e-04 J  migrated=707315827  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.1 mig=6.7 sort=7.0 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=3.820e-09 kg m/s  KE=6.9783e-08 J  Eth=2.5133e-05 J  cum|imp|=1.881e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 14000 | N=1.4287e+16  mom=(6.279e-07 -5.723e-12 1.268e-11)  E=5.5205e-04 J  migrated=711223085  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.1 mig=6.8 sort=7.1 coll=1.0 samp=2.5
+[dsmc]   pp | N=10000  |p|=3.971e-09 kg m/s  KE=7.5413e-08 J  Eth=2.5133e-05 J  cum|imp|=1.955e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 14500 | N=1.4354e+16  mom=(6.294e-07 -3.659e-11 2.196e-11)  E=5.5384e-04 J  migrated=715195524  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.7 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=4.122e-09 kg m/s  KE=8.1268e-08 J  Eth=2.5133e-05 J  cum|imp|=2.030e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 15000 | N=1.4420e+16  mom=(6.309e-07 -2.931e-11 4.642e-12)  E=5.5562e-04 J  migrated=719065726  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=4.274e-09 kg m/s  KE=8.7347e-08 J  Eth=2.5133e-05 J  cum|imp|=2.104e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 15500 | N=1.4485e+16  mom=(6.325e-07 -3.250e-11 1.241e-11)  E=5.5737e-04 J  migrated=722873631  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=4.425e-09 kg m/s  KE=9.3653e-08 J  Eth=2.5133e-05 J  cum|imp|=2.179e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 16000 | N=1.4547e+16  mom=(6.339e-07 -6.222e-11 1.655e-11)  E=5.5906e-04 J  migrated=726576598  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=4.576e-09 kg m/s  KE=1.0018e-07 J  Eth=2.5133e-05 J  cum|imp|=2.254e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 16500 | N=1.4608e+16  mom=(6.353e-07 -5.212e-11 2.242e-11)  E=5.6068e-04 J  migrated=730213391  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=4.728e-09 kg m/s  KE=1.0693e-07 J  Eth=2.5133e-05 J  cum|imp|=2.328e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 17000 | N=1.4667e+16  mom=(6.366e-07 -5.808e-11 3.018e-11)  E=5.6222e-04 J  migrated=733645914  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=4.879e-09 kg m/s  KE=1.1389e-07 J  Eth=2.5133e-05 J  cum|imp|=2.403e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 17500 | N=1.4723e+16  mom=(6.379e-07 -8.073e-11 2.892e-11)  E=5.6370e-04 J  migrated=736957092  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=5.030e-09 kg m/s  KE=1.2107e-07 J  Eth=2.5133e-05 J  cum|imp|=2.478e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 18000 | N=1.4777e+16  mom=(6.391e-07 -6.403e-11 2.259e-11)  E=5.6511e-04 J  migrated=740144897  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=5.182e-09 kg m/s  KE=1.2847e-07 J  Eth=2.5133e-05 J  cum|imp|=2.552e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 18500 | N=1.4829e+16  mom=(6.403e-07 -5.862e-11 1.076e-11)  E=5.6646e-04 J  migrated=743181528  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=5.333e-09 kg m/s  KE=1.3608e-07 J  Eth=2.5133e-05 J  cum|imp|=2.627e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 19000 | N=1.4880e+16  mom=(6.414e-07 -5.473e-11 1.868e-11)  E=5.6776e-04 J  migrated=746065652  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.8 sort=7.1 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=5.484e-09 kg m/s  KE=1.4391e-07 J  Eth=2.5133e-05 J  cum|imp|=2.702e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.00 (thresh=1.10)
+[dsmc] step 19500 | N=1.4928e+16  mom=(6.425e-07 -5.511e-11 1.908e-11)  E=5.6900e-04 J  migrated=748919883  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.9 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=5.635e-09 kg m/s  KE=1.5195e-07 J  Eth=2.5133e-05 J  cum|imp|=2.776e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.00 (thresh=1.10)
+[dsmc] step 20000 | N=1.4974e+16  mom=(6.435e-07 -3.542e-11 1.014e-11)  E=5.7017e-04 J  migrated=751531484  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=6.9 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=5.785e-09 kg m/s  KE=1.6019e-07 J  Eth=2.5133e-05 J  cum|imp|=2.850e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.00 (thresh=1.10)
+[dsmc] step 20500 | N=1.5020e+16  mom=(6.445e-07 -4.025e-11 1.250e-11)  E=5.7132e-04 J  migrated=754176482  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.0 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=5.936e-09 kg m/s  KE=1.6863e-07 J  Eth=2.5133e-05 J  cum|imp|=2.924e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 21000 | N=1.5064e+16  mom=(6.455e-07 -3.003e-11 2.326e-11)  E=5.7243e-04 J  migrated=756705318  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.1 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=6.086e-09 kg m/s  KE=1.7728e-07 J  Eth=2.5133e-05 J  cum|imp|=2.999e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 21500 | N=1.5106e+16  mom=(6.464e-07 -1.896e-11 1.647e-11)  E=5.7350e-04 J  migrated=759192312  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.2 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=6.236e-09 kg m/s  KE=1.8614e-07 J  Eth=2.5133e-05 J  cum|imp|=3.073e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 22000 | N=1.5147e+16  mom=(6.473e-07 -1.934e-11 2.077e-11)  E=5.7448e-04 J  migrated=761454922  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.3 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=6.386e-09 kg m/s  KE=1.9520e-07 J  Eth=2.5133e-05 J  cum|imp|=3.147e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.01 (thresh=1.10)
+[dsmc] step 22500 | N=1.5187e+16  mom=(6.482e-07 -1.749e-11 3.270e-11)  E=5.7548e-04 J  migrated=763606530  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.4 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=6.535e-09 kg m/s  KE=2.0446e-07 J  Eth=2.5133e-05 J  cum|imp|=3.220e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 23000 | N=1.5226e+16  mom=(6.491e-07 -2.712e-11 2.808e-11)  E=5.7644e-04 J  migrated=765714263  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.5 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=6.684e-09 kg m/s  KE=2.1391e-07 J  Eth=2.5133e-05 J  cum|imp|=3.294e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 23500 | N=1.5263e+16  mom=(6.500e-07 -3.423e-11 3.624e-11)  E=5.7736e-04 J  migrated=767834652  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.6 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=6.834e-09 kg m/s  KE=2.2356e-07 J  Eth=2.5133e-05 J  cum|imp|=3.368e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 24000 | N=1.5300e+16  mom=(6.508e-07 -4.561e-11 3.170e-11)  E=5.7827e-04 J  migrated=769881136  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.7 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=6.982e-09 kg m/s  KE=2.3341e-07 J  Eth=2.5133e-05 J  cum|imp|=3.441e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 24500 | N=1.5335e+16  mom=(6.516e-07 -3.365e-11 3.537e-11)  E=5.7914e-04 J  migrated=771650858  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.7 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=7.131e-09 kg m/s  KE=2.4346e-07 J  Eth=2.5133e-05 J  cum|imp|=3.514e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.02 (thresh=1.10)
+[dsmc] step 25000 | N=1.5370e+16  mom=(6.524e-07 -3.306e-11 1.916e-11)  E=5.7999e-04 J  migrated=773674232  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.8 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=7.279e-09 kg m/s  KE=2.5369e-07 J  Eth=2.5133e-05 J  cum|imp|=3.587e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 25500 | N=1.5404e+16  mom=(6.532e-07 -1.957e-11 1.876e-11)  E=5.8083e-04 J  migrated=775484252  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=7.9 sort=7.2 coll=1.1 samp=2.6
+[dsmc]   pp | N=10000  |p|=7.427e-09 kg m/s  KE=2.6412e-07 J  Eth=2.5133e-05 J  cum|imp|=3.660e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 26000 | N=1.5437e+16  mom=(6.540e-07 -4.781e-11 2.665e-11)  E=5.8165e-04 J  migrated=777242909  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.0 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=7.575e-09 kg m/s  KE=2.7474e-07 J  Eth=2.5133e-05 J  cum|imp|=3.732e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 26500 | N=1.5470e+16  mom=(6.547e-07 -4.612e-11 1.414e-11)  E=5.8245e-04 J  migrated=779065105  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.1 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=7.723e-09 kg m/s  KE=2.8554e-07 J  Eth=2.5133e-05 J  cum|imp|=3.804e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 27000 | N=1.5501e+16  mom=(6.554e-07 -3.502e-11 6.468e-12)  E=5.8320e-04 J  migrated=780773007  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.2 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=7.870e-09 kg m/s  KE=2.9653e-07 J  Eth=2.5133e-05 J  cum|imp|=3.875e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.03 (thresh=1.10)
+[dsmc] step 27500 | N=1.5532e+16  mom=(6.562e-07 -1.512e-11 8.436e-12)  E=5.8396e-04 J  migrated=782373024  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.2 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=8.017e-09 kg m/s  KE=3.0770e-07 J  Eth=2.5133e-05 J  cum|imp|=3.946e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.04 (thresh=1.10)
+[dsmc] step 28000 | N=1.5562e+16  mom=(6.568e-07 1.718e-11 2.223e-11)  E=5.8466e-04 J  migrated=783997722  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.3 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=8.163e-09 kg m/s  KE=3.1905e-07 J  Eth=2.5133e-05 J  cum|imp|=4.015e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.04 (thresh=1.10)
+[dsmc] step 28500 | N=1.5591e+16  mom=(6.575e-07 2.288e-11 2.786e-11)  E=5.8534e-04 J  migrated=785467175  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.4 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=8.309e-09 kg m/s  KE=3.3059e-07 J  Eth=2.5133e-05 J  cum|imp|=4.084e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.04 (thresh=1.10)
+[dsmc] step 29000 | N=1.5618e+16  mom=(6.581e-07 2.301e-11 2.023e-11)  E=5.8599e-04 J  migrated=786983347  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.5 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=8.455e-09 kg m/s  KE=3.4231e-07 J  Eth=2.5133e-05 J  cum|imp|=4.153e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.04 (thresh=1.10)
+[dsmc] step 29500 | N=1.5644e+16  mom=(6.587e-07 1.067e-12 2.086e-11)  E=5.8661e-04 J  migrated=788397994  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.5 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=8.601e-09 kg m/s  KE=3.5420e-07 J  Eth=2.5133e-05 J  cum|imp|=4.220e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.04 (thresh=1.10)
+[dsmc] step 30000 | N=1.5669e+16  mom=(6.593e-07 -1.760e-11 1.931e-11)  E=5.8719e-04 J  migrated=789687654  dropped=0
+[dsmc]   ms/step: emit=0.0 move=5.2 mig=8.6 sort=7.2 coll=1.1 samp=2.5
+[dsmc]   pp | N=10000  |p|=8.746e-09 kg m/s  KE=3.6627e-07 J  Eth=2.5133e-05 J  cum|imp|=4.286e-08 N s  cumQ=0.000e+00 J
+[dsmc]   load: I=1.04 (thresh=1.10)
