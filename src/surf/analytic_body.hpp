@@ -76,6 +76,23 @@ struct AnalyticBody {
     float sdf_lo[3];        ///< local coords of node (0,0,0)
     float sdf_dx;           ///< node spacing [m]
     float pad3;
+    // ---- internal conduction (body-fitted tet mesh, optional) --------
+    // Active when cond >= 0.  All pointers are DEVICE pointers patched
+    // by the solver; data lives in the body-local material frame so a
+    // moving/rotating body carries its temperature field for free.
+    const float* cond_nodes;    ///< [3*cond_nnode] body-local node coords
+    const int*   cond_bfaces;   ///< [3*cond_nface] boundary face node ids
+    const int*   cond_fvox_off; ///< [nvox+1] CSR -> cond_fvox_list
+    const int*   cond_fvox_list;///< boundary-face indices per voxel
+    const float* cond_T;        ///< [nnode] nodal temperature field [K]
+    double*      cond_q;        ///< [nnode] energy deposition tally [J]
+    int   cond_nnode;
+    int   cond_nface;
+    int   cond_fvox_n[3];       ///< face-bucket grid dims
+    float cond_fvox_lo[3];      ///< grid origin (body-local)
+    float cond_fvox_dx;         ///< grid spacing [m]
+    std::int8_t cond;           ///< index into Config::cond (-1 = off)
+    std::uint8_t pad4[3];
 };
 
 /// Fixed-capacity body list (host layout).  Device kernels do NOT take it
@@ -737,6 +754,106 @@ DSMC_HD inline void resolve_wall(AnalyticBody& b, int ax, int side,
     }
     // clamp the centre to grazing distance along the wall normal
     b.center[ax] = side == 0 ? lo + b.max_axis : hi - b.max_axis;
+}
+
+// -------------------------------------------------- internal conduction --
+
+/// Locate the conduction boundary face under body-local point `l`.
+/// Scans the 3x3x3 face-bucket voxel neighbourhood around `l`; each
+/// candidate is tested by projecting `l` onto the face plane and reading
+/// its barycentric coords.  Returns the face index and writes w[3] (the
+/// projected point's shape weights — mildly negative entries are allowed,
+/// they stay exact for points on edges shared by adjacent faces), or -1
+/// when no candidate is near.  Used for BOTH the emission temperature
+/// and the deposition ledger so the two are always consistent.
+DSMC_HD inline int cond_face_at(const AnalyticBody& b, const float l[3],
+                                float w[3]) {
+    int cv[3];
+    for (int d = 0; d < 3; ++d) {
+        cv[d] = static_cast<int>(
+            (l[d] - b.cond_fvox_lo[d]) / b.cond_fvox_dx);
+        cv[d] = cv[d] < 0 ? 0 : (cv[d] >= b.cond_fvox_n[d]
+                                     ? b.cond_fvox_n[d] - 1 : cv[d]);
+    }
+    int best = -1;
+    float best_score = -1e30f;        // maximize min-barycentric
+    float best_w[3] = {0.f, 0.f, 0.f};
+    const int vn[3] = {b.cond_fvox_n[0], b.cond_fvox_n[1],
+                       b.cond_fvox_n[2]};
+    for (int dz = -1; dz <= 1; ++dz)
+    for (int dy = -1; dy <= 1; ++dy)
+    for (int dx = -1; dx <= 1; ++dx) {
+        const int ix = cv[0]+dx, iy = cv[1]+dy, iz = cv[2]+dz;
+        if (ix < 0 || iy < 0 || iz < 0 ||
+            ix >= vn[0] || iy >= vn[1] || iz >= vn[2]) continue;
+        const int vox = ix + vn[0] * (iy + vn[1] * iz);
+        for (int q = b.cond_fvox_off[vox]; q < b.cond_fvox_off[vox+1];
+             ++q) {
+            const int f = b.cond_fvox_list[q];
+            const float* a = b.cond_nodes + 3*b.cond_bfaces[3*f+0];
+            const float* c1 = b.cond_nodes + 3*b.cond_bfaces[3*f+1];
+            const float* c2 = b.cond_nodes + 3*b.cond_bfaces[3*f+2];
+            const float e1[3] = {c1[0]-a[0], c1[1]-a[1], c1[2]-a[2]};
+            const float e2[3] = {c2[0]-a[0], c2[1]-a[1], c2[2]-a[2]};
+            const float tv[3] = {l[0]-a[0], l[1]-a[1], l[2]-a[2]};
+            // barycentric via dot-product solve (point need not be on
+            // the plane — the solve projects it implicitly)
+            const float d11 = e1[0]*e1[0]+e1[1]*e1[1]+e1[2]*e1[2];
+            const float d12 = e1[0]*e2[0]+e1[1]*e2[1]+e1[2]*e2[2];
+            const float d22 = e2[0]*e2[0]+e2[1]*e2[1]+e2[2]*e2[2];
+            const float t1  = tv[0]*e1[0]+tv[1]*e1[1]+tv[2]*e1[2];
+            const float t2  = tv[0]*e2[0]+tv[1]*e2[1]+tv[2]*e2[2];
+            const float det = d11*d22 - d12*d12;
+            if (det <= 1e-30f * d11 * d22) continue;   // degenerate face
+            const float u  = (t1*d22 - t2*d12) / det;
+            const float vv = (t2*d11 - t1*d12) / det;
+            const float ww = 1.f - u - vv;
+            const float score = fminf(ww, fminf(u, vv));
+            if (score > best_score) {
+                best_score = score;
+                best = f;
+                best_w[0] = ww; best_w[1] = u; best_w[2] = vv;
+            }
+        }
+    }
+    if (best < 0 || best_score < -0.5f) return -1;   // nothing nearby
+    w[0] = best_w[0]; w[1] = best_w[1]; w[2] = best_w[2];
+    return best;
+}
+
+/// Interpolated nodal temperature on cond boundary face `f` at weights w.
+DSMC_HD inline float cond_face_T(const AnalyticBody& b, int f,
+                                 const float w[3]) {
+    const int* n = b.cond_bfaces + 3 * f;
+    return fmaxf(w[0]*b.cond_T[n[0]] + w[1]*b.cond_T[n[1]] +
+                 w[2]*b.cond_T[n[2]], 1.f);
+}
+
+/// Surface temperature at body-local point `l` for a conductive body:
+/// barycentric interpolation of the containing boundary face's nodal
+/// temperatures, clamped to a physical floor.  Falls back to the scalar
+/// body.T when the point finds no face (numerical edge case).
+DSMC_HD inline float cond_surf_T(const AnalyticBody& b, const float l[3],
+                                 float w[3]) {
+    const int f = cond_face_at(b, l, w);
+    return f < 0 ? b.T : cond_face_T(b, f, w);
+}
+
+/// Deposit net gas->solid energy `dE` [J] at body-local point `l`
+/// (barycentric distribution onto the containing face's 3 nodes).
+/// `w`/`face` are the values returned by cond_face_at — pass face<0 to
+/// no-op.  Atomic adds: nnode entries spread contention.
+DSMC_HD inline void cond_deposit(const AnalyticBody& b, int face,
+                                 const float w[3], double dE) {
+#if defined(__CUDA_ARCH__)
+    if (face < 0 || !b.cond_q) return;
+    const int* n = b.cond_bfaces + 3 * face;
+    atomicAdd(b.cond_q + n[0], static_cast<double>(w[0]) * dE);
+    atomicAdd(b.cond_q + n[1], static_cast<double>(w[1]) * dE);
+    atomicAdd(b.cond_q + n[2], static_cast<double>(w[2]) * dE);
+#else
+    (void)b; (void)face; (void)w; (void)dE;   // host never deposits
+#endif
 }
 
 } // namespace surf

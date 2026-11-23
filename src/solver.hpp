@@ -85,6 +85,7 @@ public:
                     "forcing: no commensurate modes in the k band");
         }
         upload_stl();            // device copies + pointer patch into surf_
+        upload_cond();           // conduction meshes + temperature fields
         allocate();
         init_particles();
         using Ops = DeviceOps<Coll>;
@@ -274,6 +275,12 @@ public:
                 ppsys_.dump_h5(cfg_.pp.h5_prefix, step_, step_ * cfg_.dt);
             }
             advance_bodies();
+            // solid conduction: multirate window — every cond_every_
+            // steps reduce the deposition ledgers and take one implicit
+            // FEM step on the replicated host mirror (collective-safe:
+            // identical surf state on every rank)
+            if (cond_every_ > 0 && step_ % cond_every_ == 0)
+                update_conduction();
             // cut-cell volumes follow any body that actually moved
             for (std::uint8_t b = 0; b < surf_.n; ++b)
                 if (surf::moves(surf_.body[b])) {
@@ -326,6 +333,106 @@ private:
             bd.vox_tris = d.vox_tris;
             bd.tris     = d.tris;
             stl_dev_.push_back(std::move(d));
+        }
+    }
+
+    /// Upload every conductive body's mesh arrays + the initial
+    /// temperature field (uniform at body.T) to the device and patch the
+    /// pointers into surf_.body[b].  The device buffers persist for the
+    /// run; update_conduction() refreshes only the cond_T contents.
+    void upload_cond() {
+        cond_host_T_.resize(cfg_.cond.size());
+        for (std::uint8_t b = 0; b < surf_.n; ++b) {
+            AnalyticBody& bd = surf_.body[b];
+            if (bd.cond < 0) continue;
+            const surf::CondMesh& cm = cfg_.cond[bd.cond];
+            const int nn = cm.nnode();
+            CondDevice d;
+            const std::size_t nb  = cm.nodes.size() * sizeof(float);
+            const std::size_t nbf = cm.bfaces.size() * sizeof(int);
+            const std::size_t nof = cm.fvox_off.size() * sizeof(int);
+            const std::size_t nli = cm.fvox_list.size() * sizeof(int);
+            cudaMalloc(reinterpret_cast<void**>(&d.nodes), nb);
+            cudaMemcpy(d.nodes, cm.nodes.data(), nb,
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.bfaces), nbf);
+            cudaMemcpy(d.bfaces, cm.bfaces.data(), nbf,
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.fvox_off), nof);
+            cudaMemcpy(d.fvox_off, cm.fvox_off.data(), nof,
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.fvox_list), nli);
+            cudaMemcpy(d.fvox_list, cm.fvox_list.data(), nli,
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.T),
+                       nn * sizeof(float));
+            std::vector<float> t0(nn, bd.T);
+            cudaMemcpy(d.T, t0.data(), nn * sizeof(float),
+                       cudaMemcpyHostToDevice);
+            cudaMalloc(reinterpret_cast<void**>(&d.q),
+                       nn * sizeof(double));
+            cudaMemset(d.q, 0, nn * sizeof(double));
+            bd.cond_nodes     = d.nodes;
+            bd.cond_bfaces    = d.bfaces;
+            bd.cond_fvox_off  = d.fvox_off;
+            bd.cond_fvox_list = d.fvox_list;
+            bd.cond_T         = d.T;
+            bd.cond_q         = d.q;
+            bd.cond_nnode     = nn;
+            bd.cond_nface     = cm.nface();
+            for (int i = 0; i < 3; ++i) {
+                bd.cond_fvox_n[i]  = cm.fvox_n[i];
+                bd.cond_fvox_lo[i] = cm.fvox_lo[i];
+            }
+            bd.cond_fvox_dx = cm.fvox_dx;
+            cond_host_T_[bd.cond].assign(nn, bd.T);
+            cond_dev_.push_back(std::move(d));
+        }
+        // enable the multirate window only when some body conducts;
+        // cond_every = 0 means "one quasi-static solve at the last step"
+        bool any = false;
+        for (std::uint8_t b = 0; b < surf_.n; ++b)
+            if (surf_.body[b].cond >= 0) any = true;
+        cond_every_ = any ? (cfg_.cond_every > 0 ? cfg_.cond_every
+                                               : cfg_.steps) : 0;
+    }
+
+    /// Multirate solid conduction: after cond_every_ DSMC steps the
+    /// nodal deposition ledgers are reduced across ranks and one
+    /// backward-Euler FEM step advances the replicated host mirror of
+    /// the temperature field; the update is uploaded to the device.
+    /// Unconditional cadence on identical replicated state -> every rank
+    /// reaches the Allreduce in the same sequence.
+    void update_conduction() {
+        const double dtw = static_cast<double>(cond_every_) * cfg_.dt;
+        for (std::uint8_t b = 0; b < surf_.n; ++b) {
+            AnalyticBody& bd = surf_.body[b];
+            if (bd.cond < 0) continue;
+            const surf::CondMesh& cm = cfg_.cond[bd.cond];
+            const int nn = cm.nnode();
+            std::vector<double> q(nn);
+            cudaMemcpyAsync(q.data(), bd.cond_q, nn * sizeof(double),
+                            cudaMemcpyDeviceToHost, s_);
+            cudaMemsetAsync(bd.cond_q, 0, nn * sizeof(double), s_);
+            cudaStreamSynchronize(s_);
+            MPI_Allreduce(MPI_IN_PLACE, q.data(), nn, MPI_DOUBLE,
+                          MPI_SUM, MPI_COMM_WORLD);
+            auto& T = cond_host_T_[bd.cond];
+            const int it = surf::cond_solve_step(cm, T, q, dtw);
+            std::vector<float> tf(T.begin(), T.end());
+            cudaMemcpyAsync(const_cast<float*>(bd.cond_T), tf.data(),
+                            nn * sizeof(float), cudaMemcpyHostToDevice,
+                            s_);
+            if (mpi_.is_root()) {
+                const double qsum = std::accumulate(q.begin(), q.end(),
+                                                    0.0);
+                const double tmin = *std::min_element(T.begin(), T.end());
+                const double tmax = *std::max_element(T.begin(), T.end());
+                std::fprintf(stderr,
+                    "  cond body%u: cg=%d  Qwin=%+.4e J  "
+                    "Tsurf=[%.2f, %.2f] K\n",
+                    static_cast<unsigned>(b), it, qsum, tmin, tmax);
+            }
         }
     }
 
@@ -1349,6 +1456,36 @@ private:
 
     SurfTable   surf_{};     ///< body state; center/quat = step-start anchor
     std::vector<StlDevice> stl_dev_;   ///< Stl mesh device arrays
+
+    /// Owning device copies of a body's conduction mesh + temperature
+    /// field (see surf/cond_mesh.hpp).  `q` is the nodal deposition
+    /// ledger tallied by k_move inside a coupling window.
+    struct CondDevice {
+        float*  nodes     = nullptr;
+        int*    bfaces    = nullptr;
+        int*    fvox_off  = nullptr;
+        int*    fvox_list = nullptr;
+        float*  T         = nullptr;    ///< nodal temperature field
+        double* q         = nullptr;    ///< nodal energy ledger [J]
+        CondDevice() = default;
+        CondDevice(const CondDevice&) = delete;
+        CondDevice& operator=(const CondDevice&) = delete;
+        CondDevice(CondDevice&& o) noexcept
+            : nodes(o.nodes), bfaces(o.bfaces), fvox_off(o.fvox_off),
+              fvox_list(o.fvox_list), T(o.T), q(o.q) {
+            o.nodes = nullptr; o.bfaces = nullptr;
+            o.fvox_off = o.fvox_list = nullptr;
+            o.T = nullptr; o.q = nullptr;
+        }
+        ~CondDevice() { cudaFree(nodes); cudaFree(bfaces);
+                        cudaFree(fvox_off); cudaFree(fvox_list);
+                        cudaFree(T); cudaFree(q); }
+    };
+    std::vector<CondDevice> cond_dev_;
+    /// host mirror of each conduction field (double for the FEM solve);
+    /// index = Config::cond index, shared by the bodies referencing it
+    std::vector<std::vector<double>> cond_host_T_;
+    int cond_every_ = 0;     ///< conduction window [steps], 0 = off
 
     std::unique_ptr<Arena> arena_;
     Particle*   p_[2] = {nullptr, nullptr};

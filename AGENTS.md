@@ -180,6 +180,28 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   zero out macroscopic fields.  When adding a new per-cell device buffer
   also add its bytes to `cell_bytes` in `allocate()` — the arena budget
   undercounts otherwise and `carve` throws std::bad_alloc at larger grids.
+- Internal conduction (`cond_mesh:` surface key, `surf/cond_mesh.hpp`):
+  a body-fitted Gmsh tet mesh (.msh v2.2/v4 ASCII; type-4 tets + type-2
+  boundary tris, coords in the body-local material frame relative to
+  `center`) fills the solid; P1 FEM lumped mass + CSR stiffness are
+  assembled once (`assemble_cond`, requires `kappa`/`rho`/`cp` > 0).
+  `k_move` hits locate the containing boundary face via a 3x3x3
+  face-bucket voxel scan (`surf::cond_face_at`, point projected for
+  barycentric weights — no DSMC-triangle/FEM-face mapping needed, works
+  for analytic shapes too), emit at the interpolated nodal `T_s`, and
+  deposit the net wall-frame energy `0.5*pm*(|v0-vw|^2 - |v1-vw|^2)`
+  onto the face's 3 nodes (double `cond_q` ledger).  Every
+  `run.cond_every` steps `update_conduction()` D2Hs the ledger,
+  MPI_Allreduce SUMs it (unconditional cadence on the replicated table
+  — collective-safe), runs one backward-Euler CG step
+  `(M/dt + K) T = (M/dt) T + q/dt` on the host mirror `cond_host_T_`,
+  and uploads `cond_T`.  `cond_every: 0` = one quasi-static solve at
+  the last step.  Bodies without `cond_mesh` keep the scalar-`T`
+  isothermal path exactly.  Pick `cond_every` so each boundary face
+  sees enough hits (>=1e2-1e3) AND `cond_every*dt << tau_cond =
+  rho*cp*L^2/kappa`.  Generate meshes with `tools/make_cond_sphere.sh`
+  (needs `Surface Loop`/`Volume` or gmsh only meshes the surface);
+  smoke case: `examples/cond_sphere3d.yaml`.
 
 ## Point particles (src/pp/, SPARTA fix point/particle port)
 
@@ -441,6 +463,8 @@ src/gas/       species.hpp (SpeciesTable + presets), collision.hpp
 src/bc/        boundary.hpp (BCKind, BCParams, face_axis/side)
 src/surf/      analytic_body.hpp (quadric+stl bodies, SurfTable, surf::*)
                stl_mesh.hpp (STL parse, SDF builder, host only)
+               cond_mesh.{hpp,cpp} (gmsh .msh parse, P1 FEM assembly,
+               backward-Euler CG solve, boundary-face voxel grid)
 src/device/    kernels.cu + device_ops.cuh (DeviceOps<Coll> facade)
 src/parallel/  mpi_env, nccl_comm, route_table, exchange (hybrid)
 src/io/        config (yaml), hdf5_writer, xdmf

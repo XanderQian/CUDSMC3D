@@ -11,6 +11,7 @@
 #include "gas/species.hpp"
 #include "surf/analytic_body.hpp"
 #include "surf/stl_mesh.hpp"
+#include "surf/cond_mesh.hpp"
 #include "mesh/octree_grid.hpp"
 
 namespace dsmc {
@@ -26,6 +27,12 @@ struct Config {
     // --- immersed surfaces ---------------------------------------------
     SurfTable surf{};                        ///< level-set bodies (analytic+STL)
     std::vector<surf::StlMesh> stl{};        ///< host meshes for Stl bodies
+    /// body-fitted conduction meshes (surfaces: cond_mesh); index via
+    /// AnalyticBody::cond (-1 = isothermal scalar-T body)
+    std::vector<surf::CondMesh> cond{};
+    /// DSMC steps between implicit conduction solves (multirate window);
+    /// 0 -> solve once per `steps` (a single quasi-static update)
+    int cond_every = 0;
 
     // --- gas ----------------------------------------------------------
     SpeciesTable gas{};                      ///< species table + fractions

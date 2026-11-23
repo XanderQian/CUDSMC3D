@@ -1,0 +1,50 @@
+# Internal-conduction smoke test: a cold conductive sphere (T=200 K)
+# sits in a uniform 400 K argon bath.  Gas molecules deposit net energy
+# onto the body-fitted Gmsh tet mesh (examples/sphere_cond.msh, built by
+# gmsh -3 on examples/sphere.stl); every cond_every steps the solver
+# reduces the nodal ledger and takes one implicit backward-Euler FEM
+# step.  With melamine-like kappa the surface warms fast while the
+# interior lags — watch the Tsurf=[min,max] spread in the `cond body0`
+# diagnostics line.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.015, 0.015, 0.015]     # 15 mm cube
+  cells: [32, 32, 32]
+
+surfaces:
+  - type: sphere
+    center: [0.0075, 0.0075, 0.0075]
+    radius: 0.0025              # matches sphere.stl/sphere_cond.msh
+    T: 200.0                    # cold sphere
+    alpha: 1.0
+    cond_mesh: examples/sphere_cond.msh
+    kappa: 0.35                 # melamine-like [W/(m K)]
+    rho: 1500.0                 # [kg/m^3]
+    cp: 1100.0                  # [J/(kg K)]
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 400.0
+  n0: 1.0e22                    # dense-ish so deposition is fast
+  v0: [0.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: wall_diffuse, T: 400.0}
+  x+: {type: wall_diffuse, T: 400.0}
+  y-: {type: wall_diffuse, T: 400.0}
+  y+: {type: wall_diffuse, T: 400.0}
+  z-: {type: wall_diffuse, T: 400.0}
+  z+: {type: wall_diffuse, T: 400.0}
+
+run:
+  steps: 3000
+  dt: 1.0e-7
+  ppc: 50
+  cond_every: 500               # implicit conduction solve each window
+  sample_every: 50
+  diag_every: 250
+  output_every: 3000
+  seed: 12345
+  collision_model: vss
+  exchange: auto

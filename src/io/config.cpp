@@ -100,6 +100,7 @@ SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
 /// `free_rot` are 0/1 masks gating each DOF (default all free).
 AnalyticBody parse_surface(const YAML::Node& s, Config& c, Real min_dx) {
     AnalyticBody b{};
+    b.cond = -1;
     const std::string type =
         s["type"] ? s["type"].as<std::string>() : "";
     const auto cen = vec3r(s["center"], {0, 0, 0});
@@ -263,6 +264,25 @@ AnalyticBody parse_surface(const YAML::Node& s, Config& c, Real min_dx) {
                     "surfaces: free rotation on axis " +
                     std::to_string(i) + " needs inertia > 0");
     }
+
+    // ---- internal conduction (body-fitted Gmsh tet mesh) --------------
+    // cond_mesh: path to an ASCII .msh (v2.2/v4) filling the solid with
+    // tets + boundary tris, coordinates in the body-local frame relative
+    // to `center`.  Enables the nodal temperature field: hits deposit
+    // energy onto boundary-face nodes and re-emit at the local T_s.
+    if (const auto cm = s["cond_mesh"]) {
+        const std::string file = cm.as<std::string>();
+        const double kap = get<Real>(s, "kappa", -1.0);
+        const double rho = get<Real>(s, "rho",   -1.0);
+        const double cp  = get<Real>(s, "cp",    -1.0);
+        if (kap <= 0.0 || rho <= 0.0 || cp <= 0.0)
+            throw std::runtime_error(
+                "surfaces: cond_mesh needs kappa/rho/cp > 0");
+        const double fdx = get<Real>(s, "cond_vox_dx", 0.0);
+        c.cond.push_back(surf::load_cond_gmsh(file));
+        surf::assemble_cond(c.cond.back(), kap, rho, cp, fdx);
+        b.cond = static_cast<std::int8_t>(c.cond.size() - 1);
+    }
     return b;
 }
 
@@ -399,6 +419,7 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             c.exchange        = get<std::string>(r, "exchange", c.exchange);
             c.output_prefix   = get<std::string>(r, "output_prefix",
                                                  c.output_prefix);
+            c.cond_every      = get<int>(r, "cond_every", c.cond_every);
         }
         if (c.collision_model != "vss" && c.collision_model != "vhs")
             return std::unexpected("run.collision_model must be vss|vhs");

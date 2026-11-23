@@ -1,0 +1,48 @@
+# Finite-kappa dipole check: conductive sphere between diffuse
+# hot (x-, 400 K) and cold (x+, 200 K) walls in a uniform-T0=300 K
+# argon bath.  Nonuniform surface energy deposition feeds the Gmsh
+# tet mesh; after a few conduction windows the nodal field should
+# show a hot->cold surface temperature gradient (dipole) — with the
+# Tsurf=[min,max] spread roughly tracking gas-side hot/cold asymmetry.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.02, 0.02, 0.02]      # 20 mm cube
+  cells: [32, 32, 32]
+
+surfaces:
+  - type: sphere
+    center: [0.010, 0.010, 0.010]
+    radius: 0.0025
+    T: 300.0
+    alpha: 1.0
+    cond_mesh: examples/sphere_cond.msh
+    kappa: 0.35                 # melamine-like
+    rho: 1500.0
+    cp: 1100.0
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e22
+  v0: [0.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: wall_diffuse, T: 400.0}   # hot wall
+  x+: {type: wall_diffuse, T: 200.0}   # cold wall
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 3000
+  dt: 1.0e-7
+  ppc: 50
+  cond_every: 500
+  sample_every: 50
+  diag_every: 250
+  output_every: 3000
+  seed: 12345
+  collision_model: vss
+  exchange: auto

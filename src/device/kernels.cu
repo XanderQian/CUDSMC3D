@@ -449,8 +449,19 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                         0xBEEF + static_cast<std::uint64_t>(step));
                         seeded = true; }
                     const float v0[3] = {v[0], v[1], v[2]};
+                    // conductive body: emission temperature and the
+                    // deposition target both come from the boundary face
+                    // under the contact point (body-local material frame)
+                    float T_s = surf.body[b].T;
+                    int cf = -1; float cw[3] = {0.f, 0.f, 0.f};
+                    if (bb.cond_T) {
+                        float lq[3];
+                        surf::to_local(bb, xq, lq);
+                        cf = surf::cond_face_at(bb, lq, cw);
+                        if (cf >= 0) T_s = surf::cond_face_T(bb, cf, cw);
+                    }
                     const float sig_w = sqrtf(static_cast<float>(kBoltzmann)*
-                        surf.body[b].T / static_cast<float>(
+                        T_s / static_cast<float>(
                             gas.sp[q.species].mass));
                     surface_response(q, nrm, surf.body[b].alpha, vwall,
                                      sig_w, rng);
@@ -460,6 +471,18 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                     const float pm = static_cast<float>(
                         gas.sp[q.species].mass) * fn;
                     tally_impulse(body_ft, b, pm, v0, v, lever);
+                    if (cf >= 0) {
+                        // net energy into the solid, wall frame: specular
+                        // reflections conserve |v-vw| and deposit nothing
+                        const double dE = 0.5 * pm *
+                            ((v0[0]-vwall[0])*(v0[0]-vwall[0]) +
+                             (v0[1]-vwall[1])*(v0[1]-vwall[1]) +
+                             (v0[2]-vwall[2])*(v0[2]-vwall[2]) -
+                             (v[0]-vwall[0])*(v[0]-vwall[0]) -
+                             (v[1]-vwall[1])*(v[1]-vwall[1]) -
+                             (v[2]-vwall[2])*(v[2]-vwall[2]));
+                        surf::cond_deposit(bb, cf, cw, dE);
+                    }
                 }
             }
         }
@@ -611,13 +634,33 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
             if (!seeded) { rng.seed(seed, i, 0xBEEF +
                 static_cast<std::uint64_t>(step)); seeded = true; }
             const float v0[3] = {v[0], v[1], v[2]};
+            // conductive body: local surface temperature + deposition
+            // face under the contact point (body-local material frame)
+            float T_s = body.T;
+            int cf = -1; float cw[3] = {0.f, 0.f, 0.f};
+            if (bb.cond_T) {
+                float lq[3];
+                surf::to_local(bb, xc, lq);
+                cf = surf::cond_face_at(bb, lq, cw);
+                if (cf >= 0) T_s = surf::cond_face_T(bb, cf, cw);
+            }
             const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
-                body.T / static_cast<float>(gas.sp[q.species].mass));
+                T_s / static_cast<float>(gas.sp[q.species].mass));
             surface_response(q, nrm, body.alpha, vwall, sig_w, rng);
             v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
             v[2]=static_cast<float>(q.v[2]);
             const float pm = static_cast<float>(gas.sp[q.species].mass) * fn;
             tally_impulse(body_ft, h_body, pm, v0, v, lever);
+            if (cf >= 0) {
+                const double dE = 0.5 * pm *
+                    ((v0[0]-vwall[0])*(v0[0]-vwall[0]) +
+                     (v0[1]-vwall[1])*(v0[1]-vwall[1]) +
+                     (v0[2]-vwall[2])*(v0[2]-vwall[2]) -
+                     (v[0]-vwall[0])*(v[0]-vwall[0]) -
+                     (v[1]-vwall[1])*(v[1]-vwall[1]) -
+                     (v[2]-vwall[2])*(v[2]-vwall[2]));
+                surf::cond_deposit(bb, cf, cw, dE);
+            }
             exclude = h_body;
             // nudge off the surface so the next segment cannot re-hit
             x[0] += nrm[0]*geom_tol; x[1] += nrm[1]*geom_tol;
