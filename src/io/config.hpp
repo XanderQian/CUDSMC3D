@@ -33,6 +33,8 @@ struct Config {
     /// DSMC steps between implicit conduction solves (multirate window);
     /// 0 -> solve once per `steps` (a single quasi-static update)
     int cond_every = 0;
+    /// nodal-field CSV dump cadence [steps] (rank 0, body-local coords)
+    int cond_out_every = 0;
 
     // --- gas ----------------------------------------------------------
     SpeciesTable gas{};                      ///< species table + fractions

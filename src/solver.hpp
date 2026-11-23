@@ -380,6 +380,7 @@ private:
             bd.cond_q         = d.q;
             bd.cond_nnode     = nn;
             bd.cond_nface     = cm.nface();
+            bd.cond_dim       = static_cast<std::uint8_t>(cm.dim);
             for (int i = 0; i < 3; ++i) {
                 bd.cond_fvox_n[i]  = cm.fvox_n[i];
                 bd.cond_fvox_lo[i] = cm.fvox_lo[i];
@@ -432,6 +433,21 @@ private:
                     "  cond body%u: cg=%d  Qwin=%+.4e J  "
                     "Tsurf=[%.2f, %.2f] K\n",
                     static_cast<unsigned>(b), it, qsum, tmin, tmax);
+                // periodic nodal-field snapshot for post-processing:
+                // <output_prefix>_cond_b<b>_<step>.csv rows are
+                // "x,y,z,T" in body-local coordinates
+                if (cfg_.cond_out_every > 0 &&
+                    step_ % cfg_.cond_out_every == 0) {
+                    const std::string path = std::format(
+                        "{}_cond_b{}_{:07d}.csv", cfg_.output_prefix,
+                        static_cast<unsigned>(b), step_);
+                    std::ofstream f(path);
+                    f << "x,y,z,T\n";
+                    for (int i = 0; i < nn; ++i)
+                        f << cm.nodes[3*i] << ',' << cm.nodes[3*i+1]
+                          << ',' << cm.nodes[3*i+2] << ',' << T[i]
+                          << '\n';
+                }
             }
         }
     }

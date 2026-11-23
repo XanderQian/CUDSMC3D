@@ -26,12 +26,18 @@
 namespace dsmc::surf {
 
 /// One body's internal conduction mesh (body-local coordinates).
+/// dim=3: tets + boundary triangles;  dim=2: triangles + boundary edges
+/// (a planar mesh of the body's cross-section, conduction per unit
+/// depth scaled by `extrude` [m] so deposits stay in real joules).
 struct CondMesh {
+    int                dim = 3;
     // ---- mesh -------------------------------------------------------
-    std::vector<float> nodes;    ///< [3*nnode] vertex coords
-    std::vector<int>   tets;     ///< [4*ntet]  volume connectivity
-    std::vector<int>   bfaces;   ///< [3*nface] boundary connectivity
+    std::vector<float> nodes;    ///< [3*nnode] vertex coords (z=0 in 2-D)
+    std::vector<int>   tets;     ///< [dim+1]*nel volume/area connectivity
+    std::vector<int>   bfaces;   ///< [dim]*nface boundary connectivity
+    std::vector<int>   lines;    ///< type-1 elements (dim-2 boundary src)
     double             volume = 0.0;   ///< sum of tet volumes [m^3]
+    double             extrude = 1.0;  ///< 2-D depth for energetics [m]
 
     // ---- material ---------------------------------------------------
     double kappa = 0.0;          ///< solid conductivity [W/(m K)]
@@ -55,8 +61,8 @@ struct CondMesh {
     std::vector<int>   fvox_list;   ///< face indices per voxel
 
     int nnode() const { return static_cast<int>(nodes.size() / 3); }
-    int ntet()  const { return static_cast<int>(tets.size() / 4); }
-    int nface() const { return static_cast<int>(bfaces.size() / 3); }
+    int nelem() const { return static_cast<int>(tets.size() / (dim + 1)); }
+    int nface() const { return static_cast<int>(bfaces.size() / dim); }
 };
 
 /// Parse an ASCII Gmsh .msh file (v2.2 or v4.x) keeping nodes, type-4

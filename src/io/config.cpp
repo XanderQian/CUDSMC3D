@@ -280,6 +280,12 @@ AnalyticBody parse_surface(const YAML::Node& s, Config& c, Real min_dx) {
                 "surfaces: cond_mesh needs kappa/rho/cp > 0");
         const double fdx = get<Real>(s, "cond_vox_dx", 0.0);
         c.cond.push_back(surf::load_cond_gmsh(file));
+        // 2-D planar meshes conduct per unit depth; scale by the solid's
+        // physical extrusion length so deposits stay in real joules.
+        // Default: the domain's z extent (the slab a z-extruded circle/
+        // ellipse actually represents in the gas).
+        c.cond.back().extrude = get<Real>(
+            s, "cond_extrude", c.hi[2] - c.lo[2]);
         surf::assemble_cond(c.cond.back(), kap, rho, cp, fdx);
         b.cond = static_cast<std::int8_t>(c.cond.size() - 1);
     }
@@ -420,6 +426,8 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             c.output_prefix   = get<std::string>(r, "output_prefix",
                                                  c.output_prefix);
             c.cond_every      = get<int>(r, "cond_every", c.cond_every);
+            c.cond_out_every  = get<int>(r, "cond_out_every",
+                                         c.cond_out_every);
         }
         if (c.collision_model != "vss" && c.collision_model != "vhs")
             return std::unexpected("run.collision_model must be vss|vhs");

@@ -84,6 +84,10 @@ void parse_elems_v4(std::ifstream& f, CondMesh& m, const std::string& path,
                 for (int k = 0; k < 3; ++k) {
                     long long t; f >> t; m.bfaces.push_back(remap(t));
                 }
+            } else if (etype == 1) {   // 2-node line (2-D boundary)
+                for (int k = 0; k < 2; ++k) {
+                    long long t; f >> t; m.lines.push_back(remap(t));
+                }
             } else {
                 // unknown element type: skip its nodes.  Gmsh node counts
                 // per type — only a handful are needed for skipping.
@@ -134,7 +138,8 @@ void parse_elems_v2(std::ifstream& f, CondMesh& m, const std::string& path,
         int etype = 0, ntags = 0;
         f >> etag >> etype >> ntags;
         for (int k = 0; k < ntags; ++k) { long long t; f >> t; }
-        const int nn = (etype == 4) ? 4 : (etype == 2) ? 3 : 0;
+        const int nn = (etype == 4) ? 4 : (etype == 2) ? 3
+                     : (etype == 1) ? 2 : 0;
         if (etype == 4)
             for (int k = 0; k < nn; ++k) {
                 long long t; f >> t; m.tets.push_back(remap(t));
@@ -142,6 +147,10 @@ void parse_elems_v2(std::ifstream& f, CondMesh& m, const std::string& path,
         else if (etype == 2)
             for (int k = 0; k < nn; ++k) {
                 long long t; f >> t; m.bfaces.push_back(remap(t));
+            }
+        else if (etype == 1)
+            for (int k = 0; k < nn; ++k) {
+                long long t; f >> t; m.lines.push_back(remap(t));
             }
         else {
             // common types; skip the rest of the line
@@ -179,8 +188,17 @@ CondMesh load_cond_gmsh(const std::string& path) {
     read_section(f, "$Elements", path);
     if (v4) parse_elems_v4(f, m, path, tag2idx);
     else    parse_elems_v2(f, m, path, tag2idx);
-    if (m.tets.empty())  fail(path, "no tetrahedra (type 4) found");
-    if (m.bfaces.empty()) fail(path, "no boundary triangles (type 2)");
+    if (m.tets.empty() && !m.bfaces.empty() && !m.lines.empty()) {
+        // no tets but triangles + lines: a 2-D mesh — triangles are the
+        // interior elements, lines the boundary edges
+        m.dim = 2;
+        m.tets   = m.bfaces;    // 3 ints per element
+        m.bfaces = m.lines;     // 2 ints per boundary edge
+    }
+    if (m.tets.empty())  fail(path, "no tetrahedra (type 4) or "
+                                  "triangles (type 2) found");
+    if (m.bfaces.empty()) fail(path, "no boundary elements "
+                                   "(type 2 tris / type 1 lines)");
     return m;
 }
 
@@ -232,10 +250,55 @@ void tet_grads(const float* p, double g[4][3], double& vol) {
         g[0][d] = -(g[1][d] + g[2][d] + g[3][d]);
 }
 
+/// P1 triangle shape gradients (xy plane) + signed*2 area via det.
+void tri_grads(const float* p, double g[3][3], double& area) {
+    const double det =
+        (p[3]-p[0])*(p[7]-p[1]) - (p[6]-p[0])*(p[4]-p[1]);
+    area = std::abs(det) * 0.5;
+    g[0][0] = (p[4]-p[7]) / det;  g[0][1] = (p[6]-p[3]) / det;
+    g[1][0] = (p[7]-p[1]) / det;  g[1][1] = (p[0]-p[6]) / det;
+    g[2][0] = (p[1]-p[4]) / det;  g[2][1] = (p[3]-p[0]) / det;
+    for (int i = 0; i < 3; ++i) g[i][2] = 0.0;
+}
+
 } // namespace
 
 void assemble_cond(CondMesh& m, double kappa, double rho, double cp,
                    double fvox_dx) {
+    // ---- compact: drop nodes not referenced by any element --------------
+    // Gmsh writes entity nodes (arc endpoints, geometry points, ghost
+    // nodes) that are not part of the volume/surface connectivity; a
+    // node with zero lumped mass would singular the Jacobi solve.
+    {
+        const int nn0 = m.nnode();
+        std::vector<char> used(nn0, 0);
+        for (int t : m.tets) used[t] = 1;
+        std::vector<int> remap(nn0, -1);
+        std::vector<float> compact;
+        compact.reserve(m.nodes.size());
+        for (int i = 0; i < nn0; ++i) {
+            if (!used[i]) continue;
+            remap[i] = static_cast<int>(compact.size() / 3);
+            compact.insert(compact.end(), m.nodes.begin() + 3 * i,
+                           m.nodes.begin() + 3 * i + 3);
+        }
+        if (compact.size() != m.nodes.size()) {
+            for (int& t : m.tets) t = remap[t];
+            std::vector<int> faces;
+            faces.reserve(m.bfaces.size());
+            for (int f = 0; f < m.nface(); ++f) {
+                bool ok = true;
+                for (int k = 0; k < m.dim; ++k)
+                    ok &= remap[m.bfaces[m.dim * f + k]] >= 0;
+                if (!ok) continue;   // boundary elem on a dropped node
+                for (int k = 0; k < m.dim; ++k)
+                    faces.push_back(remap[m.bfaces[m.dim * f + k]]);
+            }
+            m.nodes  = std::move(compact);
+            m.bfaces = std::move(faces);
+        }
+    }
+
     const int n = m.nnode();
     m.kappa  = kappa;
     m.rho_cp = rho * cp;
@@ -245,25 +308,33 @@ void assemble_cond(CondMesh& m, double kappa, double rho, double cp,
     // ---- accumulate element contributions --------------------------------
     std::vector<std::vector<std::pair<int, double>>> rows(n);
 
-    for (int t = 0; t < m.ntet(); ++t) {
-        const int* c = &m.tets[4 * t];
-        const float* p[4];
+    const int npe = m.dim + 1;          // nodes per element
+    for (int t = 0; t < m.nelem(); ++t) {
+        const int* c = &m.tets[npe * t];
         float pp[12];
-        for (int i = 0; i < 4; ++i) {
-            p[i] = &m.nodes[3 * c[i]];
-            for (int d = 0; d < 3; ++d) pp[3 * i + d] = p[i][d];
+        for (int i = 0; i < npe; ++i)
+            for (int d = 0; d < 3; ++d)
+                pp[3 * i + d] = m.nodes[3 * c[i] + d];
+        double g[4][3] = {}, vol = 0.0, mv = 0.0, kf = 0.0;
+        if (m.dim == 3) {
+            tet_grads(pp, g, vol);
+            mv = m.rho_cp * vol * 0.25;
+            kf = kappa * vol;
+        } else {                        // 2-D triangle, extrude depth
+            double a = 0.0;
+            tri_grads(pp, g, a);
+            vol = a * m.extrude;
+            mv = m.rho_cp * vol / 3.0;
+            kf = kappa * m.extrude * a;
         }
-        double g[4][3], vol = 0.0;
-        tet_grads(pp, g, vol);
         if (vol <= 0.0)
-            throw std::runtime_error("cond_mesh: degenerate tet " +
+            throw std::runtime_error("cond_mesh: degenerate element " +
                                      std::to_string(t));
         m.volume += vol;
-        const double mv = m.rho_cp * vol * 0.25;   // lumped quarter share
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < npe; ++i) {
             m.lumpM[c[i]] += mv;
-            for (int j = 0; j < 4; ++j) {
-                const double kv = kappa * vol *
+            for (int j = 0; j < npe; ++j) {
+                const double kv = kf *
                     (g[i][0]*g[j][0] + g[i][1]*g[j][1] + g[i][2]*g[j][2]);
                 auto& r = rows[c[i]];
                 bool found = false;
@@ -308,12 +379,12 @@ void assemble_cond(CondMesh& m, double kappa, double rho, double cp,
     const int nv = m.fvox_n[0] * m.fvox_n[1] * m.fvox_n[2];
     std::vector<int> cnt(nv + 1, 0);
     auto vox_range = [&](int f, int i0[3], int i1[3]) {
-        const float* a = &m.nodes[3 * m.bfaces[3 * f + 0]];
-        const float* b = &m.nodes[3 * m.bfaces[3 * f + 1]];
-        const float* c2 = &m.nodes[3 * m.bfaces[3 * f + 2]];
         for (int d = 0; d < 3; ++d) {
-            const float mn = std::min({a[d], b[d], c2[d]});
-            const float mx = std::max({a[d], b[d], c2[d]});
+            float mn = m.nodes[3 * m.bfaces[m.dim * f] + d], mx = mn;
+            for (int k = 1; k < m.dim; ++k) {
+                const float v = m.nodes[3 * m.bfaces[m.dim * f + k] + d];
+                mn = std::min(mn, v); mx = std::max(mx, v);
+            }
             i0[d] = std::clamp(static_cast<int>(std::floor(
                 (mn - m.fvox_lo[d]) / m.fvox_dx)), 0, m.fvox_n[d] - 1);
             i1[d] = std::clamp(static_cast<int>(std::floor(

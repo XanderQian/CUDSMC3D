@@ -1,0 +1,39 @@
+# 2-D conductive circle in a rarefied thermal gradient — the disk_cond.msh
+# planar mesh fills the circle; deposits spread across its boundary EDGE
+# nodes, conduction runs per unit depth scaled by the domain's z-extent.
+domain:
+  lo: [0, 0, 0]
+  hi: [0.02, 0.02, 0.0003125]       # one cell in z (2-D slab)
+  cells: [64, 64, 1]
+gas:
+  species: {name: Ar}
+  n0: 1.0e22
+  t0: 300
+  v0: [0, 0, 0]
+boundaries:
+  xlo: {type: wall, T: 400}
+  xhi: {type: wall, T: 200}
+  ylo: {type: periodic}
+  yhi: {type: periodic}
+  zlo: {type: periodic}
+  zhi: {type: periodic}
+surfaces:
+  - type: circle
+    center: [0.01, 0.01, 0.00015625]
+    radius: 0.0025
+    T: 300
+    alpha: 1.0
+    mass: 0
+    cond_mesh: examples/disk_cond.msh
+    kappa: 0.35
+    rho: 1500
+    cp: 1100
+run:
+  steps: 20000
+  dt: 1.0e-7
+  ppc: 80
+  cond_every: 500
+  cond_out_every: 5000
+  diag_every: 500
+  output_every: 20000
+  output_prefix: output/cond_circle2d

@@ -181,10 +181,16 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   also add its bytes to `cell_bytes` in `allocate()` — the arena budget
   undercounts otherwise and `carve` throws std::bad_alloc at larger grids.
 - Internal conduction (`cond_mesh:` surface key, `surf/cond_mesh.hpp`):
-  a body-fitted Gmsh tet mesh (.msh v2.2/v4 ASCII; type-4 tets + type-2
-  boundary tris, coords in the body-local material frame relative to
-  `center`) fills the solid; P1 FEM lumped mass + CSR stiffness are
-  assembled once (`assemble_cond`, requires `kappa`/`rho`/`cp` > 0).
+  a body-fitted Gmsh mesh (.msh v2.2/v4 ASCII; 3-D = type-4 tets +
+  type-2 boundary tris; 2-D planar = type-2 tris + type-1 boundary
+  edges, auto-detected; coords in the body-local material frame
+  relative to `center`) fills the solid; P1 FEM lumped mass + CSR
+  stiffness are assembled once (`assemble_cond`, requires
+  `kappa`/`rho`/`cp` > 0).  2-D meshes conduct per unit depth scaled
+  by `cond_extrude` (default = domain z extent).  `assemble_cond`
+  compacts out nodes not referenced by any element — Gmsh entity
+  nodes (arc centres/endpoints) would otherwise get zero lumped mass
+  and singular the Jacobi solve (whole field -> NaN).
   `k_move` hits locate the containing boundary face via a 3x3x3
   face-bucket voxel scan (`surf::cond_face_at`, point projected for
   barycentric weights — no DSMC-triangle/FEM-face mapping needed, works

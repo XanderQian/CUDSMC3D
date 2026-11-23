@@ -457,7 +457,9 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                     if (bb.cond_T) {
                         float lq[3];
                         surf::to_local(bb, xq, lq);
-                        cf = surf::cond_face_at(bb, lq, cw);
+                        cf = (bb.cond_dim == 2)
+                                 ? surf::cond_edge_at(bb, lq, cw)
+                                 : surf::cond_face_at(bb, lq, cw);
                         if (cf >= 0) T_s = surf::cond_face_T(bb, cf, cw);
                     }
                     const float sig_w = sqrtf(static_cast<float>(kBoltzmann)*
@@ -641,7 +643,9 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
             if (bb.cond_T) {
                 float lq[3];
                 surf::to_local(bb, xc, lq);
-                cf = surf::cond_face_at(bb, lq, cw);
+                cf = (bb.cond_dim == 2)
+                         ? surf::cond_edge_at(bb, lq, cw)
+                         : surf::cond_face_at(bb, lq, cw);
                 if (cf >= 0) T_s = surf::cond_face_T(bb, cf, cw);
             }
             const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *

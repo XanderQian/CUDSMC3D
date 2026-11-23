@@ -1,0 +1,49 @@
+# 4xV100 production: finite-kappa conductive sphere between diffuse
+# hot (x-, 400 K) / cold (x+, 200 K) walls in Ar — the resolved-body
+# route to the Jansen-2025 conductivity-ratio dependence of F_Th.
+# 300k steps ~= 30 ms sim time ~ tau_cond of a melamine sphere; 600
+# conduction windows (cond_every=500) + 12 nodal-field CSV dumps.
+domain:
+  lo:   [0.0, 0.0, 0.0]
+  hi:   [0.02, 0.02, 0.02]
+  cells: [64, 64, 64]
+
+surfaces:
+  - type: sphere
+    center: [0.010, 0.010, 0.010]
+    radius: 0.0025
+    T: 300.0
+    alpha: 1.0
+    cond_mesh: examples/sphere_cond.msh
+    kappa: 0.35
+    rho: 1500.0
+    cp: 1100.0
+
+gas:
+  species: {name: Ar}
+  fn: 0.0
+  t0: 300.0
+  n0: 1.0e22
+  v0: [0.0, 0.0, 0.0]
+
+boundaries:
+  x-: {type: wall_diffuse, T: 400.0}
+  x+: {type: wall_diffuse, T: 200.0}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+
+run:
+  steps: 300000
+  dt: 1.0e-7
+  ppc: 150
+  cond_every: 500
+  cond_out_every: 25000
+  sample_every: 50
+  diag_every: 1000
+  output_every: 25000
+  output_prefix: output/cond_dipole
+  seed: 20251123
+  collision_model: vss
+  exchange: auto

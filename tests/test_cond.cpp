@@ -43,7 +43,7 @@ TEST_CASE("cond_mesh parses a v2.2 gmsh file", "[cond]") {
     write_unit_tet(path);
     CondMesh m = load_cond_gmsh(path);
     REQUIRE(m.nnode() == 4);
-    REQUIRE(m.ntet() == 1);
+    REQUIRE(m.nelem() == 1);
     REQUIRE(m.nface() == 4);
     // node 2 should sit at x=1
     REQUIRE(m.nodes[3] == 1.0f);
@@ -135,6 +135,49 @@ TEST_CASE("cond_mesh solves a v4 file too", "[cond]") {
     }
     CondMesh m = load_cond_gmsh(path);
     REQUIRE(m.nnode() == 4);
-    REQUIRE(m.ntet() == 1);
+    REQUIRE(m.nelem() == 1);
     REQUIRE(m.nface() == 4);
+}
+
+TEST_CASE("cond_mesh 2-D: unit-square tris + boundary edges", "[cond]") {
+    const char* path = "/tmp/dsmc_cond_sq2d.msh";
+    {
+        std::ofstream f(path);
+        // unit square split along the diagonal: 2 tris + 4 boundary
+        // edges (v2.2, type 2 tris, type 1 lines)
+        f << "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n"
+             "$Nodes\n4\n"
+             "1 0 0 0\n2 1 0 0\n3 1 1 0\n4 0 1 0\n"
+             "$EndNodes\n"
+             "$Elements\n6\n"
+             "1 1 0 1 2\n"      // bottom edge
+             "2 1 0 2 3\n"      // right
+             "3 1 0 3 4\n"      // top
+             "4 1 0 4 1\n"      // left
+             "5 2 0 1 2 4\n"    // tri 1
+             "6 2 0 2 3 4\n"    // tri 2
+             "$EndElements\n";
+    }
+    CondMesh m = load_cond_gmsh(path);
+    REQUIRE(m.dim == 2);
+    REQUIRE(m.nnode() == 4);
+    REQUIRE(m.nelem() == 2);
+    REQUIRE(m.nface() == 4);
+    m.extrude = 0.5;
+    const double kap = 4.0, rho = 1000.0, cp = 800.0;
+    assemble_cond(m, kap, rho, cp, 0.0);
+    // volume = area * extrude = 1 * 0.5
+    REQUIRE_THAT(m.volume, WithinAbs(0.5, 1e-12));
+    // lumped mass shares: corner nodes each see A/3*extrude total
+    // node 1 touches 1 tri, node 2 touches 2, etc.
+    double Mtot = 0.0;
+    for (int i = 0; i < 4; ++i) Mtot += m.lumpM[i];
+    REQUIRE_THAT(Mtot, WithinAbs(rho * cp * 0.5, 1e-9));
+    // energy conservation through one backward-Euler step
+    std::vector<double> T(4, 300.0), q(4, 0.0);
+    q[0] = 50.0;
+    cond_solve_step(m, T, q, 0.5);
+    double e1 = 0.0;
+    for (int i = 0; i < 4; ++i) e1 += m.lumpM[i] * T[i];
+    REQUIRE_THAT(e1, WithinAbs(rho * cp * 0.5 * 300.0 + 50.0, 1e-3));
 }
