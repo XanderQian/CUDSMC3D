@@ -8,6 +8,7 @@
 #include <yaml-cpp/yaml.h>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include "io/config.hpp"
 
@@ -349,6 +350,8 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
     try {
         const YAML::Node root = YAML::LoadFile(path);
 
+        c.axisymmetric = get<bool>(root, "axisymmetric", false);
+        c.radial_weight = c.axisymmetric && get<bool>(root, "radial_weight", true);
         // ---- domain ----
         if (const auto d = root["domain"]) {
             c.lo  = vec3r(d["lo"], c.lo);
@@ -360,6 +363,14 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
         for (int i = 0; i < 3; ++i)
             if (!(c.hi[i] > c.lo[i]) || c.cells[i] <= 0)
                 return std::unexpected("domain: need hi > lo and cells > 0");
+
+        if (c.axisymmetric) {
+            if (c.cells[2] != 1 || c.lo[1] != 0.)
+                return std::unexpected("axisymmetric requires nz == 1 and y_min == 0");
+            if (c.lo[2] > 0 || c.hi[2] <= 0)
+                return std::unexpected("axisymmetric dummy z interval must contain 0");
+            for (auto& p : c.axis.port) p.hi = c.hi[1];
+        }
 
         // ---- gas ----
         SpeciesTable& gas = c.gas;
@@ -391,8 +402,8 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             c.v0 = vec3(g["v0"], c.v0);
             c.ic = get<std::string>(g, "ic", c.ic);
             c.ic_u0 = get<Real>(g, "ic_u0", c.ic_u0);
-            if (c.ic != "uniform" && c.ic != "tgv")
-                throw std::runtime_error("gas: ic must be uniform|tgv");
+            if (c.ic != "uniform" && c.ic != "tgv" && !(c.axisymmetric && c.ic == "vacuum"))
+                throw std::runtime_error("gas.ic must be uniform, tgv or axisymmetric vacuum");
             if (c.ic == "tgv" && c.ic_u0 <= 0.0)
                 throw std::runtime_error("gas: ic tgv needs ic_u0 > 0");
         }
@@ -446,11 +457,31 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
 
         // ---- boundaries ----
         for (std::size_t f = 0; f < 6; ++f) c.bc_kind[f] = BCKind::WallDiffuse;
+        if (c.axisymmetric) c.bc_kind[4] = c.bc_kind[5] = BCKind::Periodic;
+        auto wall_kind = [](const YAML::Node& node, const char* key, const char* fallback) {
+            auto kind = parse_kind(get<std::string>(node, key, fallback));
+            if (kind != BCKind::WallSpecular && kind != BCKind::WallDiffuse)
+                throw std::runtime_error("axisymmetric wall must be specular or diffuse");
+            return kind;
+        };
         if (const auto b = root["boundaries"]) {
             for (std::size_t f = 0; f < 6; ++f) {
                 const auto fb = b[kFaceNames[f]];
                 if (!fb) continue;
-                c.bc_kind[f]  = parse_kind(fb["type"].as<std::string>());
+                auto type = fb["type"].as<std::string>();
+                c.bc_kind[f] = (c.axisymmetric && f == 2 && type == "axis")
+                              ? BCKind::WallSpecular : parse_kind(type);
+                if (fb["inlet_r_min"] || fb["inlet_r_max"] || fb["outside"]) {
+                    if (!c.axisymmetric || f > 1 || c.bc_kind[f] != BCKind::Inlet)
+                        return std::unexpected("inlet radius mask requires an axisymmetric x inlet");
+                    auto& p = c.axis.port[f];
+                    p.lo = get<double>(fb, "inlet_r_min", 0.);
+                    p.hi = get<double>(fb, "inlet_r_max", c.hi[1]);
+                    p.T = get<double>(fb, "T_wall", 300.);
+                    p.wall = wall_kind(fb, "outside", "specular");
+                    if (!(p.lo >= 0 && p.lo < p.hi && p.hi <= c.hi[1] && p.T > 0))
+                        return std::unexpected("invalid inlet radial interval or T_wall");
+                }
                 c.bc[f].T     = get<Real>(fb, "T", c.bc[f].T);
                 c.bc[f].vel   = vec3(fb["vel"], c.bc[f].vel);
                 c.bc[f].n_in  = get<Real>(fb, "n_in", c.bc[f].n_in);
@@ -464,6 +495,26 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             if (pl != pr)
                 return std::unexpected(
                     "boundaries: periodic needs both faces of an axis");
+        }
+
+        if (const auto node = root["nozzle"]) {
+            if (!c.axisymmetric || c.bc_kind[0] == BCKind::Periodic)
+                return std::unexpected("nozzle requires axisymmetric nonperiodic x");
+            auto& n = c.axis.nozzle;
+            n.start = c.lo[0];
+            n.end = node["x_end"].as<double>();
+            n.radius = node["r_in"].as<double>();
+            double exit = node["r_out"].as<double>();
+            n.wall = wall_kind(node, "wall", "diffuse");
+            n.T = get<double>(node, "T_wall", 300.);
+            if (!(n.end > n.start && n.end <= c.hi[0] && n.radius > 0 &&
+                  n.radius <= c.hi[1] && exit > 0 && exit <= c.hi[1] && n.T > 0))
+                return std::unexpected("invalid nozzle dimensions or T_wall");
+            n.slope = (exit - n.radius) / (n.end - n.start);
+            c.axis.port[0].hi = std::min(n.radius, c.axis.port[0].hi);
+            if (n.end == c.hi[0]) c.axis.port[1].hi = std::min(exit, c.axis.port[1].hi);
+            for (auto& p : c.axis.port)
+                if (p.lo >= p.hi) return std::unexpected("nozzle blocks inlet");
         }
 
         // ---- immersed analytic surfaces ----
@@ -486,6 +537,7 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
 
         // ---- run ----
         if (const auto r = root["run"]) {
+            c.collision_subcells = get<bool>(r, "collision_subcells", false);
             c.steps         = get<int>(r, "steps", c.steps);
             c.dt            = get<Real>(r, "dt", c.dt);
             c.ppc           = get<int>(r, "ppc", c.ppc);
@@ -787,12 +839,41 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             if (B.leaf_w < 0.0)
                 return std::unexpected("balance.leaf_w must be >=0");
         }
+        if (c.collision_subcells && (!c.axisymmetric || c.cluster.on || c.axis.nozzle.active()
+            || gas.n != 1 || gas.sp[0].zeta_rot || gas.sp[0].zeta_vib ||
+            Count(c.cells[0]) * c.cells[1] > (1<<23)))
+            return std::unexpected("run.collision_subcells requires axisymmetric pure monatomic gas "
+                                   "without clusters or nozzle and at most 2^23 cells");
+        if (c.axisymmetric) {
+            if (c.bc_kind[2] != BCKind::WallSpecular)
+                return std::unexpected("axisymmetric y- must be axis, symmetry or specular");
+            if (!is_wall(c.bc_kind[3]) && c.bc_kind[3] != BCKind::Outlet)
+                return std::unexpected("axisymmetric y+ must be a wall or outlet");
+            if (c.bc_kind[4] != BCKind::Periodic || c.bc_kind[5] != BCKind::Periodic)
+                return std::unexpected("axisymmetric z faces must be omitted or periodic");
+            for (int f = 0; f < 4; ++f) {
+                const auto& b = c.bc[f];
+                if (c.bc_kind[f] == BCKind::Internal ||
+                    (is_wall(c.bc_kind[f]) && b.vel[f/2] != 0) ||
+                    (c.bc_kind[f] == BCKind::Inlet && !(b.n_in > 0)) ||
+                    !(b.T > 0 && b.alpha >= 0 && b.alpha <= 1))
+                    return std::unexpected("axisymmetric invalid boundary or moving normal wall");
+            }
+            if (c.pp.on || c.amr.on || c.fc.on || c.bf.on || c.th.on || c.surf.n || c.ic == "tgv")
+                return std::unexpected("axisymmetric excludes point_particles, AMR, forcing, "
+                                       "body_force, thermostat, surfaces and TGV. Use nozzle for a bore");
+            if (Count(c.cells[0]) * c.cells[1] > std::numeric_limits<Index>::max())
+                return std::unexpected("axisymmetric grid exceeds 32-bit cell indices");
+        }
         if (c.cluster.on) {
             if (c.pp.on || c.fc.on || c.amr.on)
                 return std::unexpected("cluster: point_particles, forcing and amr require separate mass-aware coupling");
-            if (!(c.t0>0 && c.n0>0 && c.dt>0 && c.ppc>0 && c.sample_every>0 &&
+        }
+        if (c.axisymmetric || c.cluster.on) {
+            bool density_ok = c.n0 > 0 || (c.ic == "vacuum" && c.n0 == 0 && c.fn > 0);
+            if (!(c.t0>0 && density_ok && c.dt>0 && c.ppc>0 && c.sample_every>0 &&
                   c.output_every>0 && c.diag_every>0 && c.steps>0))
-                return std::unexpected("cluster: invalid initial or time-stepping parameters");
+                return std::unexpected("invalid initial or time-stepping parameters");
         }
     } catch (const std::exception& e) {
         return std::unexpected(std::string("config: ") + e.what());

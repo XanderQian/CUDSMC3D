@@ -84,7 +84,9 @@ int main(int argc, char** argv) {
             per[d] = (cfg.bc_kind[2*d] == BCKind::Periodic &&
                       cfg.bc_kind[2*d+1] == BCKind::Periodic) ? 1 : 0;
         std::array<int,3> dims{}, coords{};
-        MPI_Comm cart = mpi.cart_comm(per, dims, coords);
+        if (cfg.axisymmetric && mpi.size() > cfg.cells[0])
+            throw std::runtime_error("axisymmetric requires at least one axial cell per rank");
+        MPI_Comm cart = mpi.cart_comm(per, dims, coords, cfg.axisymmetric);
 
         std::array<std::array<int,2>,3> nb{};
         for (int d = 0; d < 3; ++d)

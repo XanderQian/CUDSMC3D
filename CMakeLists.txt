@@ -39,17 +39,17 @@ else()
 endif()
 
 # ---------------------------------------------------------------- targets
-add_library(dsmc_kernels STATIC src/device/kernels.cu src/device/cluster.cu)
+add_library(dsmc_kernels STATIC src/device/kernels.cu src/device/cluster.cu src/device/axisymmetric.cu)
 target_include_directories(dsmc_kernels PUBLIC src)
 target_link_libraries(dsmc_kernels PUBLIC CUDA::cudart)
 target_compile_options(dsmc_kernels PRIVATE
     $<$<CONFIG:Release>:-O3> -lineinfo --expt-relaxed-constexpr)
 
-add_library(dsmc_io STATIC src/io/config.cpp src/io/hdf5_writer.cpp
+add_library(dsmc_io STATIC src/axisymmetric/context.cpp src/io/config.cpp src/io/hdf5_writer.cpp
     src/surf/cond_mesh.cpp)
 target_include_directories(dsmc_io PUBLIC src)
 target_link_libraries(dsmc_io PUBLIC
-    yaml-cpp MPI::MPI_CXX ${HDF5_C_LIBRARIES})
+    dsmc_kernels yaml-cpp MPI::MPI_CXX ${HDF5_C_LIBRARIES})
 target_include_directories(dsmc_io PRIVATE ${HDF5_INCLUDE_DIRS})
 
 add_executable(dsmc src/main.cpp)
@@ -73,11 +73,13 @@ add_executable(dsmc_tests
     tests/test_core.cpp tests/test_grid.cpp
     tests/test_config.cpp tests/test_surf.cpp tests/test_gpu.cpp
     tests/test_pp.cpp tests/test_balance.cpp tests/test_cond.cpp
-    tests/test_cluster.cpp)
+    tests/test_cluster.cpp tests/test_axisymmetric.cpp)
 target_include_directories(dsmc_tests PRIVATE src ${HDF5_INCLUDE_DIRS})
 target_link_libraries(dsmc_tests PRIVATE
     dsmc_kernels dsmc_io yaml-cpp MPI::MPI_CXX CUDA::cudart
     Catch2::Catch2WithMain)
+add_dependencies(dsmc_tests dsmc)
+target_compile_definitions(dsmc_tests PRIVATE DSMC_EXECUTABLE="$<TARGET_FILE:dsmc>")
 catch_discover_tests(dsmc_tests)
 
 add_executable(dsmc_mpi_tests tests/test_exchange_mpi.cpp)

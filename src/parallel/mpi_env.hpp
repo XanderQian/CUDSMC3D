@@ -76,12 +76,13 @@ public:
     /// of axis d are Periodic.
     MPI_Comm cart_comm(const std::array<int,3>& periodic,
                        std::array<int,3>& dims_out,
-                       std::array<int,3>& coords_out) {
+                       std::array<int,3>& coords_out, bool axial = false) {
         std::array<int,3> dims{};
-        DSMC_MPI_CHECK(MPI_Dims_create(size_, 3, dims.data()));
+        if (axial) dims = {size_, 1, 1};
+        else DSMC_MPI_CHECK(MPI_Dims_create(size_, 3, dims.data()));
         MPI_Comm cart;
         DSMC_MPI_CHECK(MPI_Cart_create(MPI_COMM_WORLD, 3, dims.data(),
-                                       periodic.data(), /*reorder=*/1,
+                                       periodic.data(), /*reorder=*/axial ? 0 : 1,
                                        &cart));
         DSMC_MPI_CHECK(MPI_Cart_coords(cart, rank_, 3, coords_out.data()));
         dims_out = dims;

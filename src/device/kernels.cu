@@ -23,6 +23,7 @@
 
 #include "core/types.hpp"
 #include "device/pcg.cuh"
+#include "axisymmetric/geometry.hpp"
 #include "cluster/random.cuh"
 #include "gas/species.hpp"
 #include "gas/collision.hpp"
@@ -753,6 +754,28 @@ __global__ void k_cell_id(const Particle* p, Index n, Grid g,
     cell_id[i] = c;
 }
 
+// Use precisely the same radial bin as the flight/weight transition.
+// A float rounding at the upper x edge must never change the ring.
+__global__ void k_ring_id(const Particle* p, Index n, Grid g, Index* cell_id, bool subcells) {
+    const Index i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const auto& x = p[i].x;
+    int ix = int(floor((x[0] - g.lo[0])*g.inv_dx[0]));
+    int j = axis::ring(g, x[1]);
+    int id = min(max(0, ix), g.n_local[0]-1) + g.n_local[0]*j;
+    if (subcells) {
+        // Interleave four bits of x and squared radius. Each prefix
+        // partitions a ring into equal-volume collision subcells.
+        double r = x[1]*g.inv_dx[1];
+        int u = min(15,max(0,int(16*((x[0]-g.lo[0])*g.inv_dx[0]-ix))));
+        int v = min(15,max(0,int(16*((r-j)*(r+j)/(2*j+1)))));
+        #pragma unroll
+        for (int bit = 3; bit >= 0; --bit)
+            id = 4*id + 2*((u >> bit)&1) + ((v >> bit)&1);
+    }
+    cell_id[i] = id;
+}
+
 __global__ void k_seq(Index* perm, Index n) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) perm[i] = i;
@@ -765,10 +788,10 @@ __global__ void k_gather(const Particle* p, const Index* perm, Particle* out,
     out[i] = p[perm[i]];
 }
 
-__global__ void k_hist(const Index* cell_id_sorted, Index n, Index* cnt) {
+template<bool subcells> __global__ void k_hist(const Index* cell_id_sorted, Index n, Index* cnt) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    atomicAdd(&cnt[cell_id_sorted[i]], 1);
+    atomicAdd(&cnt[cell_id_sorted[i] >> (subcells ? 8 : 0)], 1);
 }
 
 /// Per-axis slab weights for the load balancer: one thread per active cell
@@ -1916,14 +1939,15 @@ void DeviceOps<Coll>::body_kick(Particle* p, Index n, const double g[3],
 template <class Coll>
 void DeviceOps<Coll>::sort_by_cell(const Particle* cur, Particle* alt,
                                    Index n, const Grid& g,
-                                   DeviceScratch& sc, cudaStream_t s) {
+                                   DeviceScratch& sc, cudaStream_t s, bool rings, bool subcells) {
     const Index nc = sc.amr_n_leaves > 0 ? sc.amr_n_leaves : g.n_cells;
     if (!n) {
         cudaMemsetAsync(sc.cell_cnt, 0, nc*sizeof(Index), s);
         cudaMemsetAsync(sc.cell_off, 0, (nc+1)*sizeof(Index), s);
         return;
     }
-    k_cell_id<<<blocks(n), 256, 0, s>>>(
+    if (rings) k_ring_id<<<blocks(n), 256, 0, s>>>(cur, n, g, sc.cell_id, subcells);
+    else k_cell_id<<<blocks(n), 256, 0, s>>>(
         cur, n, g, sc.amr_nodes, nc, sc.amr_is_2d, sc.cell_id);
     k_seq<<<blocks(n), 256, 0, s>>>(sc.perm, n);
     cub::DeviceRadixSort::SortPairs(sc.cub_temp, sc.cub_temp_bytes,
@@ -1932,7 +1956,8 @@ void DeviceOps<Coll>::sort_by_cell(const Particle* cur, Particle* alt,
                                     n, 0, 32, s);
     k_gather<<<blocks(n), 256, 0, s>>>(cur, sc.perm_s, alt, n);
     cudaMemsetAsync(sc.cell_cnt, 0, nc * sizeof(Index), s);
-    k_hist<<<blocks(n), 256, 0, s>>>(sc.cell_id_s, n, sc.cell_cnt);
+    if (subcells) k_hist<true><<<blocks(n), 256, 0, s>>>(sc.cell_id_s, n, sc.cell_cnt);
+    else k_hist<false><<<blocks(n), 256, 0, s>>>(sc.cell_id_s, n, sc.cell_cnt);
     cub::DeviceScan::ExclusiveSum(sc.cub_temp, sc.cub_temp_bytes,
                                   sc.cell_cnt, sc.cell_off, nc, s);
     cudaMemcpyAsync(sc.cell_off + nc, &n, sizeof(Index),

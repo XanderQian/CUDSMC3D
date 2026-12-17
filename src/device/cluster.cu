@@ -21,7 +21,12 @@ struct Cell {
     double major[pairs], temp;
     int count[bins], start, stride, draws;
     int born, delta, tail, available;
-    double density, factor, diss, cut;
+    // Cartesian cells store fn/V. Rings store the tier-weighted n_tot.
+    union {
+        double density;
+        double third_body;
+    };
+    double factor, diss, cut;
 };
 struct Control {
     int active, dense, mixed, extra;
@@ -208,7 +213,10 @@ __global__ void flight(Arrays a, Particle* p, int n, Grid g, BCParams bc,
 struct Step {
     Arrays a;
     const int* off;
-    const float* frac;
+    union {
+        const float* frac;
+        const double* cell_density;
+    };
     Cell* cells;
     Control* ctrl;
     Product* products;
@@ -266,7 +274,7 @@ __device__ int budget(const Step& s, Cell& w, int a, int b, double major, Random
 
 // One warp per CSR range. Each lane owns one bin count in a register.
 // Only nonempty cells enter subsequent passes, including isolated clusters.
-__global__ void prepare(const Step s) {
+template <bool rings> __global__ void prepare(const Step s) {
     int c = tid() / warp, l = lane();
     if (c >= s.nc) return;
     int first = s.off[c], n = s.off[c + 1] - first;
@@ -321,8 +329,15 @@ __global__ void prepare(const Step s) {
     w.stride = n;
     w.available = count;
     w.delta = w.born = w.tail = 0;
-    w.density = s.density / fmax(1. / 64, s.frac ? s.frac[c] : 1.);
-    w.factor = w.density * s.dt;
+    // One density unit per unit-tier simulator. Every pair budget gets
+    // this factor exactly once. norm already includes the tier weights.
+    if constexpr (rings) {
+        w.third_body = s.cell_density[c] * norm;
+        w.factor = s.cell_density[c] * s.dt;
+    } else {
+        w.density = s.density / fmax(1. / 64, s.frac ? s.frac[c] : 1.);
+        w.factor = w.density * s.dt;
+    }
     s.active[atomicAdd(&s.ctrl->active, 1)] = c;
     if (count < n) s.mixed[atomicAdd(&s.ctrl->mixed, 1)] = c;
     Random rng(s.seed, c, s.step, 0);
@@ -335,6 +350,7 @@ struct Trial {
     double er, raw;
     bool accepted, form;
 };
+template <bool rings>
 __device__ Trial trial(const Step& s, const Cell& w, int i, int j, double& maxrate, Random& r) {
     if (!s.a.csize[i] || !s.a.csize[j]) return {};
     double cr2 = (s.a.v[i] - s.a.v[j]).norm2();
@@ -342,7 +358,8 @@ __device__ Trial trial(const Step& s, const Cell& w, int i, int j, double& maxra
     maxrate = fmax(maxrate, rate);
     if (r.open() * maxrate >= rate) return {};
     double er = .25 * s.m.m1 * cr2;
-    double raw = s.rates.P_dim_raw(s.m, er, w.density * w.count[0], w.cut) / s.m.weight(1);
+    double n_tot = rings ? w.third_body : w.density * w.count[0];
+    double raw = s.rates.P_dim_raw(s.m, er, n_tot, w.cut) / s.m.weight(1);
     return {er, raw, true, r.test(raw)};
 }
 __device__ void elastic11(Arrays a, int i, int j, Random& r) {
@@ -386,7 +403,7 @@ __device__ void tally(Counters& stats, int draws, int coll, int clips, double pe
     stats.clips += clips;
     stats.peak = fmax(stats.peak, peak);
 }
-__global__ void monomers(const Step s) {
+template <bool rings> __global__ void monomers(const Step s) {
     if (tid() >= s.ctrl->active) return;
     int c = s.active[tid()];
     Cell& w = s.cells[c];
@@ -398,7 +415,7 @@ __global__ void monomers(const Step s) {
     for (int h = 0; h < w.draws; ++h) {
         int x = r.pick(n), y = r.pick(n - 1);
         int i = s.index(w, 0, x), j = s.index(w, 0, y + (y >= x));
-        Trial t = trial(s, w, i, j, major, r);
+        Trial t = trial<rings>(s, w, i, j, major, r);
         if (!t.accepted) continue;
         ++coll;
         clips += t.raw > 1;
@@ -416,7 +433,7 @@ __global__ void monomers(const Step s) {
 // Commit the longest conflict-free prefix of a warp of NTC proposals.
 // Retry the first conflicting pair, so a particle selected twice is not
 // biased out of the distribution. Third-body access is exclusive.
-__global__ __launch_bounds__(128, 5) void dense_monomers(const Step s) {
+template <bool rings> __global__ __launch_bounds__(128, 5) void dense_monomers(const Step s) {
     __shared__ int owners[block / warp][512];
     int job = tid() / warp, l = lane();
     if (job >= s.ctrl->dense) return;
@@ -447,7 +464,7 @@ __global__ __launch_bounds__(128, 5) void dense_monomers(const Step s) {
         int width = min(draws - base, conflicts ? __ffs(conflicts) - 1 : 32);
         double next = major;
         Trial t{};
-        if (l < width) t = trial(s, w, i, j, next, r);
+        if (l < width) t = trial<rings>(s, w, i, j, next, r);
         unsigned stops = __ballot_sync(mask, t.form || next > major);
         int take = stops ? __ffs(stops) : width;
         major = __shfl_sync(mask, next, take - 1);
@@ -568,12 +585,14 @@ __device__ void react(const Step& s, int c, int i, int j, int a, int b, double e
     if (r.test(eta)) s.a.v[i] = cm - u * double(b);
 }
 
-template <bool mixed> __global__ __launch_bounds__(128, 5) void collisions(const Step s) {
+template <bool mixed, bool rings>
+__global__ __launch_bounds__(128, 5) void collisions(const Step s) {
     if (tid() >= s.ctrl->mixed) return;
     int c = s.mixed[tid()];
     Cell& w = s.cells[c];
     Random r(s.seed, c, s.step, mixed ? 3 : 4);
     int coll = 0;
+    double weighted = 0;
 // Fixed bin membership and proposal counts. Tombstones reject, new
 // products join the lists at the next step. Advance each selected
 // cluster's own Poisson clock before computing the collision energy.
@@ -617,13 +636,16 @@ template <bool mixed> __global__ __launch_bounds__(128, 5) void collisions(const
                 double test = r.open() * major;
                 if (test >= envelope) continue;
                 ++coll;
+                // The candidate budget uses the heavier tier. Each
+                // accepted event represents the lighter partner's count.
+                if constexpr (rings) weighted += s.a.cwfac[j];
                 react<mixed>(s, c, i, j, a, b, er, test < kd, r);
             }
             w.major[key] = major;
         }
     }
     s.stats[c].collisions += coll;
-    s.samples[c].collisions += coll;
+    s.samples[c].collisions += rings ? weighted : double(coll);
 }
 
 __global__ void evaporate(const Step s) {
@@ -818,15 +840,22 @@ std::size_t Workspace::fixed(int cap, int nc) {
     return scan_bytes(cap, nc) + sizeof(Table) * nt + sizeof(Control) + chunk * sizeof(Product) +
            sizeof(int) + 8192;
 }
-void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream_t stream) {
-    model = m;
-    rates = Rates(m);
+// Axisymmetric standard gas uses the same FP64 transport, sort and wire
+// records, without allocating the chemistry tables or reaction scratch.
+void Workspace::allocate_transport(Arena& arena, int n) {
     cap = n;
-    cells = nc;
     for (Arrays* a : {&cur, &alt}) {
         *a = {arena.carve<Velocity>(n), arena.carve<double>(n), arena.carve<double>(n),
               arena.carve<int>(n), arena.carve<int>(n)};
     }
+    bytes = scan_bytes(cap, cells);
+    temp = arena.carve_bytes(bytes);
+}
+void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream_t stream) {
+    model = m;
+    rates = Rates(m);
+    cells = nc;
+    allocate_transport(arena, n);
     list = arena.carve<int>(size_t(n) * bins);
     copies = arena.carve<int>(n);
     time = arena.carve<double>(n);
@@ -841,8 +870,6 @@ void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream
     product = arena.carve<Product>(n + chunk * (nc + 1));
     control = arena.carve<Control>(1);
     table = arena.carve<Table>(nt);
-    bytes = scan_bytes(cap, nc);
-    temp = arena.carve_bytes(bytes);
     std::vector<Table> lut(nt);
     for (int k = 0; k < nt; ++k) {
         double t = exp2(k / 64. - 12);
@@ -898,18 +925,23 @@ void Workspace::append(Particle* p, int tail, const Particle* src, int n, cudaSt
 }
 void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc,
                      const float* fraction, double density, double dt, std::uint64_t seed, int it,
-                     cudaStream_t stream) {
-    Step s{cur,    off,     fraction, work, control, product, list,  copies,
+                     cudaStream_t stream, const double* cell_density) {
+    Step s{cur,    off,     {fraction}, work, control, product, list,  copies,
            active, dense,   mixed,    time, stats,   samples, table, model,
            rates,  density, dt,       seed, it,      nc,      cap};
     // Error is sticky across asynchronous steps.
     check(cudaMemsetAsync(control, 0, offsetof(Control, error), stream));
     int teams = blocks(nc * warp);
-    prepare<<<teams, block, 0, stream>>>(s);
-    monomers<<<blocks(nc), block, 0, stream>>>(s);
-    dense_monomers<<<teams, block, 0, stream>>>(s);
-    collisions<true><<<blocks(nc), block, 0, stream>>>(s);
-    collisions<false><<<blocks(nc), block, 0, stream>>>(s);
+    auto collide = [&]<bool rings>() {
+        if constexpr (rings) s.cell_density = cell_density;
+        prepare<rings><<<teams, block, 0, stream>>>(s);
+        monomers<rings><<<blocks(nc), block, 0, stream>>>(s);
+        dense_monomers<rings><<<teams, block, 0, stream>>>(s);
+        collisions<true, rings><<<blocks(nc), block, 0, stream>>>(s);
+        collisions<false, rings><<<blocks(nc), block, 0, stream>>>(s);
+    };
+    if (cell_density) collide.operator()<true>();
+    else collide.operator()<false>();
     if (model.evaporation) evaporate<<<blocks(nc), block, 0, stream>>>(s);
     if (model.tiered) tiers<<<blocks(nc), block, 0, stream>>>(s);
     lengths<<<blocks(nc), block, 0, stream>>>(s, count);

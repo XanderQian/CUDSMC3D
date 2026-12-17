@@ -1,5 +1,6 @@
 #pragma once
 #include "cluster/device.cuh"
+#include "axisymmetric/context.hpp"
 #include "io/hdf5_writer.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -28,17 +29,19 @@ inline GlobalDiagnostics global_stats(const Workspace& ws, cudaStream_t stream) 
 }
 
 inline void diagnose(Workspace& ws, const int* off, int nc, double fn, double* h, bool root,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const axis::Context* rings = nullptr) {
     ws.measure(off, nc, false, stream);
     std::fill_n(h, 7, 0.);
     double totals[3]{};
+    int i = 0;
     for (const auto& z : download(ws.moments, nc, stream)) {
-        h[0] += z.atoms;
-        for (int d = 0; d < 3; ++d) h[d + 1] += z.momentum[d];
-        h[4] += z.energy / ws.model.m1;
-        totals[0] += z.mon;
-        totals[1] += z.atoms;
-        totals[2] += z.clusters;
+        const double w = rings ? rings->weights[i++] : 1.;
+        h[0] += w * z.atoms;
+        for (int d = 0; d < 3; ++d) h[d + 1] += w * z.momentum[d];
+        h[4] += w * z.energy / ws.model.m1;
+        totals[0] += w * z.mon;
+        totals[1] += w * z.atoms;
+        totals[2] += w * z.clusters;
     }
     MPI_Allreduce(MPI_IN_PLACE, totals, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     auto g = global_stats(ws, stream);
@@ -54,11 +57,12 @@ inline void diagnose(Workspace& ws, const int* off, int nc, double fn, double* h
 }
 
 inline void output(Workspace& ws, const float* frac, const Grid& grid, const std::string& prefix,
-                   int step, double dt, double fn, int samples, int steps, cudaStream_t stream) {
+                   int step, double dt, double fn, int samples, int steps, cudaStream_t stream,
+                   const axis::Context* rings = nullptr) {
     const int nc = grid.n_cells;
     const auto& m = ws.model;
     auto rows = download(ws.samples, nc, stream);
-    auto volumes = download(frac, nc, stream);
+    auto volumes = rings ? std::vector<float>{} : download(frac, nc, stream);
     auto stats = global_stats(ws, stream);
     constexpr const char* names[] = {"number_density",
                                      "temperature_tr",
@@ -88,10 +92,11 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const std
     std::vector<double> data(std::size(names) * nc), velocity(3 * nc);
     std::vector<FieldOut> fields;
     for (auto name : names) fields.push_back({name, data.data() + fields.size() * nc});
+    if (rings) rings->fields(fields);
     for (int i = 0; i < nc; ++i) {
         const auto& a = rows[i];
         const auto& z = a.sums;
-        double scale = fn / (grid.cell_vol * std::max(1. / 64, double(volumes[i])));
+        double scale = rings ? rings->density[i] : fn / (grid.cell_vol * std::max(1. / 64, double(volumes[i])));
         double density = scale / samples, rate = scale / (steps * dt);
         double total = z.mon + z.clusters;
         double bound = z.atoms - z.mon;
@@ -108,7 +113,7 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const std
         store(t);
         store(0);
         store(0);
-        store(a.collisions);
+        store(rings ? a.collisions * fn * rings->weights[i] : a.collisions);
         store(z.mon * density);
         store(z.atoms * density);
         store(z.clusters * density);

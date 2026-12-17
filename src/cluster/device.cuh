@@ -74,6 +74,7 @@ struct Workspace {
     static std::size_t per_slot();
     static std::size_t per_cell();
     static std::size_t fixed(int cap, int nc);
+    void allocate_transport(Arena&, int cap);
     void allocate(Arena&, const Model&, int cap, int nc, cudaStream_t);
     void reset(int nc, cudaStream_t);
     void init(const Particle*, int start, int n, cudaStream_t);
@@ -86,7 +87,8 @@ struct Workspace {
     void append(Particle*, int tail, const Particle* src, int n, cudaStream_t);
     // Updates both particle and CSR ping-pong pointers. No CPU round trip.
     void step(Particle*& p, Particle*& out, int*& off, int* count, int nc, const float* fraction,
-              double fn_over_vol, double dt, std::uint64_t seed, int step, cudaStream_t);
+              double fn_over_vol, double dt, std::uint64_t seed, int step, cudaStream_t,
+              const double* cell_density = nullptr);
     int size(const int* off, int nc, cudaStream_t) const;
     void measure(const int* off, int nc, bool sample, cudaStream_t);
     void bath_state(int n, double* acc, cudaStream_t) const;

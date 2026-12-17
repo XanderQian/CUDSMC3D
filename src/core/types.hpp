@@ -21,7 +21,7 @@ using VReal   = float;           // particle state (single precision is standard
 using Index   = std::int32_t;    // local indices (cells / particles per rank)
 using Count   = std::int64_t;    // global counts
 
-inline constexpr std::size_t Dim = 3;    // this solver is 3-D only
+inline constexpr std::size_t Dim = 3;    // three velocity components in both geometries
 inline constexpr std::size_t n_faces = 2 * Dim;   // 6
 
 // ---------------------------------------------------------------------------

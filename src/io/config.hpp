@@ -8,6 +8,7 @@
 #include <vector>
 #include "core/types.hpp"
 #include "bc/boundary.hpp"
+#include "axisymmetric/geometry.hpp"
 #include "gas/species.hpp"
 #include "cluster/model.hpp"
 #include "surf/analytic_body.hpp"
@@ -18,6 +19,9 @@
 namespace dsmc {
 
 struct Config {
+    bool axisymmetric = false, radial_weight = false;
+    axis::Options axis{};
+    bool collision_subcells = false; // refine dense monatomic rings for NTC
     // --- domain ------------------------------------------------------
     Vec<Real,3> lo{};                        ///< global domain origin
     Vec<Real,3> hi{};                        ///< global domain upper bound
@@ -45,7 +49,7 @@ struct Config {
     Real  t0        = 300.0;    ///< initial temperature [K]
     Real  n0        = 1e20;     ///< initial number density [1/m^3]
     Vec<VReal,3> v0{};          ///< initial drift
-    std::string ic    = "uniform";  ///< uniform | tgv (Taylor-Green vortex)
+    std::string ic    = "uniform";  ///< uniform | tgv | vacuum (axisymmetric)
     Real  ic_u0     = 0.0;      ///< TGV velocity amplitude [m/s]
 
     // --- numerics -----------------------------------------------------

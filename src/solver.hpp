@@ -45,6 +45,7 @@
 #include "io/config.hpp"
 #include "io/hdf5_writer.hpp"
 #include "cluster/output.hpp"
+#include "axisymmetric/context.hpp"
 #include "pp/point_particle.hpp"
 #include "fc/forcing.hpp"
 
@@ -73,8 +74,10 @@ public:
         : cfg_(cfg), mpi_(mpi), cart_(cart), ex_(exch), s_(stream) {
         surf_ = cfg.surf;
         particle_seed_ = cfg.seed;
-        if (cfg.cluster.on) {
-            cluster_ = std::make_unique<cluster::Workspace>();
+        if (cfg.axisymmetric) rings_ = std::make_unique<axis::Context>();
+        if (cfg.cluster.on || rings_) {
+            state_ = std::make_unique<cluster::Workspace>();
+            if (cfg.cluster.on) cluster_ = state_.get();
             particle_seed_ += 0x94d049bb133111ebULL * mpi_.rank();
         }
         build_grid(dims, coords);
@@ -121,7 +124,7 @@ public:
                     is_2d ? "2-D quadtree" : "3-D octree",
                     cfg_.amr.max_level, sc_.amr_n_leaves, sc_.amr_max_cells,
                     g_.n_cells, cfg_.amr.every);
-        } else {
+        } else if (!rings_) {
             Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
         }
         if (cfg_.pp.on) {
@@ -219,22 +222,39 @@ public:
                 lap_t_ = now;
             };
             lap_t_ = clk::now();
-            emit_inlets();                    lap(0);
-            if (surf_.n)
-                cudaMemsetAsync(sc_.body_ft, 0,
-                                6 * kMaxBodies * sizeof(double), s_);
-            Ops::move(cur_, n_, c.dt, g_, bc_params_, kinds_,
-                      c.gas, surf_, fn_, sc_.body_ft,
-                      particle_seed_, step_, s_, cluster_.get()); lap(1);
-            migrate();                        lap(2);
-            Ops::sort_by_cell(cur_, alt_, n_, g_, sc_, s_);
-            if (cluster_) cluster_->gather(sc_.perm_s, n_, s_);
+            if (rings_) {
+                int fresh = rings_->emit(c, g_, cur_, *state_, n_, particle_seed_, step_, s_);
+                n_ += fresh;
+                lap(0);
+                n_ = axis::move(cur_, alt_, *state_, n_, fresh, g_, c.axis, bc_params_,
+                                kinds_, c.gas, c.radial_weight, c.dt, particle_seed_,
+                                step_, sc_.send_idx, rings_->buf, s_);
+                lap(1);
+                // Flight already compacted and applied the radial change.
+                if (mpi_.size() > 1) migrate_settled();
+            } else {
+                emit_inlets();                lap(0);
+                if (surf_.n)
+                    cudaMemsetAsync(sc_.body_ft, 0,
+                                    6 * kMaxBodies * sizeof(double), s_);
+                Ops::move(cur_, n_, c.dt, g_, bc_params_, kinds_,
+                          c.gas, surf_, fn_, sc_.body_ft,
+                          particle_seed_, step_, s_, cluster_); lap(1);
+                migrate();
+            }
+            lap(2);
+            Ops::sort_by_cell(cur_, alt_, n_, g_, sc_, s_, c.axisymmetric, c.collision_subcells);
+            if (state_) state_->gather(sc_.perm_s, n_, s_);
             std::swap(cur_, alt_);            lap(3);
             if (cluster_) {
                 cluster_->step(cur_, alt_, sc_.cell_off, sc_.cell_cnt, g_.n_cells,
                                sc_.flow_frac, fn_ / g_.cell_vol, c.dt,
-                               particle_seed_, step_, s_);
+                               particle_seed_, step_, s_, rings_ ? rings_->buf.density : nullptr);
                 n_ = cluster_->size(sc_.cell_off, g_.n_cells, s_);
+            } else if (rings_) {
+                axis::collide(cur_, state_->cur, sc_, g_.n_cells, rings_->buf.density, c.gas,
+                              c.collision_model == "vss", c.dt, particle_seed_, step_, s_,
+                              c.collision_subcells);
             } else {
                 Ops::collide(cur_, sc_, g_, c.gas, fn_, c.dt, c.seed, step_, s_);
             }
@@ -265,6 +285,8 @@ public:
                 const Index nc = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves
                                                       : g_.n_cells;
                 if (cluster_) cluster_->measure(sc_.cell_off, nc, true, s_);
+                else if (rings_) axis::sample(cur_, state_->cur, sc_.cell_off, nc, c.gas,
+                                              rings_->buf.sum, true, s_);
                 else Ops::sample(cur_, sc_, nc, s_);
                 ++nsamp_;
             }
@@ -313,7 +335,7 @@ public:
         }
         // final output if the cadence missed the last step
         if (c.steps % c.output_every != 0) {
-            if (cluster_) step_ = c.steps;
+            if (cluster_ || rings_) step_ = c.steps;
             write_output();
         }
     }
@@ -607,6 +629,7 @@ private:
                           + 4 * sizeof(double);
         if (cfg_.bal.on)
             cell_bytes += static_cast<std::size_t>(bal_w_n_) * sizeof(double);
+        if (rings_) cell_bytes += axis::Buffers::storage(cell_cap, g_.n_global[1]);
         if (cluster_)
             cell_bytes += cluster::Workspace::per_cell() * cell_cap;
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
@@ -614,9 +637,10 @@ private:
 
         // bytes per particle slot: cur + alt + sbuf_lo + sbuf_hi +
         // rlo + rhi = 6xParticle + send_idx 6x4B + cell_id/perm 4x4B
-        const std::size_t wire = cluster_ ? sizeof(cluster::Wire) : sizeof(Particle);
+        const std::size_t wire = state_ ? sizeof(cluster::Wire) : sizeof(Particle);
         const std::size_t per_slot = 2 * sizeof(Particle) + 4 * wire +
-            10 * sizeof(Index) + (cluster_ ? cluster::Workspace::per_slot() : 0);
+            10 * sizeof(Index) + (cluster_ ? cluster::Workspace::per_slot() :
+                                  rings_ ? 2 * sizeof(cluster::State) : 0);
         cap_ = static_cast<Index>(budget / per_slot);
         if (cfg_.max_particles > 0)
             cap_ = std::min(cap_, cfg_.max_particles);
@@ -633,7 +657,8 @@ private:
         const std::size_t cub_bytes =
             DeviceOps<Coll>::cub_temp_bytes(cap_, cell_cap, nullsc, s_);
 
-        if (cluster_) cell_bytes += cluster::Workspace::fixed(cap_, cell_cap);
+        if (state_) cell_bytes += cluster::Workspace::fixed(cap_, cell_cap);
+        if (rings_) cell_bytes += axis::Buffers::scan_storage(cap_);
         arena_ = std::make_unique<Arena>(
             per_slot * static_cast<std::size_t>(cap_) + cell_bytes
             + cub_bytes + (1 << 20));
@@ -650,6 +675,8 @@ private:
         rhi_ = payload();
         if (cluster_)
             cluster_->allocate(*arena_, cfg_.cluster, cap_, cell_cap, s_);
+        else if (rings_) state_->allocate_transport(*arena_, cap_);
+        if (rings_) rings_->buf.allocate(*arena_, cap_, cell_cap, g_.n_global[1]);
         sc_.cell_id   = arena_->carve<Index>(cap_);
         sc_.cell_id_s = arena_->carve<Index>(cap_);
         sc_.perm      = arena_->carve<Index>(cap_);
@@ -706,7 +733,7 @@ private:
         if constexpr (requires { ex_.attach_recv(rlo_, rhi_, cap_, wire); })
             ex_.attach_recv(rlo_, rhi_, cap_, wire);
         else {
-            if (cluster_) throw std::runtime_error("exchange backend lacks cluster wire support");
+            if (state_) throw std::runtime_error("exchange backend lacks cluster wire support");
             ex_.attach_recv(rlo_, rhi_, cap_);
         }
         cudaMemsetAsync(sc_.accum, 0, cell_cap * sizeof(CellAccum), s_);
@@ -720,6 +747,13 @@ private:
     }
 
     void init_particles() {
+        if (rings_) {
+            fn_ = cfg_.fn > 0 ? cfg_.fn :
+                  cfg_.n0 * axis::reference_volume(g_,cfg_.radial_weight) / cfg_.ppc;
+            n_ = rings_->fill(cfg_,g_,fn_,cur_,*state_,particle_seed_,s_);
+            rings_->setup(cfg_,g_,fn_,s_);
+            return;
+        }
         // fn may be auto-derived so that ppc and n0 are consistent
         fn_ = (cfg_.fn > 0) ? cfg_.fn
                             : cfg_.n0 * g_.cell_vol / cfg_.ppc;
@@ -1062,7 +1096,7 @@ private:
 
     void migrate() {
         using Ops = DeviceOps<Coll>;
-        for (std::size_t d = 0; d < 3; ++d) {
+        for (std::size_t d = 0; d < (rings_ ? 1 : 3); ++d) {
             // sequential per-axis pass: particles sent in axis d-1 are
             // flagged and skipped here — a corner-crosser hops via two
             // ranks instead of being duplicated to both neighbours.
@@ -1076,7 +1110,7 @@ private:
             for (int side = 0; side < 2; ++side) {
                 auto idx = sc_.send_idx + (2*d + side) * cap_;
                 auto buf = side ? sc_.sbuf_hi : sc_.sbuf_lo;
-                if (cluster_) cluster_->pack(cur_, idx, buf, cnt[side], g_, d, side, s_);
+                if (state_) state_->pack(cur_, idx, buf, cnt[side], g_, d, side, s_);
                 else Ops::pack_migrants(cur_, idx, buf, cnt[side], g_, d, side, s_);
             }
             cudaStreamSynchronize(s_);
@@ -1092,24 +1126,24 @@ private:
                                       sc_.sbuf_lo, nlo, sc_.sbuf_hi, nhi);
                 ex_.sync();
             }
-            if (cluster_ && n_ + r.n_lo + r.n_hi > cap_) {
+            if (state_ && n_ + r.n_lo + r.n_hi > cap_) {
                 // Reclaim departing slots before appending a large inflow.
-                n_ = cluster_->compact(cur_, alt_, n_, sc_.perm, sc_.perm_s, s_);
+                n_ = state_->compact(cur_, alt_, n_, sc_.perm, sc_.perm_s, s_);
                 std::swap(cur_, alt_);
                 if (n_ + r.n_lo + r.n_hi > cap_)
-                    throw std::runtime_error("cluster: migrant capacity exceeded");
+                    throw std::runtime_error("FP64 migrant capacity exceeded");
             }
             if (n_ + r.n_lo + r.n_hi > cap_) {
                 overflow_ += (n_ + r.n_lo + r.n_hi) - cap_;
                 r.n_lo = r.n_hi = 0;      // drop (reported in diagnostics)
             }
-            if (cluster_) {
-                cluster_->append(cur_, n_, r.lo, r.n_lo, s_);
-                cluster_->append(cur_, n_ + r.n_lo, r.hi, r.n_hi, s_);
+            if (state_) {
+                state_->append(cur_, n_, r.lo, r.n_lo, s_);
+                state_->append(cur_, n_ + r.n_lo, r.hi, r.n_hi, s_);
             } else Ops::append_raw(cur_, n_, r.lo, r.n_lo, r.hi, r.n_hi, s_);
             n_ += r.n_lo + r.n_hi;
         }
-        n_ = cluster_ ? cluster_->compact(cur_, alt_, n_, sc_.perm, sc_.perm_s, s_)
+        n_ = state_ ? state_->compact(cur_, alt_, n_, sc_.perm, sc_.perm_s, s_)
                       : Ops::compact(cur_, alt_, n_, sc_, s_);
         std::swap(cur_, alt_);
     }
@@ -1201,13 +1235,14 @@ private:
         cudaMemsetAsync(sc_.accum, 0, cell_cap_ * sizeof(CellAccum), s_);
         nsamp_ = 0;
         if (cluster_) cluster_->reset(cell_cap_, s_);
+        if (rings_) rings_->setup(cfg_,g_,fn_,s_);
         if (cfg_.amr.on) {
             Ops::amr_init(sc_, g_, surf_, amr_prm_.is_2d != 0, s_);
             for (int l = 0; l < cfg_.amr.max_level; ++l)
                 if (!Ops::amr_adapt(sc_, g_, cfg_.gas, surf_, amr_prm_, fn_,
                                     0, s_))
                     break;
-        } else {
+        } else if (!rings_) {
             Ops::flow_frac(sc_.flow_frac, g_, surf_, s_);
         }
         pp_ema_seeded_ = false;
@@ -1236,7 +1271,11 @@ private:
     void diagnostics() {
         double h[7];
         if (cluster_) {
-            cluster::diagnose(*cluster_, sc_.cell_off, g_.n_cells, fn_, h, mpi_.is_root(), s_);
+            cluster::diagnose(*cluster_, sc_.cell_off, g_.n_cells, fn_, h, mpi_.is_root(), s_, rings_.get());
+        } else if (rings_) {
+            axis::sample(cur_, state_->cur, sc_.cell_off, g_.n_cells, cfg_.gas,
+                         rings_->buf.instant, false, s_);
+            rings_->diagnose(g_,cfg_.gas,h,s_);
         } else DeviceOps<Coll>::diagnostics(cur_, n_, sc_, h, s_);
         cudaStreamSynchronize(s_);
         double gsum[7];
@@ -1263,6 +1302,9 @@ private:
         const Real KE = gsum[4] * m * fn;
         const Real ER = gsum[5] * fn, EV = gsum[6] * fn;
         if (mpi_.is_root()) {
+            if (rings_)
+                std::fprintf(stderr, "[axisymmetric] rank0 simulators=%d fn=%.12g radial_weight=%d\n",
+                             n_, fn_, int(cfg_.radial_weight));
             const double inv = 1.0 / cfg_.diag_every;
             std::fprintf(stderr,
                 "[dsmc] step %4d | N=%.4e  mom=(%.3e %.3e %.3e)  "
@@ -1334,8 +1376,18 @@ private:
                 ++nsamp_;
             }
             cluster::output(*cluster_, sc_.flow_frac, g_, cfg_.output_prefix, step_,
-                            cfg_.dt, fn_, nsamp_, step_ - cluster_last_, s_);
+                            cfg_.dt, fn_, nsamp_, step_ - cluster_last_, s_, rings_.get());
             cluster_last_ = step_;
+            nsamp_ = 0;
+            return;
+        }
+        if (rings_) {
+            if (!nsamp_) {
+                axis::sample(cur_, state_->cur, sc_.cell_off, g_.n_cells, cfg_.gas,
+                             rings_->buf.sum, false, s_);
+                ++nsamp_;
+            }
+            rings_->output(cfg_,g_,step_,nsamp_,sc_.accum,s_);
             nsamp_ = 0;
             return;
         }
@@ -1586,7 +1638,9 @@ private:
     int cond_every_ = 0;     ///< conduction window [steps], 0 = off
 
     std::unique_ptr<Arena> arena_;
-    std::unique_ptr<cluster::Workspace> cluster_;
+    std::unique_ptr<axis::Context> rings_;
+    std::unique_ptr<cluster::Workspace> state_; // FP64 transport (axisymmetric or cluster)
+    cluster::Workspace* cluster_ = nullptr;     // non-owning, chemistry only
     int cluster_last_ = 0;
     std::uint64_t particle_seed_ = 0;
     Particle*   p_[2] = {nullptr, nullptr};

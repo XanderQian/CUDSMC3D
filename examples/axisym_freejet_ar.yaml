@@ -1,0 +1,38 @@
+# Bykov et al., Phys. Fluids 36, 087134 (2024), Table I, Case 4.
+# Sonic-plane approximation, without the upstream reservoir or finite lip.
+# p0=13300 Pa, T0=295 K, d=386 um. x=0..20d, r=0..10d, z is a dummy slab.
+axisymmetric: true
+radial_weight: true
+domain:
+  hi: [0.00772, 0.00386, 1.93e-5]
+  cells: [400, 200, 1]
+gas:
+  species: {name: Ar, mass: 6.6335e-26}
+  ic: vacuum
+  n0: 3.265474842824777e24
+  t0: 295
+  fn: 7.484797638936458e10  # 256 simulators per full cell at n*
+boundaries:
+  x-:
+    type: inlet
+    T: 221.25                      # T* = 0.75 T0
+    n_in: 2.12098812697894e24      # n* = n0 (T*/T0)^(3/2)
+    vel: [277.03605173, 0, 0]      # u* = sqrt(5 k T*/(3 m))
+    inlet_r_max: 1.93e-4
+    outside: diffuse
+    T_wall: 295
+  x+: {type: outlet}
+  y-: {type: axis}
+  y+: {type: outlet}
+cluster:
+  tiered: true
+run:
+  steps: 28000
+  dt: 1.5e-9
+  max_particles: 300000
+  seed: 421
+  diag_every: 2800
+  sample_every: 4
+  output_every: 14000  # first window includes startup
+  output_prefix: output/axisym_freejet_ar
+  collision_model: vhs
