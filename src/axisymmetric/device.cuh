@@ -7,8 +7,9 @@ namespace dsmc::axis {
 using cluster::Arrays;
 using cluster::Velocity;
 
-// Each source is a full/partial ring, with an inclusive flux prefix.
-// Initial fill has face=-1. Inlet CDFs include species-specific efflux.
+// Inclusive flux prefix. lo/hi bound r on x faces and x on the cylinder.
+// Both stagnation ports share gas[0], including its flux-weighted species CDF.
+enum SourceKind { Initial = -1, Stagnant = -2, Cylinder = 2 };
 struct Source {
     double lo, hi, prefix;
     int face;
@@ -34,7 +35,7 @@ struct Buffers {
 
     static std::size_t storage(int nc, int ny);
     static std::size_t scan_storage(int cap);
-    void allocate(Arena&, int cap, int nc, int ny);
+    void allocate(Arena&, int cap, int nc, int ny, bool side = false);
 };
 
 void inject(Particle*, Arrays, int tail, int count, Grid, SpeciesTable, Options, const Buffers&,

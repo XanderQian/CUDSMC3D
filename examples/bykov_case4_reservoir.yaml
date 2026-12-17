@@ -1,0 +1,41 @@
+# Bykov et al., Phys. Fluids 36, 087134 (2024), Case 4. SI units.
+# Exit x = 0. From left to right: 3.5R plenum, 50 um plate, 120R free jet.
+# R = 193 um. The radial extent is 3R upstream and 30R downstream.
+axisymmetric: true
+radial_weight: true
+domain:
+  lo: [-0.0007255, 0, 0]
+  hi: [0.02316, 0.00579, 1.20625e-5]
+  cells: [1980, 480, 1]
+gas:
+  species: {name: Ar, mass: 6.6335e-26}
+  n0: 3.265474842824777e24  # 13300 Pa / (k_B * 295 K)
+  t0: 295
+  ic: reservoir
+  fn: 0                    # derive from ppc in full stagnation cells
+reservoir:
+  h: 0.000579              # both stagnation ports use gas.n0 and gas.t0
+nozzle:
+  x_start: -0.00005
+  x_end: 0
+  r_in: 0.000193
+  r_out: 0.000193
+  wall: diffuse
+  T_wall: 295
+boundaries:
+  x+: {type: outlet}
+  y-: {type: axis}
+  y+: {type: outlet}
+cluster:
+  tiered: true
+run:
+  collision_model: vhs
+  ppc: 512
+  max_particles: 5000000
+  dt: 5.0e-10
+  steps: 200000
+  seed: 421
+  diag_every: 5000
+  sample_every: 8
+  output_every: 100000     # discard startup and sample 50-100 us
+  output_prefix: output/bykov_case4_reservoir

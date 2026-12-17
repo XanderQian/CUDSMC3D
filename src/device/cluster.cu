@@ -765,15 +765,16 @@ std::size_t scan_bytes(int cap, int nc) {
 
 // Monomer peculiar energy and cluster internal temperature need separate
 // denominators. Accumulate extensive moments before taking time averages.
+template<bool count_dimers>
 __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments* dst,
-                              Sample* sample) {
+                              Sample* sample, double* dimers) {
     int c = tid() / warp, l = lane();
     if (c >= nc) return;
     Moments z{};
     double hist = 0;
     for (int j = off[c]; j < off[c + 1]; j += warp) {
         int i = j + l, b = 0;
-        double weight = 0;
+        double weight = 0, dimer = 0;
         if (i < off[c + 1]) {
             State q = a.get(i);
             double mass = q.csize * q.cwfac, v2 = q.v.norm2();
@@ -783,6 +784,7 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
             z.energy += q.cwfac * (.5 * m.m1 * q.csize * v2 + q.ceint - m.bind(q.csize));
             b = bin(q.csize);
             weight = q.cwfac;
+            if constexpr (count_dimers) dimer = q.csize == 2 ? weight : 0.;
             if (b) {
                 z.clusters += weight;
                 z.internal += weight * q.ceint;
@@ -798,6 +800,15 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
             double v = sum(b == k ? weight : 0.);
             if (l == k) hist += v;
         }
+        // Bin 1 also includes trimers. Use one spare lane to accumulate
+        // the exact dimer count, including its statistical tier weight.
+        if constexpr (count_dimers) {
+            double v = sum(dimer);
+            if (l == bins) hist += v;
+        }
+    }
+    if constexpr (count_dimers) {
+        if (l == bins) dimers[c] += hist;
     }
     auto add = [&](double v, double& field, double* agg) {
         double x = sum(v);
@@ -926,6 +937,7 @@ void Workspace::append(Particle* p, int tail, const Particle* src, int n, cudaSt
 void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc,
                      const float* fraction, double density, double dt, std::uint64_t seed, int it,
                      cudaStream_t stream, const double* cell_density) {
+    if (!nc) return;
     Step s{cur,    off,     {fraction}, work, control, product, list,  copies,
            active, dense,   mixed,    time, stats,   samples, table, model,
            rates,  density, dt,       seed, it,      nc,      cap};
@@ -964,9 +976,14 @@ int Workspace::size(const int* off, int nc, cudaStream_t stream) const {
         throw std::runtime_error("cluster capacity exceeded: increase max_particles");
     return n;
 }
-void Workspace::measure(const int* off, int nc, bool sample, cudaStream_t stream) {
-    measure_cells<<<blocks(nc * warp), block, 0, stream>>>(cur, off, nc, model, moments,
-                                                           sample ? samples : nullptr);
+void Workspace::measure(const int* off, int nc, bool sample, cudaStream_t stream, double* dimers) {
+    if (!nc) return;
+    if (sample && dimers)
+        measure_cells<true><<<blocks(nc * warp), block, 0, stream>>>(
+            cur, off, nc, model, moments, samples, dimers);
+    else
+        measure_cells<false><<<blocks(nc * warp), block, 0, stream>>>(
+            cur, off, nc, model, moments, sample ? samples : nullptr, nullptr);
 }
 void Workspace::bath_state(int n, double* acc, cudaStream_t stream) const {
     check(cudaMemsetAsync(acc, 0, 5 * sizeof(double), stream));

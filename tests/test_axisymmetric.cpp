@@ -2,7 +2,7 @@
 #include <yaml-cpp/yaml.h>
 #include <spawn.h>
 #include <sys/wait.h>
-#include <format>
+#include "core/format_compat.hpp"
 #include <map>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
@@ -49,17 +49,16 @@ struct Box {
     Particle *p, *alt;
     int n = 0;
     double fn = 1;
-    Box(Grid grid, int cap, bool clusters = true)
-        : g(grid),
+    Box(Grid grid, int cap, bool clusters = true, axis::Options geometry = {}, bool tiered = true)
+        : g(grid), cfg{.axis = geometry, .lo = grid.glo, .cluster = {.on = clusters}},
           arena(cluster::Workspace::fixed(cap, g.n_cells) +
                 (cluster::Workspace::per_slot() + 2 * sizeof(Particle) + 10 * sizeof(int)) * cap +
                 (cluster::Workspace::per_cell() + sizeof(CellAccum) + 2 * sizeof(int)) * g.n_cells +
-                axis::Buffers::storage(g.n_cells, g.n_global[1]) +
+                axis::Context::storage(g.n_cells, g.n_global[1], cfg) +
                 axis::Buffers::scan_storage(cap) +
                 Ops::cub_temp_bytes(cap, g.n_cells, DeviceScratch{}, 0) + 65536) {
         cfg.axisymmetric = true;
-        cfg.cluster.on = clusters;
-        cfg.cluster.tiered = true;
+        cfg.cluster.tiered = tiered;
         cfg.cluster.nucleation = false; // elastic, noncondensing equilibrium
         cfg.gas.sp[0] = preset::Ar;
         cfg.gas.sp[0].mass = cfg.gas.mass_avg = cfg.cluster.m1;
@@ -71,7 +70,7 @@ struct Box {
         cfg.seed = 72341;
         if (clusters) ws.allocate(arena, cfg.cluster, cap, g.n_cells, 0);
         else ws.allocate_transport(arena, cap);
-        rings.buf.allocate(arena, cap, g.n_cells, g.n_global[1]);
+        rings.allocate(arena, cap, g.n_cells, g.n_global[1], cfg);
         p = arena.carve<Particle>(cap);
         alt = arena.carve<Particle>(cap);
         sc.cell_id = arena.carve<int>(cap);
@@ -97,7 +96,7 @@ struct Box {
         sort();
     }
     void sort() {
-        Ops::sort_by_cell(p, alt, n, g, sc, 0, true);
+        Ops::sort_by_cell(p, alt, n, g, sc, 0, true, false, rings.ids, rings.cells);
         ws.gather(sc.perm_s, n, 0);
         std::swap(p, alt);
     }
@@ -105,20 +104,24 @@ struct Box {
         n = axis::move(p, alt, ws, n, fresh, g, cfg.axis, bc, cfg.bc_kind, cfg.gas,
                        cfg.radial_weight, cfg.dt, cfg.seed, step, sc.send_idx, rings.buf, 0);
     }
-    void run(int steps) {
-        for (int it = 1; it <= steps; ++it) {
-            move(it);
-            sort();
-            if (cfg.cluster.on) {
-                ws.step(p, alt, sc.cell_off, sc.cell_cnt, g.n_cells, nullptr, 0, cfg.dt, cfg.seed,
-                        it, 0, rings.buf.density);
-                n = ws.size(sc.cell_off, g.n_cells, 0);
-            } else {
-                axis::collide(p, ws.cur, sc, g.n_cells, rings.buf.density, cfg.gas, true, cfg.dt,
-                              cfg.seed, it, 0);
-            }
-            axis::sample(p, ws.cur, sc.cell_off, g.n_cells, cfg.gas, rings.buf.sum, true, 0);
+    void advance(int it) {
+        int nc = rings.cells;
+        int fresh = rings.emit(cfg, g, p, ws, n, cfg.seed, it, 0);
+        n += fresh;
+        move(it, fresh);
+        sort();
+        if (cfg.cluster.on) {
+            ws.step(p, alt, sc.cell_off, sc.cell_cnt, nc, nullptr, 0, cfg.dt, cfg.seed,
+                    it, 0, rings.buf.density);
+            n = ws.size(sc.cell_off, nc, 0);
+        } else {
+            axis::collide(p, ws.cur, sc, nc, rings.buf.density, cfg.gas, true, cfg.dt,
+                          cfg.seed, it, 0);
         }
+        axis::sample(p, ws.cur, sc.cell_off, nc, cfg.gas, rings.buf.sum, true, 0);
+    }
+    void run(int steps) {
+        for (int it = 1; it <= steps; ++it) advance(it);
     }
     std::array<double, 2> totals() {
         axis::sample(p, ws.cur, sc.cell_off, g.n_cells, cfg.gas, rings.buf.instant, false, 0);
@@ -383,7 +386,7 @@ Data run_jet(YAML::Node spec) {
     double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     auto step = spec["run"]["steps"].as<int>();
-    auto base = std::format("jet_{:06d}", step);
+    auto base = fmt::format("jet_{:06d}", step);
     auto path = tmp.path / (base + ".h5");
     std::ifstream xml(tmp.path / (base + ".xdmf"));
     std::string text{std::istreambuf_iterator<char>(xml), {}};
@@ -418,7 +421,7 @@ Data run_jet(YAML::Node spec) {
     }
     H5Fclose(h);
     double n = 0;
-    if (!spec["cluster"]) {
+    if (!spec["cluster"] && spec["gas"]["fn"].as<double>() > 0) {
         for (size_t i = 0; i < data.at("number_density").size(); ++i)
             n += data.at("number_density")[i] * data.at("cell_volume")[i] /
                  data.at("radial_weight")[i];
@@ -667,4 +670,469 @@ TEST_CASE("Axisymmetric sonic Ar jet against Ashkenas-Sherman", "[axisymmetric][
         CHECK(std::abs((1 + weighted[k].dn()) / (1 + uniform[k].dn()) - 1) < .05);
         CHECK(std::abs((1 + weighted[k].dm()) / (1 + uniform[k].dm()) - 1) < .05);
     }
+}
+
+namespace {
+axis::Options plate(double start, double end, double h, double r0 = 0, double r1 = 0) {
+    axis::Options opt;
+    opt.nozzle = {start, end, r0, (r1 - r0) / (end - start), 300, BCKind::WallSpecular};
+    opt.port[0].stagnation = h > 0;
+    opt.port[0].hi = h;
+    return opt;
+}
+
+void stagnation(Box& b) {
+    b.cfg.ic = "reservoir";
+    b.cfg.bc_kind[0] = BCKind::Inlet;
+    b.cfg.bc[0].n_in = b.cfg.n0;
+    b.cfg.bc[0].T = b.cfg.t0;
+}
+
+YAML::Node reservoir_case() {
+    return YAML::LoadFile(
+        (fs::path(__FILE__).parent_path().parent_path() / "examples/bykov_case4_reservoir.yaml")
+            .string());
+}
+} // namespace
+
+TEST_CASE("Axisymmetric reservoir configuration and exact clipped frusta",
+          "[axisymmetric][axisymmetric-smoke][reservoir]") {
+    RunDir tmp;
+    auto file = (tmp.path / "plate.yaml").string();
+    auto load = [&](YAML::Node doc) {
+        std::ofstream(file) << doc;
+        return Config::load(file);
+    };
+    auto doc = reservoir_case();
+    auto cfg = load(doc);
+    REQUIRE(cfg);
+    CHECK(cfg->axis.reservoir_h() == .000579);
+    CHECK(cfg->bc_kind[0] == BCKind::Inlet);
+    CHECK(cfg->bc[0].n_in == cfg->n0);
+    CHECK(cfg->bc[0].T == cfg->t0);
+    CHECK(cfg->bc[0].vel.norm2() == 0);
+    doc["nozzle"]["r_in"] = 0;
+    doc["nozzle"]["r_out"] = 0;
+    REQUIRE(load(doc));
+    doc.remove("reservoir");
+    CHECK_FALSE(load(doc));
+    doc["gas"]["ic"] = "vacuum";
+    doc["nozzle"]["r_in"] = .000193;
+    doc["nozzle"]["r_out"] = .0004;
+    cfg = load(doc);
+    REQUIRE(cfg);
+    CHECK(cfg->axis.port[0].hi == cfg->hi[1]);
+    doc["nozzle"].remove("x_start");
+    cfg = load(doc);
+    REQUIRE(cfg);
+    CHECK(cfg->axis.nozzle.start == cfg->lo[0]);
+    CHECK(cfg->axis.port[0].hi == .000193);
+    for (double x : {-.001, 0., .00001}) {
+        doc["nozzle"]["x_start"] = x;
+        CHECK_FALSE(load(doc));
+    }
+    for (double h : {0., .00015, .006}) {
+        doc = reservoir_case();
+        doc["reservoir"]["h"] = h;
+        CHECK_FALSE(load(doc));
+    }
+    doc = reservoir_case();
+    doc.remove("nozzle");
+    CHECK_FALSE(load(doc));
+    doc = reservoir_case();
+    doc["boundaries"]["x-"] = YAML::Load("{type: inlet, vel: [200,0,0]}");
+    CHECK_FALSE(load(doc));
+
+    // Both planes and both cone orientations cut cells. The upstream
+    // cell in ring 2 is also cut radially by the cylindrical port.
+    auto g = cylinder(5, 4, 1.);
+    for (double r : {.5, 2.}) {
+        auto opt = plate(1.25, 3.75, 2.5, r, 2.5 - r);
+        double vol = 0;
+        for (int c = 0; c < g.n_cells; ++c)
+            vol += axis::volume(g, c, opt.nozzle, 2.5);
+        double exact = axis::pi * (1.25 * (2.5 * 2.5 + 16) + 2.5 * (4 + 1 + .25) / 3);
+        CHECK_THAT(vol, WithinRel(exact, 1.e-13));
+        CHECK_THAT(axis::volume(g, 11, opt.nozzle, 2.5),
+                   WithinRel(.25 * axis::area(2, 2.5), 1.e-13));
+        CHECK_THAT(axis::volume(g, 13, opt.nozzle, 2.5), WithinRel(.25 * axis::area(2, 3), 1.e-13));
+        CHECK(axis::volume(g, 12, opt.nozzle, 2.5) == 0);
+        Box b(g, 4096, false, opt);
+        b.init(160, false, 21);
+        REQUIRE(b.n == std::round(b.cfg.n0 * exact / b.fn));
+        auto initial = download(b.p, b.n, 0);
+        CHECK(std::ranges::all_of(initial, [&](const auto& q) {
+            double x = q.x[0];
+            return !q.flag && q.x[1] < (x < 1.25 ? 2.5 : x > 3.75 ? 4. : opt.nozzle.at(x));
+        }));
+    }
+    auto thin = plate(1.25, 1.75, 0, 1, 1);
+    CHECK_THAT(axis::volume(g, 11, thin.nozzle), WithinRel(.5 * axis::area(2, 3), 1.e-13));
+}
+
+TEST_CASE("Axisymmetric interior plate three-face 3D flight and cylindrical escape",
+          "[axisymmetric][axisymmetric-smoke][reservoir]") {
+    Box b(cylinder(6, 4, 1.), 32, true, plate(2, 4, 2.5, 1, 1));
+    b.cfg.dt = 1;
+    auto shoot = [&](std::vector<cluster::Velocity> x, std::vector<cluster::Velocity> v) {
+        b.n = int(x.size());
+        std::vector<Particle> p(b.n);
+        for (int i = 0; i < b.n; ++i)
+            p[i].x = {float(x[i][0]), float(x[i][1]), 0};
+        put(b.p, p);
+        b.ws.init(b.p, 0, b.n, 0);
+        put(b.ws.cur.v, v);
+        b.move(1);
+        return download(b.p, b.n, 0);
+    };
+    // Azimuthal motion alone moves the first two rays outside the aperture
+    // at contact. It also hits the bore and crosses the reservoir cylinder.
+    auto q =
+        shoot({{1.5, .8}, {4.5, .8}, {3, .6}, {1.5, .25}, {1, 2}, {5, 2}, {3, .5}},
+              {{1, 0, 1.5}, {-1, 0, 1.5}, {0, 0, 1.6}, {3, 0, 0}, {0, 0, 2}, {0, 0, 2}, {0, 8, 0}});
+    REQUIRE(q.size() == 6);
+    CHECK(q[0].x[0] == 1.5);
+    CHECK(q[0].v[0] == -1);
+    CHECK(q[1].x[0] == 4.5);
+    CHECK(q[1].v[0] == 1);
+    CHECK_THAT(q[2].x[1], WithinRel(.6, 1.e-6));
+    CHECK_THAT(q[2].v[2], WithinRel(1.6, 1.e-6));
+    CHECK(q[3].x[0] == 4.5);
+    CHECK_THAT(q[4].x[1], WithinRel(std::sqrt(8.), 1.e-6));
+    CHECK(q[5].x[1] == .5f);
+    CHECK(q[5].v[1] == 8);
+
+    // Enter either aperture and strike the cone on the same leg.
+    b.cfg.axis = plate(2, 4, 0, 1, 2);
+    q = shoot({{1.5, .375}, {4.5, 1.5}}, {{2, 1.5, 0}, {-2, 0, 0}});
+    REQUIRE(q.size() == 2);
+    CHECK_THAT(q[0].x[0], WithinRel(3.6, 1.e-6));
+    CHECK_THAT(q[0].x[1], WithinRel(1.675, 1.e-6));
+    CHECK_THAT(q[1].x[0], WithinRel(2.7, 1.e-6));
+    CHECK_THAT(q[1].x[1], WithinRel(1.1, 1.e-6));
+
+    // A skew ray meets the cone at t=.5, x=3, y=.9, z=1.2, r=1.5.
+    // At impact vr=1.92 and vtheta=1.44. The radial impulse creates vx.
+    b.cfg.dt = .75;
+    q = shoot({{3, .9}}, {{0, 0, 2.4}});
+    REQUIRE(q.size() == 1);
+    CHECK_THAT(q[0].v[0], WithinRel(1.536, 1.e-6));
+    CHECK_THAT(q[0].x[0], WithinRel(3.384, 1.e-6));
+    CHECK_THAT(q[0].x[1], WithinRel(std::hypot(1.5 - .25 * 1.152, .25 * 1.44), 1.e-6));
+    CHECK_THAT(q[0].x[1] * q[0].v[2], WithinRel(.9 * 2.4, 1.e-6));
+}
+
+TEST_CASE("Axisymmetric diffuse plate accommodates whole clusters on every face",
+          "[axisymmetric][axisymmetric-smoke][reservoir]") {
+    constexpr int count = 4096;
+    Box b(cylinder(6, 4, 1.), count * 3, true, plate(2, 4, 2.5, 1, 1));
+    b.cfg.dt = 1.e-5;
+    b.cfg.axis.nozzle.wall = BCKind::WallDiffuse;
+    b.cfg.axis.nozzle.T = 295;
+    b.n = 3 * count;
+    std::vector<Particle> p(b.n);
+    std::vector<cluster::Velocity> v(b.n);
+    for (int i = 0; i < count; ++i) {
+        p[i].x = {1.9999f, 2, 0};
+        p[count + i].x = {3, .9999f, 0};
+        p[2 * count + i].x = {4.0001f, 2, 0};
+        v[i][0] = v[count + i][1] = 100;
+        v[2 * count + i][0] = -100;
+    }
+    put(b.p, p);
+    b.ws.init(b.p, 0, b.n, 0);
+    put(b.ws.cur.v, v);
+    put(b.ws.cur.csize, std::vector<int>(b.n, 16));
+    b.move(17);
+    REQUIRE(b.n == 3 * count);
+    v = download(b.ws.cur.v, b.n, 0);
+    auto energy = download(b.ws.cur.ceint, b.n, 0);
+    for (int face = 0; face < 3; ++face) {
+        CAPTURE(face);
+        double vn2 = 0, ei = 0;
+        int inward = 0;
+        for (int i = face * count; i < (face + 1) * count; ++i) {
+            double vn = face == 1 ? -v[i][1] : (face == 0 ? -v[i][0] : v[i][0]);
+            inward += vn > 0;
+            vn2 += vn * vn;
+            ei += energy[i];
+        }
+        CHECK(inward == count);
+        CHECK_THAT(vn2 * 16 * b.cfg.cluster.m1 / (2 * count * kBoltzmann), WithinRel(295., .05));
+        CHECK_THAT(2 * ei / (cluster::zeta(16) * count * kBoltzmann), WithinRel(295., .015));
+    }
+}
+
+TEST_CASE("Axisymmetric stagnant ports have the Hertz-Knudsen flux and velocity moments",
+          "[axisymmetric][axisymmetric-smoke][reservoir]") {
+    for (bool weighted : {false, true}) {
+        CAPTURE(weighted);
+        constexpr double h = 2, length = 3.25;
+        Box b(cylinder(6, 5, 1.), 40000, false, plate(length, 4.5, h));
+        stagnation(b);
+        b.cfg.dt = 1.e-6;
+        b.cfg.radial_weight = weighted;
+        double sigma = std::sqrt(kBoltzmann * b.cfg.t0 / b.cfg.gas.mass_avg);
+        double flux = b.cfg.n0 * sigma / std::sqrt(2 * axis::pi);
+        double side = 2 * axis::pi * h * length / axis::weight(b.g, 1, weighted);
+        double front = axis::area(0, 1) / axis::weight(b.g, 0, weighted) +
+                       axis::area(1, 2) / axis::weight(b.g, 1, weighted);
+        double fn = flux * b.cfg.dt * (side + front) / 32768.25;
+        b.rings.setup(b.cfg, b.g, fn, 0);
+        CHECK_THAT(b.rings.buf.rate, WithinRel(32768.25, 1.e-13));
+        b.n = b.rings.emit(b.cfg, b.g, b.p, b.ws, 0, 417, 1, 0);
+        REQUIRE(b.n == 32768);
+        auto particles = download(b.p, b.n, 0);
+        struct Stats {
+            int n = 0;
+            double pos = 0, vn = 0, vn2 = 0, vt = 0, vt2 = 0, az = 0, az2 = 0;
+        } stat[2];
+        bool valid = true;
+        for (const auto& p : particles) {
+            bool cyl = p.x[0] != 0;
+            valid &= cyl ? p.x[1] == h && p.x[0] > 0 && p.x[0] < length : p.x[1] < h;
+            double vn = (cyl ? -p.v[1] : p.v[0]) / sigma;
+            double vt = (cyl ? p.v[0] : p.v[1]) / sigma, az = p.v[2] / sigma;
+            valid &= vn > 0 && !p.flag && p.x[2] == 0;
+            auto& s = stat[cyl];
+            ++s.n;
+            double r = p.x[1], j = std::floor(r);
+            s.pos += cyl ? p.x[0] / length : (r * r - j * j) / (2 * j + 1);
+            s.vn += vn;
+            s.vn2 += vn * vn;
+            s.vt += vt;
+            s.vt2 += vt * vt;
+            s.az += az;
+            s.az2 += az * az;
+        }
+        CHECK(valid);
+        CHECK(std::abs(stat[1].n - b.n * side / (side + front)) < 1);
+        for (auto& s : stat) {
+            CHECK(std::abs(s.pos / s.n - .5) < .012);
+            CHECK_THAT(s.vn / s.n, WithinRel(std::sqrt(axis::pi / 2), .025));
+            CHECK_THAT(s.vn2 / s.n, WithinRel(2., .04));
+            CHECK(std::abs(s.vt / s.n) < .04);
+            CHECK(std::abs(s.az / s.n) < .04);
+            CHECK_THAT(s.vt2 / s.n, WithinRel(1., .05));
+            CHECK_THAT(s.az2 / s.n, WithinRel(1., .05));
+        }
+        b.move(1, b.n);
+        auto moved = download(b.p, b.n, 0);
+        CHECK(std::ranges::all_of(
+            moved, [](const auto& q) { return q.x[0] >= 0 && q.x[0] < length && q.x[1] < h; }));
+
+        // An interior MPI slab cuts the cylinder but owns neither axial face.
+        b.g.phys_face[0] = b.g.phys_face[1] = 0;
+        b.g.lo[0] = 2;
+        b.g.hi[0] = 4;
+        b.g.i0[0] = b.g.n_local[0] = 2;
+        b.g.n_cells = 10;
+        b.rings.setup(b.cfg, b.g, fn, 0);
+        CHECK_THAT(b.rings.buf.rate,
+                   WithinRel(flux * b.cfg.dt * side / fn * 1.25 / length, 1.e-13));
+        REQUIRE(b.rings.buf.rows == 1);
+        CHECK(b.rings.cells == 4);
+    }
+}
+
+TEST_CASE("Axisymmetric compact reservoir fill and sealed particle confinement",
+          "[axisymmetric][axisymmetric-smoke][reservoir]") {
+    constexpr double dx = 1.e-5, h = 2.75 * dx, end = 3.75 * dx;
+    for (bool tiered : {true, false})
+        for (bool weighted : {true, false}) {
+            CAPTURE(tiered, weighted);
+            auto opt = plate(end, 5 * dx, h);
+            opt.nozzle.wall = BCKind::WallDiffuse;
+            Box b(cylinder(7, 5, dx), 8192, true, opt, tiered);
+            stagnation(b);
+            b.cfg.v0 = {2000, 0, 0}; // stagnant IC must ignore a bulk drift
+            b.init(256, weighted, 521);
+            REQUIRE(b.rings.cells == 22); // 12 reservoir cells + 10 in vacuum
+            double expected = 0;
+            for (int j = 0; j < 3; ++j) {
+                double hi = std::min(h, (j + 1) * dx);
+                expected += b.cfg.n0 * end * axis::area(j * dx, hi) /
+                            (b.fn * axis::weight(b.g, j, weighted));
+            }
+            CHECK(b.n == std::round(expected));
+            for (int step = 0; step <= 8; ++step) {
+                if (step) b.advance(step);
+                REQUIRE(b.n > 0);
+                auto particles = download(b.p, b.n, 0);
+                double u = 0;
+                int leaks = 0;
+                for (const auto& p : particles) {
+                    leaks += p.flag || p.x[0] < 0 || p.x[0] >= end || p.x[1] >= h;
+                    u += p.v[0];
+                }
+                CHECK(leaks == 0);
+                CHECK(std::abs(u / b.n) < 40);
+            }
+            // A dimer and trimer share bin 1 but only one contributes to X2.
+            put<int>(b.ws.cur.csize, {2, 3});
+            put<double>(b.ws.cur.cwfac, {.1, .1});
+            b.ws.measure(b.sc.cell_off, b.rings.cells, true, 0, b.rings.dimers);
+            auto dimers = download(b.rings.dimers, b.rings.cells, 0);
+            CHECK_THAT(std::accumulate(dimers.begin(), dimers.end(), 0.), WithinRel(.1, 1.e-14));
+        }
+}
+
+TEST_CASE("Axisymmetric sealed stagnant reservoir equilibrium throughout every open cell",
+          "[axisymmetric][reservoir][gpu]") {
+    constexpr int nx = 7, nr = 5;
+    constexpr double dx = 1.e-5, n0 = 1.e22, t0 = 295;
+    for (bool weighted : {true, false}) {
+        CAPTURE(weighted);
+        auto spec = reservoir_case();
+        spec.remove("cluster");
+        spec["radial_weight"] = weighted;
+        spec["domain"] = YAML::Load("{hi: [7.e-5, 5.e-5, 1.e-5], cells: [7,5,1]}");
+        spec["gas"]["n0"] = n0;
+        spec["reservoir"]["h"] = 2.75 * dx;
+        spec["nozzle"]["x_start"] = 3.75 * dx;
+        spec["nozzle"]["x_end"] = 5 * dx;
+        spec["nozzle"]["r_in"] = 0.;
+        spec["nozzle"]["r_out"] = 0.;
+        auto run = spec["run"];
+        run["ppc"] = 3072;
+        run["max_particles"] = 65536;
+        run["dt"] = .6 * dx / std::sqrt(kBoltzmann * t0 / 6.6335e-26);
+        run["steps"] = 2000;
+        run["sample_every"] = 1;
+        run["output_every"] = 1000;
+        run["diag_every"] = 1000;
+        auto data = run_jet(spec);
+        int leaks = 0, checked = 0;
+        double dn = 0, dt[3]{}, speed = 0;
+        constexpr const char* temp[] = {"T_x", "T_r", "T_theta"};
+        for (int c = 0; c < nx * nr; ++c) {
+            double n = data.at("number_density")[c];
+            if (c % nx >= 4 || c / nx >= 3) {
+                leaks += n != 0;
+                continue;
+            }
+            ++checked;
+            dn = std::max(dn, std::abs(n / n0 - 1));
+            for (int d = 0; d < 3; ++d) {
+                dt[d] = std::max(dt[d], std::abs(data.at(temp[d])[c] / t0 - 1));
+                speed = std::max(speed, std::abs(data.at("velocity")[3 * c + d]));
+            }
+        }
+        std::printf("Sealed reservoir weighted=%d cells=%d max dn=%.8g dT=(%.8g %.8g %.8g) "
+                    "max |u_i|=%.6g m/s leaking cells=%d\n",
+                    weighted, checked, dn, dt[0], dt[1], dt[2], speed, leaks);
+        CHECK(checked == 12);
+        CHECK(leaks == 0);
+        CHECK(dn < .015);
+        for (double error : dt)
+            CHECK(error < .015);
+        CHECK(speed < .015 * std::sqrt(kBoltzmann * t0 / 6.6335e-26));
+    }
+}
+
+TEST_CASE("Axisymmetric Bykov Case 4 full reservoir acceleration and dimer freezing",
+          "[axisymmetric][reservoir][jet]") {
+    // Keep all physical dimensions, chemistry and the 50-100 us window of
+    // the A100 example. Reduce spatial/particle resolution for the V100.
+    auto spec = reservoir_case();
+    constexpr int nx = 990, nr = 240;
+    spec["domain"]["cells"][0] = nx;
+    spec["domain"]["cells"][1] = nr;
+    auto run = spec["run"];
+    run["ppc"] = 256;
+    run["max_particles"] = 600000;
+    run["dt"] = 1.e-9;
+    run["steps"] = 100000;
+    run["output_every"] = 50000;
+    auto data = run_jet(spec);
+
+    constexpr double R = 193.e-6, d = 2 * R, length = 3.5 * R, h = 3 * R, H = 50.e-6;
+    constexpr double xmin = -length - H, dx = (120 * R - xmin) / nx, dr = 30 * R / nr;
+    const auto& vol = data.at("cell_volume");
+    const auto& n = data.at("number_density");
+    const auto& n2 = data.at("n_dimer");
+    const auto& mon = data.at("n_mon");
+    const auto& clu = data.at("n_clu");
+    const auto& gas = data.at("T_gas");
+    const auto& temp = data.at("T_clu");
+    const auto& rate = data.at("rnuc");
+    const auto& v = data.at("velocity");
+    double exact = axis::pi * (length * h * h + H * R * R + 120 * R * (30 * R) * (30 * R));
+    CHECK_THAT(std::accumulate(vol.begin(), vol.end(), 0.), WithinRel(exact, 1.e-11));
+    int leaks = 0, invalid = 0;
+    for (int c = 0; c < nx * nr; ++c) {
+        leaks += !vol[c] && n[c] != 0;
+        invalid += n2[c] < 0 || n2[c] > clu[c] * (1 + 1.e-10);
+    }
+    CHECK(leaks == 0);
+    CHECK(invalid == 0);
+
+    // Integrate extensive counts using the physical ring volumes. For x=0
+    // interpolate the two bracketing cell centres before taking the ratio.
+    struct Region {
+        double total = 0, dimers = 0, monomers = 0, clusters = 0;
+        double ux = 0, tg = 0, tc = 0, nuc = 0;
+        double x2() const { return dimers / total; }
+        double mach() const { return ux / std::sqrt((5. / 3) * kBoltzmann * tg / 6.6335e-26); }
+    };
+    auto region = [&](double lo, double hi, double angle = .1) {
+        Region s;
+        for (int i = 0; i < nx; ++i) {
+            double x = xmin + (i + .5) * dx;
+            double w =
+                lo == hi ? std::max(0., 1 - std::abs(x) / dx) : double(x >= lo * d && x < hi * d);
+            if (!w) continue;
+            for (int j = 0; j < nr && (j + .5) * dr < std::max(.2 * d, angle * x); ++j) {
+                int c = j * nx + i;
+                double dw = vol[c] * w;
+                s.total += dw * n[c];
+                s.dimers += dw * n2[c];
+                s.monomers += dw * mon[c];
+                s.clusters += dw * clu[c];
+                s.ux += dw * mon[c] * v[3 * c];
+                s.tg += dw * mon[c] * gas[c];
+                s.tc += dw * clu[c] * temp[c];
+                s.nuc += dw * rate[c];
+            }
+        }
+        REQUIRE(s.monomers > 0);
+        REQUIRE(s.clusters > 0);
+        s.ux /= s.monomers;
+        s.tg /= s.monomers;
+        s.tc /= s.clusters;
+        s.nuc /= s.monomers;
+        std::printf("Bykov x/d=[%g,%g] angle=%g X2=%.12g U=%.6g M=%.6g "
+                    "Tgas=%.6g Tclu=%.6g rnuc/nmon=%.6g/s\n",
+                    lo, hi, angle, s.x2(), s.ux, s.mach(), s.tg, s.tc, s.nuc);
+        return s;
+    };
+    double previous = 0, a = xmin / d;
+    for (double b : {-1.4, -1., -.6, -.3, -H / d}) {
+        auto upstream = region(a, b);
+        CHECK(upstream.ux > previous);
+        CHECK(upstream.mach() < 1.);
+        previous = upstream.ux;
+        a = b;
+    }
+    auto exit = region(0, 0);
+    CHECK(exit.x2() > 0);
+    CHECK(exit.ux > previous);
+    CHECK_THAT(exit.mach(), WithinRel(1., .2));
+    auto near = region(0, 2), mid = region(24, 40), far = region(40, 56);
+    CHECK(near.nuc > 0);
+    CHECK(mid.nuc < .01 * near.nuc);
+    CHECK(far.nuc < .01 * near.nuc);
+    CHECK_THAT(far.x2(), WithinRel(mid.x2(), .3));
+    CHECK(mid.tc > 2 * mid.tg);
+    CHECK(far.tc > 2 * far.tg);
+    CHECK(far.x2() > exit.x2());
+    // Published Fig. 7(b) / 12(a) value is approximate. Report the actual
+    // deviation and cone-width sensitivity separately from the plateau test.
+    constexpr double reference = 1.e-3;
+    std::printf("Bykov terminal X2=%.12g reference~%.3g difference=%+.4f%%\n", far.x2(), reference,
+                100 * (far.x2() / reference - 1));
+    CHECK(far.x2() > .25 * reference);
+    CHECK(far.x2() < 4 * reference);
+    region(40, 56, .05);
+    region(40, 56, .15);
 }

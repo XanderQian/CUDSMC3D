@@ -42,8 +42,68 @@ __device__ float inside(double x, double lo, double hi) {
     return fminf(nextafterf(float(hi), float(lo)), fmaxf(float(lo), float(x)));
 }
 
+// Keep the FP32 record on the same side of each surface as the FP64
+// endpoint. In particular a rounded plane hit must not start inside solid.
+__device__ float below(double hi) {
+    return nextafterf(float(hi), -INFINITY);
+}
+__device__ float above(double lo) {
+    return nextafterf(float(lo), INFINITY);
+}
+__device__ void store_position(Particle& q, const Grid& g, const Options& opts, double x, double r,
+                               double vx) {
+    const auto& n = opts.nozzle;
+    q.x = {inside(x, g.glo[0], g.ghi[0]), inside(r, 0., g.ghi[1]), 0};
+    if (x < n.start || (x == n.start && vx < 0)) {
+        q.x[0] = fminf(q.x[0], below(n.start));
+        if (opts.reservoir_h()) q.x[1] = fminf(q.x[1], below(opts.reservoir_h()));
+    } else if (x > n.end || (x == n.end && vx >= 0)) {
+        q.x[0] = fmaxf(q.x[0], above(n.end));
+    } else {
+        q.x[0] = fmaxf(above(n.start), fminf(below(n.end), q.x[0]));
+        q.x[1] = fminf(q.x[1], below(n.at(q.x[0])));
+    }
+}
+
+// Initial positions are stratified by volume. Only a tapered bore needs
+// inversion of the clipped annulus integral (once, at initialization).
+__device__ void fill_interior(Particle& q, const Grid& g, const Options& opts, Source row, double u,
+                              Random& rng) {
+    const auto& n = opts.nozzle;
+    double h = opts.reservoir_h(), lo = row.lo, hi = row.hi;
+    double a = g.lo[0], b = row.face == Stagnant ? fmin(g.hi[0], n.start) : g.hi[0];
+    auto vol = sections(n, h, a, b, lo, hi);
+    double target = u * vol.total(), x;
+    if (target < vol.upstream) {
+        if (h) hi = fmin(hi, h);
+        x = a + target / area(lo, hi);
+    } else if (target < vol.upstream + vol.bore) {
+        a = fmax(a, n.start);
+        b = fmin(b, n.end);
+        target -= vol.upstream;
+        if (n.slope == 0)
+            x = a + target / area(lo, fmin(hi, n.radius));
+        else {
+            double left = a;
+            for (int k = 0; k < 48; ++k) {
+                double mid = (left + b) * .5;
+                if (bore_volume(n, lo, hi, a, mid) < target)
+                    left = mid;
+                else
+                    b = mid;
+            }
+            x = b;
+        }
+        hi = fmin(hi, n.at(x));
+    } else {
+        x = fmax(a, n.end) + (target - vol.upstream - vol.bore) / area(lo, hi);
+    }
+    store_position(q, g, opts, x, radius(lo, hi, rng.open()), 0);
+}
+
+template <class Geometry>
 __global__ void fill(Particle* p, Arrays a, int tail, int n, Grid g,
-                     const __grid_constant__ SpeciesTable gas, Nozzle nozzle,
+                     const __grid_constant__ SpeciesTable gas, Geometry geom,
                      const __grid_constant__ Buffers buf, std::uint64_t seed, int step) {
     int i = tid();
     if (i >= n) return;
@@ -54,12 +114,15 @@ __global__ void fill(Particle* p, Arrays a, int tail, int n, Grid g,
     int lo = 0, hi = buf.rows - 1;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
-        if (buf.sources[mid].prefix > u) hi = mid;
-        else lo = mid + 1;
+        if (buf.sources[mid].prefix > u)
+            hi = mid;
+        else
+            lo = mid + 1;
     }
     Source row = buf.sources[lo];
     int f = row.face;
-    const auto& res = buf.gas[f < 0 ? 0 : f];
+    constexpr bool interior = std::is_same_v<Geometry, Options>;
+    const auto& res = buf.gas[f < 0 || (interior && f == Cylinder) ? 0 : f];
     Particle q{};
     double pick = rng.open();
     while (q.species + 1 < gas.n && pick >= res.cdf[q.species])
@@ -69,14 +132,26 @@ __global__ void fill(Particle* p, Arrays a, int tail, int n, Grid g,
     Velocity v{};
     for (int d = 0; d < 3; ++d)
         v[d] = res.drift[d] + sigma * normal(rng);
-    q.x[1] = inside(radius(row.lo, row.hi, rng.open()), row.lo, row.hi);
+    if constexpr (!interior) q.x[1] = inside(radius(row.lo, row.hi, rng.open()), row.lo, row.hi);
     if (f < 0) {
         double prev = lo ? buf.sources[lo - 1].prefix : 0.;
         double t = (u - prev) / (row.prefix - prev);
-        q.x[0] = inside(g.lo[0] + (g.hi[0] - g.lo[0]) * t, g.lo[0], g.hi[0]);
-        if (nozzle.active() && q.x[0] < nozzle.end && q.x[1] > nozzle.at(q.x[0]))
-            q.flag = flag_dead();
+        if constexpr (interior)
+            fill_interior(q, g, geom, row, t, rng);
+        else {
+            q.x[0] = inside(g.lo[0] + (g.hi[0] - g.lo[0]) * t, g.lo[0], g.hi[0]);
+            if (geom.active() && q.x[0] < geom.end && q.x[1] > geom.at(q.x[0]))
+                q.flag = flag_dead();
+        }
+    } else if (interior && f == Cylinder) {
+        // Gas at rest: the inward flux has a Rayleigh normal speed.
+        // Keep x strictly between the axial faces to identify this port.
+        q.x[0] =
+            fmaxf(above(g.glo[0]), inside(row.lo + (row.hi - row.lo) * rng.open(), row.lo, row.hi));
+        if constexpr (interior) q.x[1] = geom.reservoir_h();
+        v[1] = -sigma * sqrt(-2 * log(rng.open()));
     } else {
+        if constexpr (interior) q.x[1] = inside(radius(row.lo, row.hi, rng.open()), row.lo, row.hi);
         q.x[0] = f ? g.ghi[0] : g.glo[0];
         double sign = -face_side(f);
         v[0] = sign * sigma * flux_speed(rng, sign * res.drift[0] / sigma);
@@ -113,6 +188,37 @@ __device__ double exit_time(double r, Velocity v, double R, double dR) {
     return b > 0 ? fmax(0., -c / (b + root)) : (root - b) / a;
 }
 
+// Clip the leg to the finite bore before solving its quadratic. Starting
+// at the aperture avoids the spurious root of a cone extended past its tip.
+constexpr int Bore = 6, Lip = 7, Front = 8;
+__device__ void interior_hit(const Nozzle& n, double x, double r, Velocity v, double& t,
+                             int& face) {
+    double entry = 0;
+    if (x <= n.start || x >= n.end) {
+        bool left = x <= n.start;
+        if (left ? v[0] <= 0 : v[0] >= 0) return;
+        double plane = left ? n.start : n.end;
+        entry = (plane - x) / v[0];
+        if (entry > t) return;
+        fly(x, r, v, entry);
+        x = plane;
+        if (r >= n.at(x)) {
+            t = entry;
+            face = left ? Front : Lip;
+            return;
+        }
+    }
+    double hit = exit_time(r, v, n.at(x), n.slope * v[0]);
+    if (hit <= t - entry) {
+        double at = x + hit * v[0];
+        if (at >= n.start && at <= n.end) {
+            t = entry + hit;
+            face = Bore;
+        }
+    }
+}
+
+template <bool interior>
 __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options opts, BCParams bc,
                        const __grid_constant__ std::array<BCKind, 6> kinds,
                        const __grid_constant__ SpeciesTable gas, bool weighted, double dt,
@@ -131,7 +237,12 @@ __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options 
         // The crossing, rather than the start of the full DSMC step,
         // determines both the source annulus and the free flight time.
         dt *= rng.open();
-        x = v[0] > 0 ? g.glo[0] : g.ghi[0];
+        if (interior && opts.reservoir_h() && x != float(g.glo[0]) && x != float(g.ghi[0])) {
+            r = opts.reservoir_h();
+            old = source_ring(g, r);
+        } else {
+            x = v[0] > 0 ? g.glo[0] : g.ghi[0];
+        }
     }
     bool periodic = kinds[0] == BCKind::Periodic;
     auto nozzle = opts.nozzle;
@@ -157,12 +268,21 @@ __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options 
                 f = 3;
             }
         }
-        if (nozzle.active()) {
+        if constexpr (interior) {
+            interior_hit(nozzle, x, r, v, t, f);
+            // The cylinder terminates at the front plane. A leg arriving
+            // through the bore can also cross it before the step ends.
+            double h = opts.reservoir_h();
+            if (h && (x < nozzle.start || x + v[0] * t < nozzle.start)) {
+                double tr = exit_time(r, v, h, 0.);
+                if (tr <= t && x + v[0] * tr < nozzle.start) return;
+            }
+        } else if (nozzle.active()) {
             if (x < nozzle.end || (x == nozzle.end && v[0] < 0)) {
                 double tn = exit_time(r, v, nozzle.at(x), nozzle.slope * v[0]);
                 if (tn <= t && x + tn * v[0] <= nozzle.end) {
                     t = tn;
-                    f = 6;
+                    f = Bore;
                 }
             } else if (v[0] < 0) {
                 double tl = (nozzle.end - x) / v[0];
@@ -170,12 +290,12 @@ __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options 
                     double y = r + v[1] * tl, zt = v[2] * tl, lip = nozzle.at(nozzle.end);
                     if (y * y + zt * zt >= lip * lip) {
                         t = tl;
-                        f = 7;
+                        f = Lip;
                     } else {
                         double tn = exit_time(r, v, nozzle.at(x), nozzle.slope * v[0]);
                         if (tn >= tl && tn <= t) {
                             t = tn;
-                            f = 6;
+                            f = Bore;
                         }
                     }
                 }
@@ -189,22 +309,24 @@ __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options 
         Velocity normal_in{}, drift{};
         BCKind kind;
         double T;
-        if (f >= 6) {
+        if (f >= Bore) {
             kind = nozzle.wall;
             T = nozzle.T;
-            if (f == 6) {
+            if (f == Bore) {
                 r = nozzle.at(x);
                 normal_in = Velocity{nozzle.slope, -1, 0} / sqrt(1 + nozzle.slope * nozzle.slope);
             } else {
-                x = nozzle.end;
-                normal_in[0] = 1;
+                x = interior && f == Front ? nozzle.start : nozzle.end;
+                normal_in[0] = interior && f == Front ? -1 : 1;
             }
         } else {
             kind = kinds[f];
             T = bc.T[f];
             normal_in[f / 2] = -face_side(f);
-            if (f == 3) r = R;
-            else x = f ? g.ghi[0] : g.glo[0];
+            if (f == 3)
+                r = R;
+            else
+                x = f ? g.ghi[0] : g.glo[0];
             if (kind == BCKind::Inlet) {
                 auto port = opts.port[f];
                 if (r < port.lo || r > port.hi) {
@@ -231,11 +353,12 @@ __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options 
             v -= normal_in * (2 * normal_in.dot(v));
         }
     }
-    if (periodic && g.n_local[0] == g.n_global[0]) {
+    if (!interior && periodic && g.n_local[0] == g.n_global[0]) {
         double length = g.ghi[0] - g.glo[0];
         x -= length * floor((x - g.glo[0]) / length);
     }
-    q.x = {periodic && g.n_local[0] != g.n_global[0] ? float(x) : inside(x, g.glo[0], g.ghi[0]),
+    if constexpr (interior) store_position(q, g, opts, x, r, v[0]);
+    else q.x = {periodic && g.n_local[0] != g.n_global[0] ? float(x) : inside(x, g.glo[0], g.ghi[0]),
            inside(r, 0., R), 0};
     state.v = v;
     mirror(q, v);
@@ -414,9 +537,9 @@ std::size_t Buffers::scan_storage(int cap) {
 std::size_t Buffers::storage(int nc, int ny) {
     return (sizeof(double) + 2 * sizeof(Moments)) * nc + sizeof(Source) * 2 * ny + 256;
 }
-void Buffers::allocate(Arena& arena, int cap, int nc, int ny) {
+void Buffers::allocate(Arena& arena, int cap, int nc, int ny, bool side) {
     density = arena.carve<double>(nc);
-    sources = arena.carve<Source>(2 * ny);
+    sources = arena.carve<Source>(2 * ny + side);
     sum = arena.carve<Moments>(nc);
     instant = arena.carve<Moments>(nc);
     bytes = scan_storage(cap);
@@ -424,7 +547,10 @@ void Buffers::allocate(Arena& arena, int cap, int nc, int ny) {
 }
 void inject(Particle* p, Arrays a, int tail, int n, Grid g, SpeciesTable gas, Options opts,
             const Buffers& buf, std::uint64_t seed, int step, cudaStream_t stream) {
-    if (n)
+    if (!n) return;
+    if (opts.interior(g.glo[0]))
+        fill<<<blocks(n), block, 0, stream>>>(p, a, tail, n, g, gas, opts, buf, seed, step);
+    else
         fill<<<blocks(n), block, 0, stream>>>(p, a, tail, n, g, gas, opts.nozzle, buf, seed, step);
 }
 int move(Particle*& p, Particle*& out, cluster::Workspace& state, int n, int fresh, Grid g,
@@ -436,9 +562,15 @@ int move(Particle*& p, Particle*& out, cluster::Workspace& state, int n, int fre
     auto pos = copies + n;
     auto error = send_idx + 4 * size_t(n);
     check(cudaMemsetAsync(error, 0, sizeof(int), stream));
-    flight<<<blocks(n), block, 0, stream>>>(p, state.cur, n, fresh, g, opts, bc, kinds, gas,
-                                            weighted, dt, state.model.alpha_int, seed, step, copies,
-                                            error);
+    auto launch = [&]<bool interior>() {
+        flight<interior><<<blocks(n), block, 0, stream>>>(
+            p, state.cur, n, fresh, g, opts, bc, kinds, gas, weighted, dt, state.model.alpha_int,
+            seed, step, copies, error);
+    };
+    if (opts.interior(g.glo[0]))
+        launch.operator()<true>();
+    else
+        launch.operator()<false>();
     auto bytes = buf.bytes;
     check(cub::DeviceScan::ExclusiveSum(buf.scratch, bytes, copies, pos, n, stream));
     scatter<<<blocks(n), block, 0, stream>>>(p, out, state.cur, state.alt, n, copies, pos,
@@ -458,6 +590,7 @@ int move(Particle*& p, Particle*& out, cluster::Workspace& state, int n, int fre
 void collide(Particle* p, Arrays a, const DeviceScratch& sc, int nc, const double* density,
              SpeciesTable gas, bool vss, double dt, std::uint64_t seed, int step,
              cudaStream_t stream, bool subcells) {
+    if (!nc) return;
     auto& sp = gas.sp[0];
     double initial = 2 * sp.sigma_ref() * sqrt(16 * kBoltzmann * sp.t_ref / (pi * sp.mass));
     if (subcells) {
@@ -475,6 +608,7 @@ void collide(Particle* p, Arrays a, const DeviceScratch& sc, int nc, const doubl
 }
 void sample(const Particle* p, Arrays a, const int* off, int nc, SpeciesTable gas, Moments* dst,
             bool add, cudaStream_t stream) {
+    if (!nc) return;
     measure<<<blocks(nc), block, 0, stream>>>(p, a, off, nc, gas, dst, add);
 }
 } // namespace dsmc::axis

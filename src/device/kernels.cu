@@ -756,14 +756,21 @@ __global__ void k_cell_id(const Particle* p, Index n, Grid g,
 
 // Use precisely the same radial bin as the flight/weight transition.
 // A float rounding at the upper x edge must never change the ring.
-__global__ void k_ring_id(const Particle* p, Index n, Grid g, Index* cell_id, bool subcells) {
+template<bool compact>
+__global__ void k_ring_id(const Particle* p, Index n, Grid g, Index* cell_id, bool subcells,
+                          const Index* ids) {
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const auto& x = p[i].x;
     int ix = int(floor((x[0] - g.lo[0])*g.inv_dx[0]));
     int j = axis::ring(g, x[1]);
     int id = min(max(0, ix), g.n_local[0]-1) + g.n_local[0]*j;
-    if (subcells) {
+    if constexpr (compact) {
+        id = ids[id];
+        // A solid cell has no CSR slot. Fail before histogramming an
+        // invalid index, including in release builds.
+        if (id < 0) __trap();
+    } else if (subcells) {
         // Interleave four bits of x and squared radius. Each prefix
         // partitions a ring into equal-volume collision subcells.
         double r = x[1]*g.inv_dx[1];
@@ -798,12 +805,13 @@ template<bool subcells> __global__ void k_hist(const Index* cell_id_sorted, Inde
 /// (AMR leaf or root cell) adds (cell_cnt[c] + extra) into the GLOBAL
 /// column sums wx[i0+cx], wy[i0+cy], wz[i0+cz].  Runs once per balance
 /// tick — per-cell (not per-particle) atomics, bounded by n_active.
+template<bool compact>
 __global__ void k_axis_weights(const Index* cell_cnt, const AmrLeaf* leaves,
                                Index n_active, bool amr, float extra,
-                               Grid g, double* wx, double* wy, double* wz) {
+                               Grid g, double* wx, double* wy, double* wz, const Index* roots) {
     const Index c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n_active) return;
-    const Index rc = amr ? leaves[c].root_cell : c;
+    const Index rc = compact ? roots[c] : amr ? leaves[c].root_cell : c;
     Index cc[3]; g.cell_coords(rc, cc);
     const double w = static_cast<double>(cell_cnt[c]) + extra;
     atomicAdd(wx + g.i0[0] + cc[0], w);
@@ -1939,14 +1947,16 @@ void DeviceOps<Coll>::body_kick(Particle* p, Index n, const double g[3],
 template <class Coll>
 void DeviceOps<Coll>::sort_by_cell(const Particle* cur, Particle* alt,
                                    Index n, const Grid& g,
-                                   DeviceScratch& sc, cudaStream_t s, bool rings, bool subcells) {
-    const Index nc = sc.amr_n_leaves > 0 ? sc.amr_n_leaves : g.n_cells;
+                                   DeviceScratch& sc, cudaStream_t s, bool rings, bool subcells,
+                                   const Index* ring_ids, Index ring_count) {
+    const Index nc = ring_ids ? ring_count : sc.amr_n_leaves > 0 ? sc.amr_n_leaves : g.n_cells;
     if (!n) {
         cudaMemsetAsync(sc.cell_cnt, 0, nc*sizeof(Index), s);
         cudaMemsetAsync(sc.cell_off, 0, (nc+1)*sizeof(Index), s);
         return;
     }
-    if (rings) k_ring_id<<<blocks(n), 256, 0, s>>>(cur, n, g, sc.cell_id, subcells);
+    if (ring_ids) k_ring_id<true><<<blocks(n), 256, 0, s>>>(cur, n, g, sc.cell_id, false, ring_ids);
+    else if (rings) k_ring_id<false><<<blocks(n), 256, 0, s>>>(cur, n, g, sc.cell_id, subcells, nullptr);
     else k_cell_id<<<blocks(n), 256, 0, s>>>(
         cur, n, g, sc.amr_nodes, nc, sc.amr_is_2d, sc.cell_id);
     k_seq<<<blocks(n), 256, 0, s>>>(sc.perm, n);
@@ -2549,11 +2559,16 @@ void DeviceOps<Coll>::amr_macro_to_root(DeviceScratch& sc, Real* fields,
 template <class Coll>
 void DeviceOps<Coll>::axis_weights(const DeviceScratch& sc, const Grid& g,
                                    float extra, double* wx, double* wy,
-                                   double* wz, cudaStream_t s) {
+                                   double* wz, cudaStream_t s, const Index* roots, Index ring_count) {
+    if (roots) {
+        if (ring_count) k_axis_weights<true><<<blocks(ring_count), 256, 0, s>>>(
+            sc.cell_cnt, nullptr, ring_count, false, extra, g, wx, wy, wz, roots);
+        return;
+    }
     const bool  amr = sc.amr_n_leaves > 0;
     const Index nc  = amr ? sc.amr_n_leaves : g.n_cells;
-    k_axis_weights<<<blocks(nc), 256, 0, s>>>(
-        sc.cell_cnt, sc.amr_leaves, nc, amr, extra, g, wx, wy, wz);
+    k_axis_weights<false><<<blocks(nc), 256, 0, s>>>(
+        sc.cell_cnt, sc.amr_leaves, nc, amr, extra, g, wx, wy, wz, nullptr);
 }
 
 // ------------------------------------------------ explicit instantiation ---

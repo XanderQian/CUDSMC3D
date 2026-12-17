@@ -49,7 +49,7 @@ struct Config {
     Real  t0        = 300.0;    ///< initial temperature [K]
     Real  n0        = 1e20;     ///< initial number density [1/m^3]
     Vec<VReal,3> v0{};          ///< initial drift
-    std::string ic    = "uniform";  ///< uniform | tgv | vacuum (axisymmetric)
+    std::string ic    = "uniform";  ///< uniform | tgv | vacuum or reservoir (axisymmetric)
     Real  ic_u0     = 0.0;      ///< TGV velocity amplitude [m/s]
 
     // --- numerics -----------------------------------------------------

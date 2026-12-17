@@ -22,7 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <format>
+#include "core/format_compat.hpp"
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -208,6 +208,11 @@ public:
     Solver& operator=(const Solver&) = delete;
     ~Solver() = default;
 
+    Index active_cells() const {
+        if (rings_) return rings_->cells;
+        return sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves : g_.n_cells;
+    }
+
     // ------------------------------------------------------------------ run
     void run() {
         using Ops = DeviceOps<Coll>;
@@ -243,16 +248,18 @@ public:
                 migrate();
             }
             lap(2);
-            Ops::sort_by_cell(cur_, alt_, n_, g_, sc_, s_, c.axisymmetric, c.collision_subcells);
+            const Index nc = active_cells();
+            Ops::sort_by_cell(cur_, alt_, n_, g_, sc_, s_, c.axisymmetric, c.collision_subcells,
+                              rings_ ? rings_->ids : nullptr, nc);
             if (state_) state_->gather(sc_.perm_s, n_, s_);
             std::swap(cur_, alt_);            lap(3);
             if (cluster_) {
-                cluster_->step(cur_, alt_, sc_.cell_off, sc_.cell_cnt, g_.n_cells,
+                cluster_->step(cur_, alt_, sc_.cell_off, sc_.cell_cnt, nc,
                                sc_.flow_frac, fn_ / g_.cell_vol, c.dt,
                                particle_seed_, step_, s_, rings_ ? rings_->buf.density : nullptr);
-                n_ = cluster_->size(sc_.cell_off, g_.n_cells, s_);
+                n_ = cluster_->size(sc_.cell_off, nc, s_);
             } else if (rings_) {
-                axis::collide(cur_, state_->cur, sc_, g_.n_cells, rings_->buf.density, c.gas,
+                axis::collide(cur_, state_->cur, sc_, nc, rings_->buf.density, c.gas,
                               c.collision_model == "vss", c.dt, particle_seed_, step_, s_,
                               c.collision_subcells);
             } else {
@@ -282,9 +289,7 @@ public:
             }
 
             if (step_ % c.sample_every == 0) {
-                const Index nc = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves
-                                                      : g_.n_cells;
-                if (cluster_) cluster_->measure(sc_.cell_off, nc, true, s_);
+                if (cluster_) cluster_->measure(sc_.cell_off, nc, true, s_, rings_ ? rings_->dimers : nullptr);
                 else if (rings_) axis::sample(cur_, state_->cur, sc_.cell_off, nc, c.gas,
                                               rings_->buf.sum, true, s_);
                 else Ops::sample(cur_, sc_, nc, s_);
@@ -482,7 +487,7 @@ private:
                 // "x,y,z,T" in body-local coordinates
                 if (cfg_.cond_out_every > 0 &&
                     step_ % cfg_.cond_out_every == 0) {
-                    const std::string path = std::format(
+                    const std::string path = fmt::format(
                         "{}_cond_b{}_{:07d}.csv", cfg_.output_prefix,
                         static_cast<unsigned>(b), step_);
                     std::ofstream f(path);
@@ -629,7 +634,7 @@ private:
                           + 4 * sizeof(double);
         if (cfg_.bal.on)
             cell_bytes += static_cast<std::size_t>(bal_w_n_) * sizeof(double);
-        if (rings_) cell_bytes += axis::Buffers::storage(cell_cap, g_.n_global[1]);
+        if (rings_) cell_bytes += axis::Context::storage(cell_cap, g_.n_global[1], cfg_);
         if (cluster_)
             cell_bytes += cluster::Workspace::per_cell() * cell_cap;
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
@@ -676,7 +681,7 @@ private:
         if (cluster_)
             cluster_->allocate(*arena_, cfg_.cluster, cap_, cell_cap, s_);
         else if (rings_) state_->allocate_transport(*arena_, cap_);
-        if (rings_) rings_->buf.allocate(*arena_, cap_, cell_cap, g_.n_global[1]);
+        if (rings_) rings_->allocate(*arena_, cap_, cell_cap, g_.n_global[1], cfg_);
         sc_.cell_id   = arena_->carve<Index>(cap_);
         sc_.cell_id_s = arena_->carve<Index>(cap_);
         sc_.perm      = arena_->carve<Index>(cap_);
@@ -1189,15 +1194,14 @@ private:
         using Ops = DeviceOps<Coll>;
         bal_next_ = step_ + cfg_.bal.every;          // schedule next tick
         const auto t0 = clk::now();
-        const Index nc = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves
-                                              : g_.n_cells;
+        const Index nc = active_cells();
         const float extra = static_cast<float>(cfg_.bal.leaf_w);
 
         cudaMemsetAsync(sc_.bal_w, 0,
                         bal_w_n_ * sizeof(double), s_);
         Ops::axis_weights(sc_, g_, extra, sc_.bal_w + bal_off_[0],
                           sc_.bal_w + bal_off_[1],
-                          sc_.bal_w + bal_off_[2], s_);
+                          sc_.bal_w + bal_off_[2], s_, rings_ ? rings_->roots : nullptr, nc);
         std::vector<double> w(static_cast<std::size_t>(bal_w_n_));
         cudaMemcpyAsync(w.data(), sc_.bal_w,
                         bal_w_n_ * sizeof(double), cudaMemcpyDeviceToHost, s_);
@@ -1271,9 +1275,9 @@ private:
     void diagnostics() {
         double h[7];
         if (cluster_) {
-            cluster::diagnose(*cluster_, sc_.cell_off, g_.n_cells, fn_, h, mpi_.is_root(), s_, rings_.get());
+            cluster::diagnose(*cluster_, sc_.cell_off, active_cells(), fn_, h, mpi_.is_root(), s_, rings_.get());
         } else if (rings_) {
-            axis::sample(cur_, state_->cur, sc_.cell_off, g_.n_cells, cfg_.gas,
+            axis::sample(cur_, state_->cur, sc_.cell_off, rings_->cells, cfg_.gas,
                          rings_->buf.instant, false, s_);
             rings_->diagnose(g_,cfg_.gas,h,s_);
         } else DeviceOps<Coll>::diagnostics(cur_, n_, sc_, h, s_);
@@ -1287,8 +1291,7 @@ private:
         // balancer partitions (particles + leaf_w per active cell)
         double bal_I = 0.0;
         if (cfg_.bal.on) {
-            const Index nac = sc_.amr_n_leaves > 0 ? sc_.amr_n_leaves
-                                                   : g_.n_cells;
+            const Index nac = active_cells();
             const double wl = static_cast<double>(n_) +
                               cfg_.bal.leaf_w * nac;
             double mx = wl, sm = wl;
@@ -1372,7 +1375,7 @@ private:
     void write_output() {
         if (cluster_) {
             if (!nsamp_) {
-                cluster_->measure(sc_.cell_off, g_.n_cells, true, s_);
+                cluster_->measure(sc_.cell_off, active_cells(), true, s_, rings_ ? rings_->dimers : nullptr);
                 ++nsamp_;
             }
             cluster::output(*cluster_, sc_.flow_frac, g_, cfg_.output_prefix, step_,
@@ -1383,7 +1386,7 @@ private:
         }
         if (rings_) {
             if (!nsamp_) {
-                axis::sample(cur_, state_->cur, sc_.cell_off, g_.n_cells, cfg_.gas,
+                axis::sample(cur_, state_->cur, sc_.cell_off, rings_->cells, cfg_.gas,
                              rings_->buf.sum, false, s_);
                 ++nsamp_;
             }
@@ -1535,7 +1538,7 @@ private:
             if (mpi_.size() == 1) {
                 if (mpi_.is_root()) {
                     const std::string h5file =
-                        std::format("{}_{:06d}.h5", cfg_.output_prefix, step_);
+                        fmt::format("{}_{:06d}.h5", cfg_.output_prefix, step_);
                     hid_t f = H5Fopen(h5file.c_str(), H5F_ACC_RDWR,
                                       H5P_DEFAULT);
                     if (f >= 0) { write_amr(f); H5Fclose(f); }
@@ -1544,7 +1547,7 @@ private:
                 // multi-rank: each rank serially dumps its own leaves +
                 // owning slab descriptor (no collectives involved)
                 const std::string pf =
-                    std::format("{}_rank{}_{:06d}.h5", cfg_.output_prefix,
+                    fmt::format("{}_rank{}_{:06d}.h5", cfg_.output_prefix,
                                 mpi_.rank(), step_);
                 hid_t f = H5Fcreate(pf.c_str(), H5F_ACC_TRUNC,
                                     H5P_DEFAULT, H5P_DEFAULT);

@@ -3,7 +3,7 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
-#include <format>
+#include "core/format_compat.hpp"
 #include <fstream>
 #include <stdexcept>
 #include "io/hdf5_writer.hpp"
@@ -72,36 +72,36 @@ std::string xdmf_text(const std::string& h5_basename,
                       const std::vector<FieldOut>& fields, bool has_vel,
                       const GlobalDiagnostics* cluster) {
     // XDMF lists dims slowest-first: (nz, ny, nx)
-    std::string cells = std::format("{} {} {}", gd[2], gd[1], gd[0]);
-    std::string nodes = std::format("{} {} {}", gd[2]+1, gd[1]+1, gd[0]+1);
+    std::string cells = fmt::format("{} {} {}", gd[2], gd[1], gd[0]);
+    std::string nodes = fmt::format("{} {} {}", gd[2]+1, gd[1]+1, gd[0]+1);
 
     std::string s;
     s += "<?xml version=\"1.0\" ?>\n<Xdmf Version=\"3.0\">\n<Domain>\n";
-    s += std::format("<Grid Name=\"dsmc\" GridType=\"Uniform\">\n"
+    s += fmt::format("<Grid Name=\"dsmc\" GridType=\"Uniform\">\n"
                      "<Time Value=\"{}\"/>\n", time);
-    s += std::format("<Topology TopologyType=\"3DCORECTMesh\" "
+    s += fmt::format("<Topology TopologyType=\"3DCORECTMesh\" "
                      "Dimensions=\"{}\"/>\n", nodes);
     s += "<Geometry GeometryType=\"ORIGIN_DXDYDZ\">\n";
-    s += std::format("<DataItem Format=\"XML\" Dimensions=\"3\">{} {} {}"
+    s += fmt::format("<DataItem Format=\"XML\" Dimensions=\"3\">{} {} {}"
                      "</DataItem>\n", origin[2], origin[1], origin[0]);
-    s += std::format("<DataItem Format=\"XML\" Dimensions=\"3\">{} {} {}"
+    s += fmt::format("<DataItem Format=\"XML\" Dimensions=\"3\">{} {} {}"
                      "</DataItem>\n", dx[2], dx[1], dx[0]);
     s += "</Geometry>\n";
     for (const auto& f : fields) {
-        s += std::format(
-            "<Attribute Name=\"{0}\" AttributeType=\"Scalar\" Center=\"Cell\">\n"
-            "<DataItem Format=\"HDF\" Dimensions=\"{1}\">{2}:{0}</DataItem>\n"
-            "</Attribute>\n", f.name, cells, h5_basename);
+        s += fmt::format(
+            "<Attribute Name=\"{}\" AttributeType=\"Scalar\" Center=\"Cell\">\n"
+            "<DataItem Format=\"HDF\" Dimensions=\"{}\">{}:{}</DataItem>\n"
+            "</Attribute>\n", f.name, cells, h5_basename, f.name);
     }
     if (has_vel) {
-        s += std::format(
+        s += fmt::format(
             "<Attribute Name=\"velocity\" AttributeType=\"Vector\" "
             "Center=\"Cell\">\n<DataItem Format=\"HDF\" "
             "Dimensions=\"{} 3\">{}:velocity</DataItem>\n</Attribute>\n",
             cells, h5_basename);
     }
     if (cluster) {
-        s += std::format("<Information Name=\"max_rpdim\" Value=\"{}\"/>\n"
+        s += fmt::format("<Information Name=\"max_rpdim\" Value=\"{}\"/>\n"
                          "<Information Name=\"n_rpdim_clip\" Value=\"{}\"/>\n",
                          cluster->max_rpdim, cluster->n_rpdim_clip);
     }
@@ -127,8 +127,8 @@ void write_step(MPI_Comm comm,
                 const std::vector<FieldOut>& scalar_fields,
                 const Real* velocity,
                 const GlobalDiagnostics* cluster) {
-    const std::string h5   = std::format("{}_{:06d}.h5",   file_prefix, step);
-    const std::string xdmf = std::format("{}_{:06d}.xdmf", file_prefix, step);
+    const std::string h5   = fmt::format("{}_{:06d}.h5",   file_prefix, step);
+    const std::string xdmf = fmt::format("{}_{:06d}.xdmf", file_prefix, step);
 
     // output_prefix may name a not-yet-existing directory
     if (const auto parent = std::filesystem::path(h5).parent_path();

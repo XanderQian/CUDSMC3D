@@ -90,7 +90,7 @@ struct Workspace {
               double fn_over_vol, double dt, std::uint64_t seed, int step, cudaStream_t,
               const double* cell_density = nullptr);
     int size(const int* off, int nc, cudaStream_t) const;
-    void measure(const int* off, int nc, bool sample, cudaStream_t);
+    void measure(const int* off, int nc, bool sample, cudaStream_t, double* dimers = nullptr);
     void bath_state(int n, double* acc, cudaStream_t) const;
     void bath_scale(Particle*, int n, Velocity u, double factor, cudaStream_t) const;
     void accelerate(Particle*, int n, Velocity dv, cudaStream_t);

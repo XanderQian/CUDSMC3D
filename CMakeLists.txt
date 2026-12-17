@@ -1,17 +1,21 @@
-cmake_minimum_required(VERSION 3.26)
-project(MordenDsmc3D LANGUAGES CXX CUDA)
+cmake_minimum_required(VERSION 3.22)
+# Set the local default before project() chooses nvcc's compiler default.
+# On A100 use -DCMAKE_CUDA_ARCHITECTURES=80 or CUDAARCHS=80.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(CMAKE_CUDA_ARCHITECTURES "70;75")
+endif()
+project(MordenDsmc3D LANGUAGES C CXX CUDA)
 
 # ---------------------------------------------------------------- standards
-set(CMAKE_CXX_STANDARD 23)              # host code (GCC 14 in conda hpc)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Older CMake NVIDIA compiler tables stop at CUDA 17.
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND NOT DEFINED CMAKE_CUDA20_STANDARD_COMPILE_OPTION)
+    set(CMAKE_CUDA20_STANDARD_COMPILE_OPTION "-std=c++20")
+endif()
 set(CMAKE_CUDA_STANDARD 20)             # CUDA 12.8 device code max
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
-
-if(NOT CMAKE_CUDA_ARCHITECTURES)
-    # V100 (sm_70) + RTX 2060 SUPER (sm_75) on this machine
-    set(CMAKE_CUDA_ARCHITECTURES "70;75")
-endif()
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -21,6 +25,11 @@ endif()
 find_package(MPI REQUIRED COMPONENTS CXX)
 find_package(CUDAToolkit REQUIRED)
 find_package(yaml-cpp REQUIRED)
+set(HDF5_PREFER_PARALLEL TRUE)
+# Use the MPI wrapper on PATH even if a serial HDF5 config is also installed.
+if(NOT HDF5_DIR)
+    set(HDF5_NO_FIND_PACKAGE_CONFIG_FILE TRUE)
+endif()
 find_package(HDF5 REQUIRED COMPONENTS C)
 if(NOT HDF5_IS_PARALLEL)
     message(FATAL_ERROR "HDF5 must be built with parallel (MPI) support")
@@ -65,8 +74,15 @@ if(DSMC_NCCL_ENABLED)
 endif()
 
 # ---------------------------------------------------------------- tests
-find_package(Catch2 3 REQUIRED)
-enable_testing()
+include(CTest)
+if(NOT BUILD_TESTING)
+    return()
+endif()
+find_package(Catch2 3 QUIET)
+if(NOT Catch2_FOUND)
+    message(STATUS "Catch2 v3 not found, building the solver only")
+    return()
+endif()
 include(Catch)
 
 add_executable(dsmc_tests

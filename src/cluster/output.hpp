@@ -9,6 +9,7 @@
 namespace dsmc::cluster {
 
 template <class T> inline std::vector<T> download(const T* src, int n, cudaStream_t stream) {
+    if (!n) return {};
     std::vector<T> result(n);
     auto err = cudaMemcpyAsync(result.data(), src, n * sizeof(T), cudaMemcpyDeviceToHost, stream);
     if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
@@ -35,7 +36,7 @@ inline void diagnose(Workspace& ws, const int* off, int nc, double fn, double* h
     double totals[3]{};
     int i = 0;
     for (const auto& z : download(ws.moments, nc, stream)) {
-        const double w = rings ? rings->weights[i++] : 1.;
+        const double w = rings ? rings->weights[rings->grid_cell(i++)] : 1.;
         h[0] += w * z.atoms;
         for (int d = 0; d < 3; ++d) h[d + 1] += w * z.momentum[d];
         h[4] += w * z.energy / ws.model.m1;
@@ -61,7 +62,8 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const std
                    const axis::Context* rings = nullptr) {
     const int nc = grid.n_cells;
     const auto& m = ws.model;
-    auto rows = download(ws.samples, nc, stream);
+    const int active = rings ? rings->cells : nc;
+    auto rows = download(ws.samples, active, stream);
     auto volumes = rings ? std::vector<float>{} : download(frac, nc, stream);
     auto stats = global_stats(ws, stream);
     constexpr const char* names[] = {"number_density",
@@ -93,11 +95,20 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const std
     std::vector<FieldOut> fields;
     for (auto name : names) fields.push_back({name, data.data() + fields.size() * nc});
     if (rings) rings->fields(fields);
-    for (int i = 0; i < nc; ++i) {
-        const auto& a = rows[i];
+    std::vector<double> dimers, n_dimer;
+    if (rings && rings->dimers) {
+        dimers = download(rings->dimers, active, stream);
+        n_dimer.resize(nc);
+        fields.push_back({"n_dimer", n_dimer.data()});
+        cudaMemsetAsync(rings->dimers, 0, active * sizeof(double), stream);
+    }
+    for (int index = 0; index < active; ++index) {
+        int i = rings ? rings->grid_cell(index) : index;
+        const auto& a = rows[index];
         const auto& z = a.sums;
         double scale = rings ? rings->density[i] : fn / (grid.cell_vol * std::max(1. / 64, double(volumes[i])));
         double density = scale / samples, rate = scale / (steps * dt);
+        if (!dimers.empty()) n_dimer[i] = dimers[index] * density;
         double total = z.mon + z.clusters;
         double bound = z.atoms - z.mon;
         double n = z.clusters ? bound / z.clusters : 0.;
@@ -131,6 +142,6 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const std
     }
     write_step(MPI_COMM_WORLD, prefix, step, step * dt, grid.n_global, grid.i0, grid.n_local,
                grid.glo, grid.dx, fields, velocity.data(), &stats);
-    cudaMemsetAsync(ws.samples, 0, nc * sizeof(Sample), stream);
+    cudaMemsetAsync(ws.samples, 0, active * sizeof(Sample), stream);
 }
 } // namespace dsmc::cluster

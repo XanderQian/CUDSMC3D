@@ -33,7 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <format>
+#include "core/format_compat.hpp"
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -1531,8 +1531,8 @@ public:
         auto all = gather_all();
         if (rank != 0) return;
 
-        const std::string h5file   = std::format("{}_{:06d}.h5",   prefix, step);
-        const std::string xdmffile = std::format("{}_{:06d}.xdmf", prefix, step);
+        const std::string h5file   = fmt::format("{}_{:06d}.h5",   prefix, step);
+        const std::string xdmffile = fmt::format("{}_{:06d}.xdmf", prefix, step);
         if (const auto parent = std::filesystem::path(h5file).parent_path();
             !parent.empty())
             std::filesystem::create_directories(parent);

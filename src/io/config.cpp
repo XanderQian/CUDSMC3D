@@ -402,8 +402,9 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             c.v0 = vec3(g["v0"], c.v0);
             c.ic = get<std::string>(g, "ic", c.ic);
             c.ic_u0 = get<Real>(g, "ic_u0", c.ic_u0);
-            if (c.ic != "uniform" && c.ic != "tgv" && !(c.axisymmetric && c.ic == "vacuum"))
-                throw std::runtime_error("gas.ic must be uniform, tgv or axisymmetric vacuum");
+            if (c.ic != "uniform" && c.ic != "tgv" &&
+                !(c.axisymmetric && (c.ic == "vacuum" || c.ic == "reservoir")))
+                throw std::runtime_error("gas.ic must be uniform, tgv, or axisymmetric vacuum/reservoir");
             if (c.ic == "tgv" && c.ic_u0 <= 0.0)
                 throw std::runtime_error("gas: ic tgv needs ic_u0 > 0");
         }
@@ -501,20 +502,47 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             if (!c.axisymmetric || c.bc_kind[0] == BCKind::Periodic)
                 return std::unexpected("nozzle requires axisymmetric nonperiodic x");
             auto& n = c.axis.nozzle;
-            n.start = c.lo[0];
+            n.start = get<double>(node, "x_start", c.lo[0]);
             n.end = node["x_end"].as<double>();
             n.radius = node["r_in"].as<double>();
             double exit = node["r_out"].as<double>();
             n.wall = wall_kind(node, "wall", "diffuse");
             n.T = get<double>(node, "T_wall", 300.);
-            if (!(n.end > n.start && n.end <= c.hi[0] && n.radius > 0 &&
-                  n.radius <= c.hi[1] && exit > 0 && exit <= c.hi[1] && n.T > 0))
+            if (!(n.start >= c.lo[0] && n.end > n.start && n.end <= c.hi[0] &&
+                  ((n.radius > 0 && exit > 0) || (n.radius == 0 && exit == 0)) &&
+                  n.radius <= c.hi[1] && exit <= c.hi[1] && n.T > 0))
                 return std::unexpected("invalid nozzle dimensions or T_wall");
             n.slope = (exit - n.radius) / (n.end - n.start);
-            c.axis.port[0].hi = std::min(n.radius, c.axis.port[0].hi);
+            if (n.start == c.lo[0]) c.axis.port[0].hi = std::min(n.radius, c.axis.port[0].hi);
             if (n.end == c.hi[0]) c.axis.port[1].hi = std::min(exit, c.axis.port[1].hi);
-            for (auto& p : c.axis.port)
-                if (p.lo >= p.hi) return std::unexpected("nozzle blocks inlet");
+            for (int f = 0; f < 2; ++f)
+                if (c.bc_kind[f] == BCKind::Inlet && c.axis.port[f].lo >= c.axis.port[f].hi)
+                    return std::unexpected("nozzle blocks inlet");
+        }
+
+        if (const auto node = root["reservoir"]) {
+            const auto& n = c.axis.nozzle;
+            if (!node.IsMap() || !c.axis.interior(c.lo[0]))
+                return std::unexpected("reservoir requires a nozzle with x_start > x_min");
+            const double h = node["h"].as<double>();
+            if (!(h > 0 && h >= n.radius && h <= c.hi[1] && c.n0 > 0))
+                return std::unexpected("reservoir requires n0 > 0, 0 < h <= y_max and r_in <= h");
+            // The axial and cylindrical ports share a single stagnation state.
+            if (root["boundaries"] && root["boundaries"]["x-"]) {
+                const auto face = root["boundaries"]["x-"];
+                const auto& b = c.bc[0];
+                if (c.bc_kind[0] != BCKind::Inlet || b.vel.norm2() ||
+                    (face["T"] && b.T != c.t0) || (face["n_in"] && b.n_in != c.n0) ||
+                    c.axis.port[0].lo || (face["inlet_r_max"] && c.axis.port[0].hi != h))
+                    return std::unexpected("reservoir sets x- to a stagnant inlet at "
+                                           "gas.n0, gas.t0 and radius h");
+            }
+            c.axis.port[0].stagnation = true;
+            c.axis.port[0].hi = h;
+            c.bc_kind[0] = BCKind::Inlet;
+            c.bc[0] = {.T = c.t0, .vel = {}, .n_in = c.n0};
+        } else if (c.ic == "reservoir") {
+            return std::unexpected("gas.ic: reservoir requires reservoir.h");
         }
 
         // ---- immersed analytic surfaces ----

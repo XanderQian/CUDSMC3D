@@ -161,7 +161,8 @@ struct DeviceOps {
     /// Caller swaps cur/alt afterwards.
     static void sort_by_cell(const Particle* cur, Particle* alt, Index n,
                              const Grid& g, DeviceScratch& sc,
-                             cudaStream_t s, bool rings = false, bool subcells = false);
+                             cudaStream_t s, bool rings = false, bool subcells = false,
+                             const Index* ring_ids = nullptr, Index ring_count = 0);
 
     /// NTC collision step on the SORTED array: one thread per cell walks
     /// its CSR range; scattering/internal exchange via Coll policies.
@@ -299,7 +300,8 @@ struct DeviceOps {
     /// pre-zeroed device arrays covering the whole global axes.
     static void axis_weights(const DeviceScratch& sc, const Grid& g,
                              float extra, double* wx, double* wy, double* wz,
-                             cudaStream_t s);
+                             cudaStream_t s,
+                             const Index* roots = nullptr, Index ring_count = 0);
 };
 
 } // namespace dsmc
