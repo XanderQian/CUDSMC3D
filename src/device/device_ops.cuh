@@ -25,6 +25,7 @@
 #include "pp/pp_types.hpp"
 #include "fc/forcing.hpp"
 #include "core/concepts.hpp"
+#include "cluster/device.cuh"
 
 namespace dsmc {
 
@@ -128,7 +129,8 @@ struct DeviceOps {
                      const SpeciesTable& gas, const SurfTable& surf,
                      Real fn, double* body_ft,
                      std::uint64_t seed,
-                     Index step, cudaStream_t s);
+                     Index step, cudaStream_t s,
+                     const cluster::Workspace* clusters = nullptr);
 
     /// Mark migrants crossing the local block along ONE axis (sequential
     /// per-axis passes let corner-crossers hop rank-by-rank without being

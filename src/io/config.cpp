@@ -86,6 +86,56 @@ SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
     return p;
 }
 
+void parse_cluster(const YAML::Node& node, cluster::Model& m) {
+    if (!node.IsMap()) throw std::runtime_error("cluster: expected a map");
+    m.on = get<bool>(node, "enabled", true);
+    if (!m.on) return;
+    m.tiered = get<bool>(node, "tiered", node["tier_weights"].IsDefined());
+    if (get<bool>(node, "uniform_weight", false)) m.tiered = false;
+    if (const auto w = node["tier_weights"]) {
+        if (!w.IsSequence() || w.size() != cluster::bins)
+            throw std::runtime_error("cluster.tier_weights requires 8 entries");
+        for (int b = 0; b < cluster::bins; ++b) {
+            m.tier_weights[b] = w[b].as<double>();
+            if (!(m.tier_weights[b] > 0 &&
+                  (b ? m.tier_weights[b] <= m.tier_weights[b-1] : m.tier_weights[b] == 1)))
+                throw std::runtime_error("cluster.tier_weights must start at 1, stay positive and never increase");
+        }
+    }
+    for (auto entry : node) {
+        const auto key = entry.first.as<std::string>();
+        if (key == "enabled" || key == "tier_weights" || key == "tiered" ||
+            key == "uniform_weight") continue;
+        bool found = false;
+        auto field = [&](const char* name, auto& value) {
+            if (key != name) return;
+            value = entry.second.as<std::remove_reference_t<decltype(value)>>();
+            if (!std::isfinite(static_cast<double>(value)))
+                throw std::runtime_error("cluster." + key + " must be finite");
+            found = true;
+        };
+#define PARAM(name) field(#name, m.name)
+        PARAM(m1); PARAM(d_ref); PARAM(T_ref); PARAM(omega); PARAM(r0);
+        PARAM(D2_K); PARAM(Einf_K); PARAM(nu0); PARAM(kr_a); PARAM(kr_b);
+        PARAM(Ecut_factor); PARAM(Zc); PARAM(diss_gamma); PARAM(Ps0);
+        PARAM(alpha_s); PARAM(Pcoal); PARAM(alpha_int); PARAM(ema_alpha);
+        PARAM(tier_hyst); PARAM(max_size); PARAM(nucleation); PARAM(sticking);
+        PARAM(heat_transfer); PARAM(dimer_dissoc); PARAM(evaporation);
+        PARAM(coalescence); PARAM(r_eq); PARAM(nu2);
+#undef PARAM
+        if (!found) throw std::runtime_error("unknown cluster option: " + key);
+    }
+    auto prob = [](double p) { return p >= 0 && p <= 1; };
+    if (!prob(m.alpha_int) || !prob(m.Ps0) || !prob(m.Pcoal) ||
+        !prob(m.ema_alpha) || m.ema_alpha == 0 || m.tier_hyst < 0 || m.tier_hyst >= 1)
+        throw std::runtime_error("cluster: invalid probability, smoothing or hysteresis");
+    if (m.m1 <= 0 || m.d_ref <= 0 || m.T_ref <= 0 || m.r0 <= 0 ||
+        m.D2_K <= 0 || m.Einf_K <= m.D2_K || m.nu0 <= 0 || m.kr_a <= 0 ||
+        m.Ecut_factor <= 0 || m.Zc < 1 || m.diss_gamma < 0 || m.alpha_s < 0 ||
+        m.omega < .5 || m.omega > 1 || m.max_size < 0 || m.r_eq <= 0 || m.nu2 <= 0)
+        throw std::runtime_error("cluster: invalid material or kinetic parameters");
+}
+
 /// One immersed analytic surface.  YAML:
 ///   - {type: sphere|circle, center: [x,y,z], radius: r, T, alpha}
 ///   - {type: ellipsoid, center, axes: [a,b,c], quaternion: [w,x,y,z], T, alpha}
@@ -351,6 +401,30 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
             names.push_back("N2");
             frac.push_back(1.0);
             gas.n = 1;
+        }
+        if (const auto node = root["cluster"]) {
+            auto& m = c.cluster;
+            parse_cluster(node, m);
+            if (m.on) {
+                if (gas.n != 1 || (root["gas"] && root["gas"]["species"] &&
+                    (gas.sp[0].zeta_rot || gas.sp[0].zeta_vib)))
+                    return std::unexpected("cluster requires one monatomic condensable gas");
+                // The Ar preset rounds m1. Use the cluster value consistently
+                // for inlet flux, Maxwellians, collisions and diagnostics.
+                if (root["gas"] && root["gas"]["species"]) {
+                    const auto seq = root["gas"]["species"];
+                    const auto sp = seq.IsSequence() ? seq[0] : seq;
+                    if (!node["m1"] && (sp["mass"] || names[0] != "Ar")) m.m1 = gas.sp[0].mass;
+                    if (!node["d_ref"]) m.d_ref = gas.sp[0].d_ref;
+                    if (!node["T_ref"]) m.T_ref = gas.sp[0].t_ref;
+                    if (!node["omega"]) m.omega = gas.sp[0].omega;
+                }
+                if (!(m.m1>0 && m.d_ref>0 && m.T_ref>0 && m.omega>=.5 && m.omega<=1))
+                    return std::unexpected("cluster: invalid gas parameters");
+                gas.sp[0] = preset::Ar;
+                gas.sp[0].mass = m.m1; gas.sp[0].d_ref = m.d_ref;
+                gas.sp[0].t_ref = m.T_ref; gas.sp[0].omega = m.omega;
+            }
         }
         // normalise fractions into a cdf + mixture means
         {
@@ -712,6 +786,13 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
                 return std::unexpected("balance.grow must be >=1");
             if (B.leaf_w < 0.0)
                 return std::unexpected("balance.leaf_w must be >=0");
+        }
+        if (c.cluster.on) {
+            if (c.pp.on || c.fc.on || c.amr.on)
+                return std::unexpected("cluster: point_particles, forcing and amr require separate mass-aware coupling");
+            if (!(c.t0>0 && c.n0>0 && c.dt>0 && c.ppc>0 && c.sample_every>0 &&
+                  c.output_every>0 && c.diag_every>0 && c.steps>0))
+                return std::unexpected("cluster: invalid initial or time-stepping parameters");
         }
     } catch (const std::exception& e) {
         return std::unexpected(std::string("config: ") + e.what());

@@ -69,7 +69,8 @@ std::string xdmf_text(const std::string& h5_basename,
                       const std::array<Index,3>& gd,
                       const Vec<Real,3>& origin, const Vec<Real,3>& dx,
                       Real time,
-                      const std::vector<FieldOut>& fields, bool has_vel) {
+                      const std::vector<FieldOut>& fields, bool has_vel,
+                      const GlobalDiagnostics* cluster) {
     // XDMF lists dims slowest-first: (nz, ny, nx)
     std::string cells = std::format("{} {} {}", gd[2], gd[1], gd[0]);
     std::string nodes = std::format("{} {} {}", gd[2]+1, gd[1]+1, gd[0]+1);
@@ -99,6 +100,11 @@ std::string xdmf_text(const std::string& h5_basename,
             "Dimensions=\"{} 3\">{}:velocity</DataItem>\n</Attribute>\n",
             cells, h5_basename);
     }
+    if (cluster) {
+        s += std::format("<Information Name=\"max_rpdim\" Value=\"{}\"/>\n"
+                         "<Information Name=\"n_rpdim_clip\" Value=\"{}\"/>\n",
+                         cluster->max_rpdim, cluster->n_rpdim_clip);
+    }
     s += "</Grid>\n</Domain>\n</Xdmf>\n";
     return s;
 }
@@ -119,7 +125,8 @@ void write_step(MPI_Comm comm,
                 const Vec<Real,3>& origin,
                 const Vec<Real,3>& spacing,
                 const std::vector<FieldOut>& scalar_fields,
-                const Real* velocity) {
+                const Real* velocity,
+                const GlobalDiagnostics* cluster) {
     const std::string h5   = std::format("{}_{:06d}.h5",   file_prefix, step);
     const std::string xdmf = std::format("{}_{:06d}.xdmf", file_prefix, step);
 
@@ -146,7 +153,16 @@ void write_step(MPI_Comm comm,
         at = H5Acreate2(file, "time", H5T_NATIVE_DOUBLE, a,
                         H5P_DEFAULT, H5P_DEFAULT);
         h5_check(H5Awrite(at, H5T_NATIVE_DOUBLE, &time), "attr time");
-        H5Aclose(at); H5Sclose(a);
+        H5Aclose(at);
+        if (cluster) {
+            at = H5Acreate2(file, "max_rpdim", H5T_NATIVE_DOUBLE, a, H5P_DEFAULT, H5P_DEFAULT);
+            h5_check(H5Awrite(at, H5T_NATIVE_DOUBLE, &cluster->max_rpdim), "attr max_rpdim");
+            H5Aclose(at);
+            at = H5Acreate2(file, "n_rpdim_clip", H5T_NATIVE_INT64, a, H5P_DEFAULT, H5P_DEFAULT);
+            h5_check(H5Awrite(at, H5T_NATIVE_INT64, &cluster->n_rpdim_clip), "attr n_rpdim_clip");
+            H5Aclose(at);
+        }
+        H5Sclose(a);
     }
 
     for (const auto& f : scalar_fields)
@@ -163,7 +179,7 @@ void write_step(MPI_Comm comm,
     if (rank == 0) {
         std::ofstream o(xdmf);
         o << xdmf_text(basename_of(h5), global_dims, origin, spacing,
-                       time, scalar_fields, velocity != nullptr);
+                       time, scalar_fields, velocity != nullptr, cluster);
     }
     MPI_Barrier(comm);
 }

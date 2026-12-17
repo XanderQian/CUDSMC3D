@@ -15,6 +15,7 @@
 
 #include "core/types.hpp"
 #include "particle/particle.hpp"
+#include "cluster/device.cuh"
 #include "parallel/mpi_env.hpp"
 #include "parallel/route_table.hpp"
 #include "parallel/exchange.hpp"
@@ -89,6 +90,42 @@ RouteTable forced_routes(Backend be) {
 }
 
 } // namespace
+
+TEST_CASE("HybridExchange keeps extended cluster records", "[mpi][cluster]") {
+    // Use different payloads on each side, including sub-float bits of v.
+    auto record = [](int rank, int side) {
+        cluster::Wire w{};
+        const int tag = 2*rank + side;
+        w.p.x[0] = .125f * tag;
+        w.state = {{1. + tag*1.e-12, 2., -3.}, (tag+1)*1.e-21, .25, 16+tag, 3};
+        return w;
+    };
+    Arena arena(4096);
+    auto send = arena.carve<cluster::Wire>(2);
+    auto recv = arena.carve<cluster::Wire>(2);
+    auto payload = [](cluster::Wire* w) { return reinterpret_cast<Particle*>(w); };
+    for (auto be : {Backend::MpiStaged, Backend::MpiCuda}) {
+        if (be == Backend::MpiCuda && !mpi_cuda_aware()) continue;
+        HybridExchange ex(g_cart, forced_routes(be), nullptr);
+        ex.attach_recv(payload(recv), payload(recv+1), 1, sizeof(cluster::Wire));
+        cluster::Wire data[2] = {record(g_rank, 0), record(g_rank, 1)};
+        CK(cudaMemcpy(send, data, sizeof(data), cudaMemcpyHostToDevice));
+        auto r = ex.exchange_axis(0, payload(send), 1, payload(send+1), 1);
+        ex.sync();
+        REQUIRE(r.n_lo == 1);
+        REQUIRE(r.n_hi == 1);
+        CK(cudaMemcpy(data, recv, sizeof(data), cudaMemcpyDeviceToHost));
+        for (int side=0; side<2; ++side) {
+            auto peer = record(ring_nb()[0][side], 1-side);
+            CHECK(data[side].p.x[0] == peer.p.x[0]);
+            CHECK(data[side].state.v[0] == peer.state.v[0]);
+            CHECK(data[side].state.csize == peer.state.csize);
+            CHECK(data[side].state.ceint == peer.state.ceint);
+            CHECK(data[side].state.ctier == peer.state.ctier);
+            CHECK(data[side].state.cwfac == peer.state.cwfac);
+        }
+    }
+}
 
 TEST_CASE("HybridExchange/MpiStaged swaps payloads along axis 0", "[mpi]") {
     cudaStream_t s; CK(cudaStreamCreate(&s));

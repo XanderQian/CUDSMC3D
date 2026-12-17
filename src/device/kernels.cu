@@ -22,6 +22,8 @@
 #include <cstdint>
 
 #include "core/types.hpp"
+#include "device/pcg.cuh"
+#include "cluster/random.cuh"
 #include "gas/species.hpp"
 #include "gas/collision.hpp"
 #include "mesh/structured_grid.hpp"
@@ -43,35 +45,6 @@ static void upload_surf_table(const SurfTable& surf, cudaStream_t s) {
 }
 
 namespace { // ----------------------------------------------------- helpers --
-
-/// PCG-XSH-RR 32-bit RNG.  Cheap, deterministic, seedable per use-site.
-struct Pcg {
-    std::uint64_t st, inc;
-    __device__ void seed(std::uint64_t s, std::uint64_t seq,
-                         std::uint64_t offset) {
-        // Strong mix of (s, seq, offset) through splitmix64 rounds.  The old
-        // scheme folded seq/offset together as (seq ^ offset): any two pairs
-        // with equal XOR produce the SAME stream, so e.g. emitted particle i
-        // cloned the velocity of init particle i^offset every step — a
-        // coherent, self-reinforcing density defect at the inlet.
-        std::uint64_t z = s + 0x9E3779B97F4A7C15ULL * (seq + 1)
-                          + 0xD1B54A32D192ED03ULL * (offset + 1);
-        z   = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z   = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        st  = z ^ (z >> 31);
-        inc = ((st ^ (st >> 32)) << 1u) | 1u;
-        next();
-    }
-    __device__ std::uint32_t next() {
-        const std::uint64_t old = st;
-        st = old * 6364136223846793005ULL + inc;
-        const std::uint32_t x =
-            static_cast<std::uint32_t>(((old >> 18u) ^ old) >> 27u);
-        const std::uint32_t r = static_cast<std::uint32_t>(old >> 59u);
-        return (x >> r) | (x << ((32u - r) & 31u));
-    }
-    __device__ float uniform() { return static_cast<float>(next()) * 0x1.0p-32f; }
-};
 
 /// Standard normal via Box–Muller.
 __device__ inline float gauss(Pcg& rng) {
@@ -269,7 +242,7 @@ __global__ void k_emit(Particle* p, Index tail, Index n_emit,
 
 // ------------------------------------------------------------ move kernel --
 
-__device__ void interact_face(Particle& q, std::size_t f, BCKind kind,
+__device__ bool interact_face(Particle& q, std::size_t f, BCKind kind,
                               const Grid& g, const BCParams& bc,
                               float sig_w, Pcg& rng) {
     const int ax  = static_cast<int>(face_axis(f));
@@ -296,6 +269,7 @@ __device__ void interact_face(Particle& q, std::size_t f, BCKind kind,
             }
             q.v[ax] = -sgn * half_flux_speed(rng, sig_w)
                       + static_cast<float>(bc.vel[f][ax]);
+            return true;
         } else {
             q.v[ax] = -q.v[ax];
         }
@@ -315,13 +289,15 @@ __device__ void interact_face(Particle& q, std::size_t f, BCKind kind,
     }
     default: break;                         // Internal: handled by migration
     }
+    return false;
 }
 
 /// Maxwellian half-flux response at an arbitrary surface normal, in the
 /// frame of the moving wall (`vwall` = surface velocity at the contact).
 /// diffuse (fraction alpha): resample from a wall-T Maxwellian biased into
 /// the +n hemisphere; specular (fraction 1-alpha): mirror reflection.
-__device__ void surface_response(Particle& q, const float n[3], float alpha,
+template<bool clusters>
+__device__ bool surface_response(Particle& q, const float n[3], float alpha,
                                  const float vwall[3], float sig_w,
                                  Pcg& rng) {
     if (rng.uniform() < alpha) {
@@ -329,7 +305,10 @@ __device__ void surface_response(Particle& q, const float n[3], float alpha,
         float t1[3], t2[3];
         const float ax = fabsf(n[0]), ay = fabsf(n[1]), az = fabsf(n[2]);
         float ref[3] = {0.f, 0.f, 1.f};
-        if (ax > ay && ax > az)      { ref[0] = 1.f; ref[2] = 0.f; }
+        if constexpr (clusters) {
+            // Keep the reference axis away from the normal at flat faces.
+            if (az > .9f) { ref[0] = 1.f; ref[2] = 0.f; }
+        } else if (ax > ay && ax > az)      { ref[0] = 1.f; ref[2] = 0.f; }
         else if (ay > az)            { ref[1] = 1.f; ref[2] = 0.f; }
         t1[0] = n[1]*ref[2]-n[2]*ref[1]; t1[1] = n[2]*ref[0]-n[0]*ref[2];
         t1[2] = n[0]*ref[1]-n[1]*ref[0];
@@ -342,6 +321,7 @@ __device__ void surface_response(Particle& q, const float n[3], float alpha,
         for (int d = 0; d < 3; ++d)
             q.v[d] = static_cast<VReal>(vwall[d] + vn*n[d] + g1*t1[d] +
                                         g2*t2[d]);
+        return true;
     } else {
         // specular: reflect the wall-frame relative velocity about n
         // (n outward from the body surface)
@@ -353,6 +333,7 @@ __device__ void surface_response(Particle& q, const float n[3], float alpha,
             q.v[d] = static_cast<VReal>(static_cast<float>(q.v[d]) -
                                         2.f*vn*n[d]);
     }
+    return false;
 }
 
 /// Gas->body momentum tally for two-way coupling: adds the impulse
@@ -377,17 +358,36 @@ __device__ void tally_impulse(double* body_ft, int b, float pm,
               lever[0]*dp[1] - lever[1]*dp[0]);
 }
 
+template<bool clusters>
 __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                        BCParams bc, std::array<BCKind,6> kinds,
                        SpeciesTable gas,
                        float fn, double* body_ft,
-                       std::uint64_t seed, Index step) {
+                       std::uint64_t seed, Index step,
+                       cluster::Arrays cl, double alpha_int) {
     const SurfTable& surf = g_surf;
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     Particle q = p[i];
     if (q.flag) return;
     Pcg rng; bool seeded = false;      // seed lazily: only walls need RNG
+
+    const int size = clusters ? cl.csize[i] : 1;
+    const float mass = static_cast<float>(gas.sp[q.species].mass) * size;
+    const float weight = clusters ? static_cast<float>(cl.cwfac[i]) * fn : fn;
+    // Update FP64 state only on contact. A free flight must never round
+    // the authoritative velocity through Particle::v.
+    auto accommodate = [&](bool diffuse, float T) {
+        if constexpr (clusters) {
+            for (int d = 0; d < 3; ++d) cl.v[i][d] = q.v[d];
+            if (diffuse && size > 1) {
+                double old = cl.ceint[i];
+                cl.ceint[i] = cluster::wall_internal(rng, size, old, T, alpha_int);
+                return (old - cl.ceint[i]) * weight;
+            }
+        }
+        return 0.;
+    };
 
     float x[3] = {static_cast<float>(q.x[0]), static_cast<float>(q.x[1]),
                   static_cast<float>(q.x[2])};
@@ -463,15 +463,14 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                         if (cf >= 0) T_s = surf::cond_face_T(bb, cf, cw);
                     }
                     const float sig_w = sqrtf(static_cast<float>(kBoltzmann)*
-                        T_s / static_cast<float>(
-                            gas.sp[q.species].mass));
-                    surface_response(q, nrm, surf.body[b].alpha, vwall,
-                                     sig_w, rng);
+                        T_s / mass);
+                    bool diffuse = surface_response<clusters>(
+                        q, nrm, surf.body[b].alpha, vwall, sig_w, rng);
+                    const double heat = accommodate(diffuse, T_s);
                     v[0]=static_cast<float>(q.v[0]);
                     v[1]=static_cast<float>(q.v[1]);
                     v[2]=static_cast<float>(q.v[2]);
-                    const float pm = static_cast<float>(
-                        gas.sp[q.species].mass) * fn;
+                    const float pm = mass * weight;
                     tally_impulse(body_ft, b, pm, v0, v, lever);
                     if (cf >= 0) {
                         // net energy into the solid, wall frame: specular
@@ -483,7 +482,7 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                              (v[0]-vwall[0])*(v[0]-vwall[0]) -
                              (v[1]-vwall[1])*(v[1]-vwall[1]) -
                              (v[2]-vwall[2])*(v[2]-vwall[2]));
-                        surf::cond_deposit(bb, cf, cw, dE);
+                        surf::cond_deposit(bb, cf, cw, dE + heat);
                     }
                 }
             }
@@ -608,9 +607,12 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
             q.v[0]=static_cast<VReal>(v[0]); q.v[1]=static_cast<VReal>(v[1]);
             q.v[2]=static_cast<VReal>(v[2]);
             const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
-                static_cast<float>(bc.T[f]) /
-                static_cast<float>(gas.sp[q.species].mass));
-            interact_face(q, f, kind, g, bc, sig_w, rng);
+                static_cast<float>(bc.T[f]) / mass);
+            bool diffuse = interact_face(q, f, kind, g, bc, sig_w, rng);
+            if constexpr (clusters) {
+                if (diffuse) accommodate(true, bc.T[f]);
+                else cl.v[i][ax] = -cl.v[i][ax];
+            }
             x[ax] = static_cast<float>(q.x[ax]);     // 2*plane - x applied
             v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
             v[2]=static_cast<float>(q.v[2]);
@@ -649,11 +651,13 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                 if (cf >= 0) T_s = surf::cond_face_T(bb, cf, cw);
             }
             const float sig_w = sqrtf(static_cast<float>(kBoltzmann) *
-                T_s / static_cast<float>(gas.sp[q.species].mass));
-            surface_response(q, nrm, body.alpha, vwall, sig_w, rng);
+                T_s / mass);
+            bool diffuse = surface_response<clusters>(
+                q, nrm, body.alpha, vwall, sig_w, rng);
+            const double heat = accommodate(diffuse, T_s);
             v[0]=static_cast<float>(q.v[0]); v[1]=static_cast<float>(q.v[1]);
             v[2]=static_cast<float>(q.v[2]);
-            const float pm = static_cast<float>(gas.sp[q.species].mass) * fn;
+            const float pm = mass * weight;
             tally_impulse(body_ft, h_body, pm, v0, v, lever);
             if (cf >= 0) {
                 const double dE = 0.5 * pm *
@@ -663,7 +667,7 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                      (v[0]-vwall[0])*(v[0]-vwall[0]) -
                      (v[1]-vwall[1])*(v[1]-vwall[1]) -
                      (v[2]-vwall[2])*(v[2]-vwall[2]));
-                surf::cond_deposit(bb, cf, cw, dE);
+                surf::cond_deposit(bb, cf, cw, dE + heat);
             }
             exclude = h_body;
             // nudge off the surface so the next segment cannot re-hit
@@ -1817,12 +1821,19 @@ void DeviceOps<Coll>::move(Particle* p, Index n, Real dt,
                            const std::array<BCKind,6>& kinds,
                            const SpeciesTable& gas, const SurfTable& surf,
                            Real fn, double* body_ft,
-                           std::uint64_t seed, Index step, cudaStream_t s) {
-    upload_surf_table(surf, s);
-    k_move<<<blocks(n), 256, 0, s>>>(p, n, static_cast<float>(dt), g, bc,
-                                   kinds, gas,
-                                   static_cast<float>(fn), body_ft,
-                                   seed, step);
+                           std::uint64_t seed, Index step, cudaStream_t s,
+                           const cluster::Workspace* clusters) {
+    if (!n) return;
+    if (!clusters || surf.n) upload_surf_table(surf, s);
+    if (!clusters)
+        k_move<false><<<blocks(n), 256, 0, s>>>(
+            p, n, dt, g, bc, kinds, gas, fn, body_ft, seed, step, {}, 0.);
+    else if (surf.n)
+        k_move<true><<<blocks(n, 128), 128, 0, s>>>(
+            p, n, dt, g, bc, kinds, gas, fn, body_ft, seed, step,
+            clusters->cur, clusters->model.alpha_int);
+    else
+        clusters->move_box(p, n, g, bc, kinds, dt, seed, step, s);
 }
 
 template <class Coll>
@@ -1830,6 +1841,7 @@ void DeviceOps<Coll>::mark_axis(Particle* p, Index n, const Grid& g,
                                 int axis, Index cap, DeviceScratch& sc,
                                 cudaStream_t s) {
     cudaMemsetAsync(sc.send_cnt + 2 * axis, 0, 2 * sizeof(Index), s);
+    if (!n) return;
     k_mark<<<blocks(n), 256, 0, s>>>(p, n, g, axis, cap, sc.send_idx,
                                    sc.send_cnt);
 }
@@ -1906,6 +1918,11 @@ void DeviceOps<Coll>::sort_by_cell(const Particle* cur, Particle* alt,
                                    Index n, const Grid& g,
                                    DeviceScratch& sc, cudaStream_t s) {
     const Index nc = sc.amr_n_leaves > 0 ? sc.amr_n_leaves : g.n_cells;
+    if (!n) {
+        cudaMemsetAsync(sc.cell_cnt, 0, nc*sizeof(Index), s);
+        cudaMemsetAsync(sc.cell_off, 0, (nc+1)*sizeof(Index), s);
+        return;
+    }
     k_cell_id<<<blocks(n), 256, 0, s>>>(
         cur, n, g, sc.amr_nodes, nc, sc.amr_is_2d, sc.cell_id);
     k_seq<<<blocks(n), 256, 0, s>>>(sc.perm, n);

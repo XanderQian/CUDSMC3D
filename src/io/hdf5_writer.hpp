@@ -23,6 +23,11 @@ struct FieldOut {
     const Real*   data;
 };
 
+struct GlobalDiagnostics {
+    double max_rpdim;
+    Count n_rpdim_clip;
+};
+
 /// Write one output step:
 ///   file_prefix_000123.h5   — datasets "number_density", "velocity", ...
 ///   file_prefix_000123.xdmf — XDMF descriptor (rank 0 only)
@@ -41,6 +46,7 @@ void write_step(MPI_Comm comm,
                 const Vec<Real,3>& origin,
                 const Vec<Real,3>& spacing,
                 const std::vector<FieldOut>& scalar_fields,
-                const Real* velocity);
+                const Real* velocity,
+                const GlobalDiagnostics* cluster = nullptr);
 
 } // namespace dsmc

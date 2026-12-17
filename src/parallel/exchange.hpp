@@ -48,7 +48,11 @@ public:
                    cudaStream_t stream, NodeNccl* nccl = nullptr)
         : cart_(cart), rt_(rt), s_(stream), nccl_(nccl) {}
 
-    void attach_recv(Particle* lo, Particle* hi, Index cap) {
+    // A cluster run sends one contiguous wire record per migrant. Keep
+    // counts in particles for all backends, even on a staged MPI route.
+    void attach_recv(Particle* lo, Particle* hi, Index cap,
+                     std::size_t record_bytes = sizeof(Particle)) {
+        record_bytes_ = record_bytes;
         rlo_ = lo; rhi_ = hi; cap_ = cap;
     }
 
@@ -80,7 +84,7 @@ public:
             (rl.backend == Backend::Nccl || rh.backend == Backend::Nccl);
         if (has_nccl) {
             ncclComm_t c = nccl_->comm();
-            const auto PB = sizeof(Particle);
+            const auto PB = record_bytes_;
             // same peer on both sides -> swap slots (see header comment)
             const bool same = rl.backend == Backend::Nccl &&
                               rh.backend == Backend::Nccl &&
@@ -135,7 +139,7 @@ private:
     void exchange_mpi_device(int axis, const Particle* slo, Index nlo,
                              const Particle* shi, Index nhi, AxisResult& r,
                              int d_lo, int s_hi, int d_hi, int s_lo) {
-        const auto PB = static_cast<int>(sizeof(Particle));
+        const auto PB = static_cast<int>(record_bytes_);
         MPI_Sendrecv(shi, nhi * PB, MPI_BYTE, d_hi, 30 + axis,
                      r.lo, r.n_lo * PB, MPI_BYTE, s_lo, 30 + axis,
                      cart_, MPI_STATUS_IGNORE);
@@ -149,24 +153,24 @@ private:
     void exchange_mpi_staged(int axis, const Particle* slo, Index nlo,
                              const Particle* shi, Index nhi, AxisResult& r,
                              int d_lo, int s_hi, int d_hi, int s_lo) {
-        stage_slo_.resize(nlo); stage_shi_.resize(nhi);
-        stage_rlo_.resize(r.n_lo); stage_rhi_.resize(r.n_hi);
-        if (nlo) cudaMemcpy(stage_slo_.data(), slo, nlo * sizeof(Particle),
+        stage_slo_.resize(nlo * record_bytes_); stage_shi_.resize(nhi * record_bytes_);
+        stage_rlo_.resize(r.n_lo * record_bytes_); stage_rhi_.resize(r.n_hi * record_bytes_);
+        if (nlo) cudaMemcpy(stage_slo_.data(), slo, nlo * record_bytes_,
                             cudaMemcpyDeviceToHost);
-        if (nhi) cudaMemcpy(stage_shi_.data(), shi, nhi * sizeof(Particle),
+        if (nhi) cudaMemcpy(stage_shi_.data(), shi, nhi * record_bytes_,
                             cudaMemcpyDeviceToHost);
-        MPI_Sendrecv(stage_shi_.data(), nhi * sizeof(Particle), MPI_BYTE,
+        MPI_Sendrecv(stage_shi_.data(), nhi * record_bytes_, MPI_BYTE,
                      d_hi, 30 + axis,
-                     stage_rlo_.data(), r.n_lo * sizeof(Particle), MPI_BYTE,
+                     stage_rlo_.data(), r.n_lo * record_bytes_, MPI_BYTE,
                      s_lo, 30 + axis, cart_, MPI_STATUS_IGNORE);
-        MPI_Sendrecv(stage_slo_.data(), nlo * sizeof(Particle), MPI_BYTE,
+        MPI_Sendrecv(stage_slo_.data(), nlo * record_bytes_, MPI_BYTE,
                      d_lo, 40 + axis,
-                     stage_rhi_.data(), r.n_hi * sizeof(Particle), MPI_BYTE,
+                     stage_rhi_.data(), r.n_hi * record_bytes_, MPI_BYTE,
                      s_hi, 40 + axis, cart_, MPI_STATUS_IGNORE);
         if (r.n_lo) cudaMemcpy(r.lo, stage_rlo_.data(),
-                               r.n_lo * sizeof(Particle), cudaMemcpyHostToDevice);
+                               r.n_lo * record_bytes_, cudaMemcpyHostToDevice);
         if (r.n_hi) cudaMemcpy(r.hi, stage_rhi_.data(),
-                               r.n_hi * sizeof(Particle), cudaMemcpyHostToDevice);
+                               r.n_hi * record_bytes_, cudaMemcpyHostToDevice);
     }
 
     MPI_Comm   cart_;
@@ -175,7 +179,8 @@ private:
     Particle*  rlo_ = nullptr;
     Particle*  rhi_ = nullptr;
     Index      cap_ = 0;
-    std::vector<Particle> stage_slo_, stage_shi_, stage_rlo_, stage_rhi_;
+    std::size_t record_bytes_ = sizeof(Particle);
+    std::vector<std::byte> stage_slo_, stage_shi_, stage_rlo_, stage_rhi_;
     NodeNccl*  nccl_ = nullptr;
 };
 static_assert(AxisExchanger<HybridExchange>);

@@ -402,3 +402,32 @@ forcing: {nmodes: 8, kmin: 1.0, kmax: 2.0, chi: 0.0, eps: 1.0e8,
         "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
         "stripes: -1}\n")).has_value());
 }
+
+TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]") {
+    const std::string domain = "domain: {hi: [1,1,1]}\n";
+    auto base = Config::load(write_tmp(domain + "cluster: {}\n"));
+    REQUIRE(base);
+    CHECK(base->cluster.on);
+    CHECK_FALSE(base->cluster.tiered);
+    CHECK(base->gas.sp[0].mass == 6.6335e-26);
+    CHECK(base->gas.mass_avg == base->cluster.m1);
+    CHECK(base->gas.zeta_rot_avg == 0.);
+    auto disabled = Config::load(write_tmp(domain + "cluster: {enabled: false}\n"));
+    REQUIRE(disabled);
+    CHECK_FALSE(disabled->cluster.on);
+    CHECK(disabled->gas.sp[0].mass == preset::N2.mass);
+    const std::string table = domain +
+        "cluster:\n  tier_weights: [1,.5,.25,.125,.125,.125,.125,.125]\n";
+    auto custom = Config::load(write_tmp(table + "  alpha_int: 0\n  Ps0: 0.4\n"));
+    REQUIRE(custom);
+    CHECK(custom->cluster.weight(2) == .25);
+    CHECK(custom->cluster.alpha_int == 0.);
+    CHECK(custom->cluster.Ps0 == .4);
+    auto flat = Config::load(write_tmp(table + "  uniform_weight: true\n"));
+    REQUIRE(flat);
+    CHECK(flat->cluster.weight(3) == 1.);
+    for (const char* line : {"tier_weights: [1,.1]", "tier_weights: [1,0,0,0,0,0,0,0]",
+                             "tier_weights: [1,.1,1,1,1,1,1,1]", "tier_hyst: 1",
+                             "alpha_int: 1.1", "Zc: 0", "nucelation: false"})
+        CHECK_FALSE(Config::load(write_tmp(domain + "cluster:\n  " + line + "\n")));
+}

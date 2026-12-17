@@ -9,6 +9,7 @@
 #include "core/types.hpp"
 #include "bc/boundary.hpp"
 #include "gas/species.hpp"
+#include "cluster/model.hpp"
 #include "surf/analytic_body.hpp"
 #include "surf/stl_mesh.hpp"
 #include "surf/cond_mesh.hpp"
@@ -37,6 +38,7 @@ struct Config {
     int cond_out_every = 0;
 
     // --- gas ----------------------------------------------------------
+    cluster::Model cluster{};              ///< opt-in pure condensable gas
     SpeciesTable gas{};                      ///< species table + fractions
     /// real molecules per sim particle; <= 0 -> derived as n0*V_cell/ppc
     Real  fn        = 0.0;
