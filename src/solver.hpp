@@ -289,7 +289,7 @@ public:
             }
 
             if (step_ % c.sample_every == 0) {
-                if (cluster_) cluster_->measure(sc_.cell_off, nc, true, s_, rings_ ? rings_->dimers : nullptr);
+                if (cluster_) sample_clusters();
                 else if (rings_) axis::sample(cur_, state_->cur, sc_.cell_off, nc, c.gas,
                                               rings_->buf.sum, true, s_);
                 else Ops::sample(cur_, sc_, nc, s_);
@@ -636,7 +636,8 @@ private:
             cell_bytes += static_cast<std::size_t>(bal_w_n_) * sizeof(double);
         if (rings_) cell_bytes += axis::Context::storage(cell_cap, g_.n_global[1], cfg_);
         if (cluster_)
-            cell_bytes += cluster::Workspace::per_cell() * cell_cap;
+            cell_bytes += cluster::Workspace::per_cell() * cell_cap +
+                          sizeof(double) * cluster::csd_size(cfg_.csd_stations);
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
         budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
 
@@ -662,7 +663,7 @@ private:
         const std::size_t cub_bytes =
             DeviceOps<Coll>::cub_temp_bytes(cap_, cell_cap, nullsc, s_);
 
-        if (state_) cell_bytes += cluster::Workspace::fixed(cap_, cell_cap);
+        if (state_) cell_bytes += cluster::Workspace::fixed(cap_, cell_cap, cfg_.cluster);
         if (rings_) cell_bytes += axis::Buffers::scan_storage(cap_);
         arena_ = std::make_unique<Arena>(
             per_slot * static_cast<std::size_t>(cap_) + cell_bytes
@@ -679,7 +680,8 @@ private:
         rlo_ = payload();
         rhi_ = payload();
         if (cluster_)
-            cluster_->allocate(*arena_, cfg_.cluster, cap_, cell_cap, s_);
+            cluster_->allocate(*arena_, cfg_.cluster, cap_, cell_cap, s_,
+                               cluster::csd_size(cfg_.csd_stations));
         else if (rings_) state_->allocate_transport(*arena_, cap_);
         if (rings_) rings_->allocate(*arena_, cap_, cell_cap, g_.n_global[1], cfg_);
         sc_.cell_id   = arena_->carve<Index>(cap_);
@@ -1372,14 +1374,21 @@ private:
         phase_ms_.fill(0.0);
     }
 
+    void sample_clusters() {
+        cluster_->measure(sc_.cell_off, active_cells(), true, s_, rings_ ? rings_->dimers : nullptr);
+        if (cluster_->csd)
+            cluster_->sample_csd(cfg_.csd_stations, cur_, n_, g_, cfg_.axisymmetric,
+                                 cfg_.radial_weight, s_);
+    }
+
     void write_output() {
         if (cluster_) {
             if (!nsamp_) {
-                cluster_->measure(sc_.cell_off, active_cells(), true, s_, rings_ ? rings_->dimers : nullptr);
+                sample_clusters();
                 ++nsamp_;
             }
-            cluster::output(*cluster_, sc_.flow_frac, g_, cfg_.output_prefix, step_,
-                            cfg_.dt, fn_, nsamp_, step_ - cluster_last_, s_, rings_.get());
+            cluster::output(*cluster_, sc_.flow_frac, g_, cfg_, step_, fn_,
+                            nsamp_, step_ - cluster_last_, s_, rings_.get());
             cluster_last_ = step_;
             nsamp_ = 0;
             return;

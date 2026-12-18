@@ -57,15 +57,60 @@ inline void diagnose(Workspace& ws, const int* off, int nc, double fn, double* h
     }
 }
 
-inline void output(Workspace& ws, const float* frac, const Grid& grid, const std::string& prefix,
-                   int step, double dt, double fn, int samples, int steps, cudaStream_t stream,
+// The Cartesian station axis passes through the transverse box centre.
+// Clip a disk to that rectangle by removing the four circular segments.
+inline double disk_area(const Grid& g, double r) {
+    const double a = (g.ghi[1] - g.glo[1]) / 2, b = (g.ghi[2] - g.glo[2]) / 2;
+    if (r >= std::hypot(a, b)) return 4 * a * b;
+    auto segment = [r](double h) {
+        return h >= r ? 0. : r * r * std::acos(h / r) - h * std::sqrt(r * r - h * h);
+    };
+    return pi * r * r - 2 * (segment(a) + segment(b));
+}
+
+inline double station_volume(const Config& cfg, const Grid& grid, const CsdStation& st,
+                             double lo, double hi) {
+    const double a = std::max(grid.glo[0], st.x - st.dx / 2);
+    const double b = std::min(grid.ghi[0], st.x + st.dx / 2);
+    if (!cfg.axisymmetric)
+        return (b - a) * std::max(0., disk_area(grid, hi) - disk_area(grid, lo));
+    hi = std::min(hi, grid.ghi[1]);
+    if (hi <= lo) return 0;
+    if (!cfg.axis.nozzle.active()) return (b - a) * axis::area(lo, hi);
+    return axis::sections(cfg.axis.nozzle, cfg.axis.reservoir_h(), a, b, lo, hi).total();
+}
+
+inline void collect_stations(Workspace& ws, const Config& cfg, const Grid& grid, double fn,
+                             int samples, cudaStream_t stream, GlobalDiagnostics& stats) {
+    const int count = csd_size(cfg.csd_stations);
+    auto hist = download(ws.csd, count, stream);
+    MPI_Allreduce(MPI_IN_PLACE, hist.data(), count, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    int pos = 0;
+    for (const auto& st : cfg.csd_stations) {
+        CsdOutput row{st.name, st.x, st.dx, samples};
+        for (int i = 0; i <= csd_bins; ++i) row.size_edges.push_back(csd_edge(i));
+        for (int j = 0; j <= st.r_bins; ++j) row.radial_edges.push_back(st.r_max * j / st.r_bins);
+        for (int j = 0; j < st.r_bins; ++j) {
+            const double v = station_volume(cfg, grid, st, row.radial_edges[j], row.radial_edges[j + 1]);
+            row.volume.push_back(v);
+            const double density = v > 0 ? fn / (samples * v) : 0.;
+            for (int k = 0; k < csd_bins; ++k) row.f.push_back(hist[pos++] * density);
+        }
+        stats.csd.push_back(std::move(row));
+    }
+}
+
+inline void output(Workspace& ws, const float* frac, const Grid& grid, const Config& cfg,
+                   int step, double fn, int samples, int steps, cudaStream_t stream,
                    const axis::Context* rings = nullptr) {
     const int nc = grid.n_cells;
+    const double dt = cfg.dt;
     const auto& m = ws.model;
     const int active = rings ? rings->cells : nc;
     auto rows = download(ws.samples, active, stream);
     auto volumes = rings ? std::vector<float>{} : download(frac, nc, stream);
     auto stats = global_stats(ws, stream);
+    if (ws.csd) collect_stations(ws, cfg, grid, fn, samples, stream, stats);
     constexpr const char* names[] = {"number_density",
                                      "temperature_tr",
                                      "temperature_rot",
@@ -90,7 +135,9 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const std
                                      "rstick",
                                      "revap",
                                      "rcoal",
-                                     "energy_density"};
+                                     "energy_density",
+                                     "rayleigh_m2",
+                                     "rayleigh_clu_m2"};
     std::vector<double> data(std::size(names) * nc), velocity(3 * nc);
     std::vector<FieldOut> fields;
     for (auto name : names) fields.push_back({name, data.data() + fields.size() * nc});
@@ -139,9 +186,12 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const std
         store(a.evap * rate);
         store(a.coal * rate);
         store(z.energy * density);
+        store((z.mon + a.clu_m2) * density);
+        store(a.clu_m2 * density);
     }
-    write_step(MPI_COMM_WORLD, prefix, step, step * dt, grid.n_global, grid.i0, grid.n_local,
+    write_step(MPI_COMM_WORLD, cfg.output_prefix, step, step * dt, grid.n_global, grid.i0, grid.n_local,
                grid.glo, grid.dx, fields, velocity.data(), &stats);
+    if (ws.csd) cudaMemsetAsync(ws.csd, 0, csd_size(cfg.csd_stations) * sizeof(double), stream);
     cudaMemsetAsync(ws.samples, 0, active * sizeof(Sample), stream);
 }
 } // namespace dsmc::cluster

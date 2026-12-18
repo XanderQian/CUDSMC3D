@@ -2,15 +2,22 @@
 // free flight is the identity on the collision state. Transport, real wall
 // flight and wire-format permutations are exercised separately.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <cuda_runtime.h>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <hdf5.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
 #include <random>
 #include <vector>
-#include "cluster/device.cuh"
+#include "cluster/output.hpp"
+#include "cluster/regularization.hpp"
 #include "device/device_ops.cuh"
 #include "gas/collision.hpp"
 
@@ -40,11 +47,11 @@ struct Boxes {
     int *off, *count;
     // Seed sizes replace the first entries in each box.
     Boxes(Model m, int nc, int np, double rho, double t, double timestep, unsigned key,
-          const std::vector<int>& sizes = {}, double tc = 0, int extra = 2)
+          const std::vector<int>& sizes = {}, double tc = 0, int extra = 2, int csd_values = 0)
         : cells(nc), ppc(np), cap(nc * np * extra), density(rho), dt(timestep), seed(key),
-          arena(Workspace::fixed(cap, nc) + (Workspace::per_slot() + 2 * sizeof(Particle)) * cap +
-                (Workspace::per_cell() + 2 * sizeof(int)) * nc + 8192) {
-        ws.allocate(arena, m, cap, nc, nullptr);
+          arena(Workspace::fixed(cap, nc, m) + (Workspace::per_slot() + 2 * sizeof(Particle)) * cap +
+                (Workspace::per_cell() + 2 * sizeof(int)) * nc + csd_values * sizeof(double) + 8192) {
+        ws.allocate(arena, m, cap, nc, nullptr, csd_values);
         p = arena.carve<Particle>(cap);
         alt = arena.carve<Particle>(cap);
         off = arena.carve<int>(nc + 1);
@@ -160,10 +167,134 @@ TEST_CASE("Cluster binding, bins, cutoff and kinetic rates", "[cluster]") {
     Rates r(m);
     CHECK(r.P_dim_raw(m, m.D2(), 1e25, cutoff_rate(m, 80)) > 0);
     CHECK(r.P_dim_raw(m, 2 * m.D2(), 1e25, cutoff_rate(m, 80)) == 0);
+
+    // For omega=1/2 the collision CDF has an elementary antiderivative.
+    m.nucleation_kernel = NucleationKernel::Cutoff;
+    m.omega = .5;
+    m.Ecut_factor = 1.25;
+    for (double b : {-2., -1.5, -.9493, 0.}) {
+        m.kr_b = b;
+        const double scale = cutoff_rate(m, 100);
+        const double u = m.Ecut_factor * m.D2_K / 100;
+        const double cdf = 1 - (1 + u) * std::exp(-u);
+        const double expected = 2 * m.kr(100) / m.mean11(100);
+        CHECK_THAT(scale * cdf / expected, WithinRel(1., 2e-15));
+        CHECK(Rates(m).P_dim_raw(m, m.D2(), 1., scale) == scale);
+        CHECK(Rates(m).P_dim_raw(m, m.Ecut_factor * m.D2(), 1., scale) == 0.);
+    }
+}
+
+TEST_CASE("Cluster regularized VHS normalization over 10 to 1000 K", "[cluster][cluster-smoke]") {
+    // Independent Simpson integration in z = u^8, z = E/(kT).
+    // This avoids both the log-energy rule and its panel expansion.
+    Model m;
+    m.nucleation_kernel = NucleationKernel::Regularized;
+    for (double factor : {.5, 1., 4.}) {
+        m.ereg_factor = factor;
+        Regularization table(m);
+        Rates rates(m);
+        double worst = 0;
+        for (int j = 0; j <= 100; ++j) {
+            const double t = 10 * std::pow(100., j / 100.);
+            const double scale = table.rate(m, t);
+            const double density = 1.25e26;
+            CHECK(rates.P_dim_raw(m, 0, density, scale) == density * scale);
+            constexpr int n = 4096;
+            const long double a = 2.5L - m.omega, du = 1.75L / n;
+            long double integral = 0;
+            for (int i = 1; i < n; ++i) {
+                const long double u = i * du, z = std::pow(u, 8);
+                const double p = rates.P_dim_raw(m, double(z * kBoltzmann * t), density, scale);
+                integral += (i % 2 ? 4 : 2) * p * 8 * std::pow(u, 8 * a - 1) * std::exp(-z);
+            }
+            const long double avg = integral * du / (3 * std::tgamma(a));
+            const double expected = 2 * m.kr(t) * density / m.mean11(t);
+            worst = std::max(worst, double(std::abs(avg / expected - 1)));
+        }
+        std::printf("regularized ereg_factor=%g worst relative VHS error=%.4g\n", factor, worst);
+        CHECK(worst < 3e-15);
+    }
+}
+
+TEST_CASE("Cluster GPU uses cell EMA for bounded probabilities", "[cluster][cluster-smoke]") {
+    // Two equal and opposite monomers have Er=3kT. With no third body
+    // the pair stays elastic, so every accepted encounter has the same Er.
+    using K = NucleationKernel;
+    Model m;
+    m.nucleation_kernel = GENERATE(K::Cutoff, K::Regularized);
+    m.ema_alpha = .5;
+    constexpr int nc = 100;
+    constexpr double density = 1.25e26;
+    Boxes b(m, nc, 2, density, 10, 80 / (density * m.mean11(10)), 27182);
+    auto temp = [](int i) { return 10. + 10. * i; };
+    for (double multiplier : {1.5, .5}) {
+        std::vector<Velocity> v(2 * nc);
+        for (int i = 0; i < nc; ++i) {
+            const double speed = std::sqrt(3 * kBoltzmann * temp(i) * multiplier / m.m1);
+            v[2 * i] = {speed, 0., 0.};
+            v[2 * i + 1] = {-speed, 0., 0.};
+        }
+        put(b.ws.cur.v, v);
+        ck(cudaMemset(b.ws.stats, 0, nc * sizeof(Counters)));
+        b.run(1);
+    }
+    const auto stats = read(b.ws.stats, nc);
+    const Regularization reg(m);
+    for (int i = 0; i < nc; ++i) {
+        const double t = temp(i), er = 1.5 * kBoltzmann * t;
+        const double scale = m.nucleation_kernel == K::Cutoff ? cutoff_rate(m, t) : reg.rate(m, t);
+        const double expected = Rates(m).P_dim_raw(m, er, density, scale);
+        CAPTURE(m.nucleation_kernel, t);
+        CHECK(stats[i].collisions > 0);
+        if (expected) CHECK_THAT(stats[i].peak, Catch::Matchers::WithinRel(expected, 1e-13));
+        else CHECK(stats[i].peak == 0);
+    }
+}
+
+TEST_CASE("Cluster Patel high-density throat rate and saturation", "[cluster][throat]") {
+    Model m;
+    constexpr double t = 112.5, density = 1.25e26;
+    m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
+                                   NucleationKernel::Regularized);
+    m.tiered = GENERATE(false, true);
+    // With the default 10x dimer boost, E_reg = 4 D2 keeps the raw
+    // probability below .2 even at zero energy in the throat.
+    if (m.tiered && m.nucleation_kernel == NucleationKernel::Regularized) m.ereg_factor = 4.;
+    CAPTURE(m.nucleation_kernel, m.tiered);
+    // Reset the same equilibrium population between short exposures, giving
+    // independent NTC draws without measuring depletion or reverse reactions.
+    constexpr int repeats = 64;
+    Boxes b(m, 1024, 1024, density, t, .25 / (density * m.mean11(t)), 57831);
+    const int n = b.size();
+    const auto particles = read(b.p, n);
+    const auto offsets = read(b.off, b.cells + 1);
+    for (int i = 0; i < repeats; ++i) {
+        put(b.p, particles);
+        put(b.off, offsets);
+        b.ws.init(b.p, 0, n, nullptr);
+        b.run(1);
+    }
+    const auto x = b.counters();
+    const double rate = (density / n) * x.nuc * m.weight(1) / (b.dt * repeats);
+    const double target = m.kr(t) * density * density * density;
+    std::printf("throat kernel=%d W2=%g nuc=%ld peak=%.8g clips=%ld rate=%.8g target=%.8g ratio=%.7f\n",
+                int(m.nucleation_kernel), m.weight(1), x.nuc, x.peak, x.clips, rate, target, rate / target);
+    if (m.nucleation_kernel == NucleationKernel::Tce) {
+        CHECK(x.clips > 0);
+        CHECK(x.peak > 1);
+    } else {
+        CHECK(x.clips == 0);
+        CHECK(x.peak < .2);
+        CHECK(std::abs(rate / target - 1) < .02);
+    }
 }
 
 TEST_CASE("Cluster 1A uniform isolated conservation", "[cluster][1a]") {
     Model m;
+    m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
+                                   NucleationKernel::Regularized);
+    CAPTURE(m.nucleation_kernel);
+    std::printf("kernel=%d\n", int(m.nucleation_kernel));
     m.Ps0 = .8;
     Boxes b(m, 32, 192, 5e24, 40, 1e-10, 12345, {2, 2, 2, 5, 5, 5, 10, 20}, 100);
     auto initial = b.moments();
@@ -198,6 +329,10 @@ TEST_CASE("Cluster 1A uniform isolated conservation", "[cluster][1a]") {
 
 TEST_CASE("Cluster 2B+ thermal and density scans", "[cluster][2b]") {
     Model m;
+    m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
+                                   NucleationKernel::Regularized);
+    CAPTURE(m.nucleation_kernel);
+    std::printf("kernel=%d\n", int(m.nucleation_kernel));
     m.sticking = m.coalescence = false;
     m.max_size = 2;
     double sweep[3]{};
@@ -369,6 +504,10 @@ TEST_CASE("Cluster 2C growth from pure monomers", "[cluster][2c]") {
 
 TEST_CASE("Cluster GPU mixed cell smoke", "[cluster][cluster-smoke]") {
     Model m;
+    m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
+                                   NucleationKernel::Regularized);
+    CAPTURE(m.nucleation_kernel);
+    std::printf("kernel=%d\n", int(m.nucleation_kernel));
     m.tiered = true;
     m.Ps0 = .6;
     Boxes b(m, 9, 256, 5e24, 40, 6e-10, 5113, {2, 2, 2, 5, 5, 20, 20, 20}, 130, 6);
@@ -560,4 +699,174 @@ TEST_CASE("Cluster thermostat preserves monomer momentum and cluster state",
     for (int j = 1; j < 4; ++j) CHECK(std::abs(final[j] - moments[j]) < 1e-9);
     double bulk = u.norm2() * moments[0];
     CHECK(std::abs((final[4] - bulk) / (moments[4] - bulk) - 2.25) < 1e-12);
+}
+
+TEST_CASE("Cluster fine size edges and radial histogram tiles", "[cluster][cluster-smoke]") {
+    std::vector<int> sizes(65536);
+    std::iota(sizes.begin(), sizes.end(), 1);
+    sizes.push_back(100000);
+    for (int n = 1; n <= 65536; ++n) {
+        int k = csd_bin(n);
+        if (k < 0 || k >= csd_bins || n < csd_edge(k) || n >= csd_edge(k + 1))
+            FAIL("inconsistent edges for size " << n);
+    }
+    std::vector<CsdStation> stations{{"fine", .5, 1., 1., 20}};
+    Model m;
+    Boxes b(m, 1, int(sizes.size()), 1e20, 80., 1e-10, 181, sizes, 0., 2, csd_size(stations));
+    Grid g{};
+    g.hi = g.ghi = {1., 1., 1.};
+    g.n_global = {1, 20, 1};
+    g.inv_dx = {1., 20., 1.};
+    auto p = read(b.p, b.ppc);
+    for (auto& q : p) q.x = {.5f, .99f, 0.f};
+    put(b.p, p);
+    b.ws.sample_csd(stations, b.p, b.ppc, g, true, false, nullptr);
+    std::vector<double> expected(csd_size(stations));
+    for (int k = 0; k < csd_bins - 1; ++k)
+        expected[19 * csd_bins + k] = csd_edge(k + 1) - csd_edge(k);
+    expected.back() = 2;
+    const auto actual = read(b.ws.csd, csd_size(stations));
+    for (int k = 0; k < int(expected.size()); ++k)
+        if (actual[k] != expected[k]) FAIL("CSD bin " << k << " contains " << actual[k]
+                                         << " instead of " << expected[k]);
+    b.ws.measure(b.off, 1, true, nullptr);
+    double m2 = 0;
+    for (int n : sizes)
+        if (n > 1) m2 += double(n) * n;
+    CHECK(read(b.ws.samples, 1).front().clu_m2 == m2);
+}
+
+TEST_CASE("Cluster HDF5 Rayleigh moments and CSD across ranks", "[cluster][cluster-optics][cluster-smoke]") {
+    // Run the same fixture under mpirun. Each rank owns a different number
+    // of copies of the mixture. The second station spans only half of rank 0.
+    int init, rank, ranks;
+    MPI_Initialized(&init);
+    if (!init) {
+        MPI_Init(nullptr, nullptr);
+        std::atexit([] { MPI_Finalize(); });
+    }
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    int id = int(getpid());
+    MPI_Bcast(&id, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    const bool axial = GENERATE(false, true);
+    CAPTURE(axial, rank, ranks);
+    Config cfg;
+    cfg.axisymmetric = cfg.radial_weight = axial;
+    cfg.cluster.on = cfg.cluster.tiered = true;
+    for (int k = 1; k < bins; ++k)
+        cfg.cluster.tier_weights[k] = k == 1 ? .5 : k == 2 ? .25 : .125;
+    cfg.csd_stations = {{"full", .5 * ranks, double(ranks), 2., 2}, {"half", .25, .5, 2., 2}};
+    cfg.output_prefix = (std::filesystem::temp_directory_path() /
+                         ("dsmc-optics-" + std::to_string(id) + (axial ? "-xr" : "-xyz"))).string();
+    Grid g{};
+    g.n_cells = 2;
+    g.n_local = {1, 2, 1};
+    g.n_global = {ranks, 2, 1};
+    g.i0[0] = rank;
+    g.glo = axial ? Velocity{0, 0, 0} : Velocity{0, -2, -2};
+    g.ghi = {double(ranks), 2., axial ? 1. : 2.};
+    g.lo = g.glo;
+    g.hi = g.ghi;
+    g.lo[0] = rank;
+    g.hi[0] = rank + 1;
+    g.dx = axial ? Velocity{1, 1, 1} : Velocity{1, 2, 4};
+    for (int d = 0; d < 3; ++d) g.inv_dx[d] = 1 / g.dx[d];
+    g.cell_vol = g.dx[1] * g.dx[2];
+
+    std::vector<int> mixture;
+    for (int i = 0; i <= rank; ++i) mixture.insert(mixture.end(), {1, 2, 10, 100});
+    const int count = csd_size(cfg.csd_stations);
+    Boxes b(cfg.cluster, 2, int(mixture.size()), 1e24, 80, 1e-10, 7, mixture, 80, 2, count);
+    constexpr double fn = 8;
+    axis::Context rings;
+    Arena aux(axis::Context::storage(2, 2, cfg) + axis::Buffers::scan_storage(b.cap) + 4096);
+    auto frac = aux.carve<float>(2);
+    put(frac, std::vector{1.f, 1.f});
+    if (axial) {
+        rings.allocate(aux, b.cap, 2, 2, cfg);
+        rings.setup(cfg, g, fn, nullptr);
+    }
+    auto particles = read(b.p, b.size());
+    for (float x : {.25f, .75f}) {
+        for (int i = 0; i < b.ppc * 2; ++i) {
+            int j = i / b.ppc;
+            particles[i].x = axial ? Vec<float, 3>{rank + x, j + .5f, 0}
+                                   : Vec<float, 3>{rank + x, j ? .125f : -.125f, j + .5f};
+        }
+        put(b.p, particles);
+        b.ws.measure(b.off, 2, true, nullptr);
+        b.ws.sample_csd(cfg.csd_stations, b.p, b.ppc * 2, g, axial, axial, nullptr);
+    }
+    cluster::output(b.ws, frac, g, cfg, 2, fn, 2, 2, nullptr, axial ? &rings : nullptr);
+    CHECK(read(b.ws.csd, count) == std::vector<double>(count));
+    for (const auto& sample : read(b.ws.samples, 2)) CHECK(sample.clu_m2 == 0.);
+    if (rank) return;
+
+    const auto base = cfg.output_prefix + "_000002";
+    const hid_t h = H5Fopen((base + ".h5").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    REQUIRE(h >= 0);
+    auto field = [&](const char* path) {
+        const hid_t ds = H5Dopen2(h, path, H5P_DEFAULT);
+        REQUIRE(ds >= 0);
+        const hid_t space = H5Dget_space(ds);
+        std::vector<double> values(H5Sget_simple_extent_npoints(space));
+        REQUIRE(H5Dread(ds, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
+        H5Sclose(space);
+        H5Dclose(ds);
+        return values;
+    };
+    const auto total = field("rayleigh_m2"), cluster_only = field("rayleigh_clu_m2");
+    const auto clu = field("n_clu"), mean = field("N_ave");
+    const auto full = field("/csd/full/f"), half = field("/csd/half/f");
+    const auto edges = field("/csd/full/size_edges");
+    CHECK(field("/csd/full/radial_edges") == std::vector<double>{0, 1, 2});
+    REQUIRE(edges.size() == csd_bins + 1);
+    CHECK(edges[45] == 99);
+    CHECK(edges[120] == 65536);
+    CHECK(std::isinf(edges.back()));
+    REQUIRE(full.size() == 2 * csd_bins);
+    REQUIRE(half.size() == full.size());
+    int samples = 0;
+    const auto attr = H5Aopen_by_name(h, "/csd/full", "sample_count", H5P_DEFAULT, H5P_DEFAULT);
+    REQUIRE(H5Aread(attr, H5T_NATIVE_INT, &samples) >= 0);
+    CHECK(samples == 2);
+    H5Aclose(attr);
+    H5Fclose(h);
+    std::ifstream xml(base + ".xdmf");
+    const std::string text{std::istreambuf_iterator<char>(xml), {}};
+    CHECK(text.find(".h5:rayleigh_m2<") != std::string::npos);
+    CHECK(text.find(".h5:rayleigh_clu_m2<") != std::string::npos);
+    std::filesystem::remove(base + ".h5");
+    std::filesystem::remove(base + ".xdmf");
+
+    // One mixture has 7/8 clusters, 16 bound atoms and M2_clu = 1277.
+    constexpr double dp = 1277 * .875 / (16 * 16);
+    double worst = 0;
+    auto compare = [&](double got, double expected) {
+        if (!expected) CHECK(got == 0);
+        else {
+            REQUIRE(std::isfinite(got));
+            worst = std::max(worst, std::abs(got / expected - 1));
+        }
+    };
+    for (int j = 0; j < 2; ++j) {
+        const double weight = axial ? (j + .5) / 2 : 1.;
+        const double area = cluster::pi * (2 * j + 1);
+        for (int i = 0; i < ranks; ++i) {
+            const int c = j * ranks + i;
+            const double density = fn * weight * (i + 1) / (axial ? area : 8.);
+            compare(total.at(c), 1278 * density);
+            compare(cluster_only.at(c), 1277 * density);
+            compare(cluster_only[c] / (clu.at(c) * mean.at(c) * mean[c]), dp);
+        }
+        for (int k = 0; k < csd_bins; ++k) {
+            const double w = k == 0 ? 1 : k == 1 ? .5 : k == 9 ? .25 : k == 45 ? .125 : 0;
+            const double density = fn * weight * w / area;
+            compare(full[j * csd_bins + k], density * (ranks + 1) / 2);
+            compare(half[j * csd_bins + k], density);
+        }
+    }
+    std::printf("optics axial=%d ranks=%d Dp=%.10g max relative error=%.4g\n", axial, ranks, dp, worst);
+    CHECK(worst < 2e-15);
 }

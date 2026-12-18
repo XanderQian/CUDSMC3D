@@ -11,6 +11,7 @@
 #include "axisymmetric/geometry.hpp"
 #include "gas/species.hpp"
 #include "cluster/model.hpp"
+#include "cluster/csd.hpp"
 #include "surf/analytic_body.hpp"
 #include "surf/stl_mesh.hpp"
 #include "surf/cond_mesh.hpp"
@@ -43,6 +44,7 @@ struct Config {
 
     // --- gas ----------------------------------------------------------
     cluster::Model cluster{};              ///< opt-in pure condensable gas
+    std::vector<cluster::CsdStation> csd_stations;
     SpeciesTable gas{};                      ///< species table + fractions
     /// real molecules per sim particle; <= 0 -> derived as n0*V_cell/ppc
     Real  fn        = 0.0;

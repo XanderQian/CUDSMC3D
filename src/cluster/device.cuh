@@ -2,6 +2,7 @@
 // The authoritative FP64 velocity must survive every gather and exchange.
 #pragma once
 #include "cluster/model.hpp"
+#include "cluster/csd.hpp"
 #include "bc/boundary.hpp"
 #include "particle/particle.hpp"
 #include "core/arena.hpp"
@@ -44,11 +45,12 @@ struct Moments {
 };
 struct Sample {
     Moments sums;
-    double nuc, stick, evap, coal, collisions;
+    double nuc, stick, evap, coal, collisions, clu_m2;
 };
 struct Cell;
 struct Product;
 struct Table;
+struct Regularization;
 struct Control;
 
 // The current CSR range supplies the bin lists for a whole step. Products
@@ -62,9 +64,11 @@ struct Workspace {
     Cell* work = nullptr;
     Product* product = nullptr;
     Table* table = nullptr;
+    Regularization* reg = nullptr;
     Control* control = nullptr;
     Counters* stats = nullptr;
     Sample* samples = nullptr;
+    double* csd = nullptr;
     Moments* moments = nullptr;
     Model model{};
     Rates rates{};
@@ -73,9 +77,9 @@ struct Workspace {
 
     static std::size_t per_slot();
     static std::size_t per_cell();
-    static std::size_t fixed(int cap, int nc);
+    static std::size_t fixed(int cap, int nc, const Model& m = {});
     void allocate_transport(Arena&, int cap);
-    void allocate(Arena&, const Model&, int cap, int nc, cudaStream_t);
+    void allocate(Arena&, const Model&, int cap, int nc, cudaStream_t, int csd_values = 0);
     void reset(int nc, cudaStream_t);
     void init(const Particle*, int start, int n, cudaStream_t);
     void move_box(Particle*, int, const Grid&, const BCParams&, const std::array<BCKind, 6>&,
@@ -91,6 +95,8 @@ struct Workspace {
               const double* cell_density = nullptr);
     int size(const int* off, int nc, cudaStream_t) const;
     void measure(const int* off, int nc, bool sample, cudaStream_t, double* dimers = nullptr);
+    void sample_csd(const std::vector<CsdStation>&, const Particle*, int n, const Grid&,
+                    bool axial, bool weighted, cudaStream_t) const;
     void bath_state(int n, double* acc, cudaStream_t) const;
     void bath_scale(Particle*, int n, Velocity u, double factor, cudaStream_t) const;
     void accelerate(Particle*, int n, Velocity dv, cudaStream_t);

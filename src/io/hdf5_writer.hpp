@@ -23,9 +23,17 @@ struct FieldOut {
     const Real*   data;
 };
 
+struct CsdOutput {
+    std::string name;
+    double x, dx;
+    int samples;
+    std::vector<double> size_edges, radial_edges, volume, f;
+};
+
 struct GlobalDiagnostics {
     double max_rpdim;
     Count n_rpdim_clip;
+    std::vector<CsdOutput> csd;
 };
 
 /// Write one output step:

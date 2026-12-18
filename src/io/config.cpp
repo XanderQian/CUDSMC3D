@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include "io/config.hpp"
 
@@ -87,7 +88,35 @@ SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
     return p;
 }
 
-void parse_cluster(const YAML::Node& node, cluster::Model& m) {
+void parse_stations(const YAML::Node& list, Config& cfg) {
+    if (!list.IsSequence()) throw std::runtime_error("cluster.csd_stations expects a sequence");
+    std::set<std::string> names;
+    int remaining = std::numeric_limits<int>::max() / cluster::csd_bins;
+    for (const auto& row : list) {
+        if (!row.IsMap()) throw std::runtime_error("cluster.csd_stations expects maps");
+        for (const auto& entry : row) {
+            auto k = entry.first.as<std::string>();
+            if (k != "name" && k != "x" && k != "dx" && k != "r_max" && k != "r_bins")
+                throw std::runtime_error("unknown CSD station option: " + k);
+        }
+        cluster::CsdStation st{row["name"].as<std::string>(), row["x"].as<double>(),
+                               row["dx"].as<double>(), row["r_max"].as<double>(),
+                               get<int>(row, "r_bins", 1)};
+        if (st.name.empty() || st.name == "." || st.name == ".." ||
+            st.name.find('/') != std::string::npos || st.name.find('\0') != std::string::npos ||
+            !names.insert(st.name).second)
+            throw std::runtime_error("CSD station needs a unique HDF5 group name");
+        if (!std::isfinite(st.x) || !std::isfinite(st.dx) || !std::isfinite(st.r_max) ||
+            st.dx <= 0 || st.r_max <= 0 || st.r_bins <= 0 || st.r_bins > remaining ||
+            st.x + st.dx / 2 <= cfg.lo[0] || st.x - st.dx / 2 >= cfg.hi[0])
+            throw std::runtime_error("invalid CSD station extent or bin count: " + st.name);
+        remaining -= st.r_bins;
+        cfg.csd_stations.push_back(st);
+    }
+}
+
+void parse_cluster(const YAML::Node& node, Config& cfg) {
+    auto& m = cfg.cluster;
     if (!node.IsMap()) throw std::runtime_error("cluster: expected a map");
     m.on = get<bool>(node, "enabled", true);
     if (!m.on) return;
@@ -107,6 +136,19 @@ void parse_cluster(const YAML::Node& node, cluster::Model& m) {
         const auto key = entry.first.as<std::string>();
         if (key == "enabled" || key == "tier_weights" || key == "tiered" ||
             key == "uniform_weight") continue;
+        if (key == "csd_stations") {
+            parse_stations(entry.second, cfg);
+            continue;
+        }
+        if (key == "nucleation_kernel") {
+            using K = cluster::NucleationKernel;
+            const auto value = entry.second.as<std::string>();
+            if (value == "tce") m.nucleation_kernel = K::Tce;
+            else if (value == "cutoff") m.nucleation_kernel = K::Cutoff;
+            else if (value == "regularized") m.nucleation_kernel = K::Regularized;
+            else throw std::runtime_error("cluster.nucleation_kernel expects tce, cutoff or regularized");
+            continue;
+        }
         bool found = false;
         auto field = [&](const char* name, auto& value) {
             if (key != name) return;
@@ -118,7 +160,7 @@ void parse_cluster(const YAML::Node& node, cluster::Model& m) {
 #define PARAM(name) field(#name, m.name)
         PARAM(m1); PARAM(d_ref); PARAM(T_ref); PARAM(omega); PARAM(r0);
         PARAM(D2_K); PARAM(Einf_K); PARAM(nu0); PARAM(kr_a); PARAM(kr_b);
-        PARAM(Ecut_factor); PARAM(Zc); PARAM(diss_gamma); PARAM(Ps0);
+        PARAM(Ecut_factor); PARAM(ereg_factor); PARAM(Zc); PARAM(diss_gamma); PARAM(Ps0);
         PARAM(alpha_s); PARAM(Pcoal); PARAM(alpha_int); PARAM(ema_alpha);
         PARAM(tier_hyst); PARAM(max_size); PARAM(nucleation); PARAM(sticking);
         PARAM(heat_transfer); PARAM(dimer_dissoc); PARAM(evaporation);
@@ -132,7 +174,9 @@ void parse_cluster(const YAML::Node& node, cluster::Model& m) {
         throw std::runtime_error("cluster: invalid probability, smoothing or hysteresis");
     if (m.m1 <= 0 || m.d_ref <= 0 || m.T_ref <= 0 || m.r0 <= 0 ||
         m.D2_K <= 0 || m.Einf_K <= m.D2_K || m.nu0 <= 0 || m.kr_a <= 0 ||
-        m.Ecut_factor <= 0 || m.Zc < 1 || m.diss_gamma < 0 || m.alpha_s < 0 ||
+        m.Ecut_factor * m.D2() <= 0 || m.ereg_factor * m.D2() <= 0 ||
+        !std::isfinite(m.Ecut_factor * m.D2_K) || !std::isfinite(m.ereg_factor * m.D2_K) ||
+        m.Zc < 1 || m.diss_gamma < 0 || m.alpha_s < 0 ||
         m.omega < .5 || m.omega > 1 || m.max_size < 0 || m.r_eq <= 0 || m.nu2 <= 0)
         throw std::runtime_error("cluster: invalid material or kinetic parameters");
 }
@@ -416,7 +460,7 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
         }
         if (const auto node = root["cluster"]) {
             auto& m = c.cluster;
-            parse_cluster(node, m);
+            parse_cluster(node, c);
             if (m.on) {
                 if (gas.n != 1 || (root["gas"] && root["gas"]["species"] &&
                     (gas.sp[0].zeta_rot || gas.sp[0].zeta_vib)))

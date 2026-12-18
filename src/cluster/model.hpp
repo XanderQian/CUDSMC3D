@@ -32,14 +32,18 @@ DSMC_HD inline double surface(int n) {
     return fmin(double(n), 4 * cbrt(double(n) * n));
 }
 
+enum class NucleationKernel : unsigned char { Tce, Cutoff, Regularized };
+
 struct Model {
     bool on = false, tiered = false;
     bool nucleation = true, sticking = true, heat_transfer = true, dimer_dissoc = true;
     bool evaporation = true, coalescence = true;
+    NucleationKernel nucleation_kernel = NucleationKernel::Tce;
     int max_size = 0;
     double m1 = 6.6335e-26, d_ref = 4.17e-10, T_ref = 273., omega = .81, r0 = 2.24e-10;
     double D2_K = 121., Einf_K = 930., nu0 = 1.8e12, kr_a = 1.1240e-42, kr_b = -.9493;
-    double Ecut_factor = 2., Zc = 10., diss_gamma = .5, Ps0 = 1., alpha_s = 0., Pcoal = 1.;
+    double Ecut_factor = 2., ereg_factor = 1.;
+    double Zc = 10., diss_gamma = .5, Ps0 = 1., alpha_s = 0., Pcoal = 1.;
     double alpha_int = 1., tier_hyst = .25, ema_alpha = .05;
     double tier_weights[bins] = {1., .1, .1, .01, .01, .001, .001, .001};
     // Bound oscillator parameters from SPARTA's Level 2B+ reference.
@@ -95,26 +99,40 @@ struct Model {
 };
 
 // Temperature-independent VHS and total collision energy (TCE) factors.
-// For b <= -3/2 the TCE integral diverges. Only that branch uses E_cut,
-// normalized by the collision-weighted fraction below the cutoff.
+// For b <= -3/2 the unshifted integral diverges. The legacy kernel
+// automatically switches to a normalized low-energy cutoff there.
 struct Rates {
     double vhs, psi;
     Rates() = default;
     explicit Rates(const Model& m) {
         const double g = std::tgamma(2.5 - m.omega);
         vhs = pi * m.d_ref * m.d_ref * pow(4 * kBoltzmann * m.T_ref / m.m1, m.omega - .5) / g;
-        psi = m.kr_b > -1.5 ? 2 * m.kr_a * g /
-                                  (m.mean11(1.) * pow(kBoltzmann, m.kr_b + m.omega - 1) *
-                                   std::tgamma(m.kr_b + 1.5))
-                            : 0.;
+        psi = 0.;
+        if (m.nucleation_kernel == NucleationKernel::Tce && m.kr_b > -1.5)
+            psi = 2 * m.kr_a * g / (m.mean11(1.) * pow(kBoltzmann, m.kr_b + m.omega - 1) *
+                                    std::tgamma(m.kr_b + 1.5));
     }
     DSMC_HD double rate11(const Model& m, double cr2) const {
         return cr2 > 0 ? vhs * pow(cr2, 1 - m.omega) : 0.;
     }
-    DSMC_HD double P_dim_raw(const Model& m, double er, double density, double cutoff_rate) const {
-        if (!m.nucleation || er <= 0 || m.max_size == 1) return 0;
-        if (m.kr_b > -1.5) return density * psi * pow(er, m.kr_b + m.omega - 1);
-        return er < m.Ecut_factor * m.D2() ? density * cutoff_rate : 0.;
+    template<NucleationKernel kernel>
+    DSMC_HD double probability(const Model& m, double er, double density, double scale) const {
+        if (!m.nucleation || m.max_size == 1) return 0;
+        if constexpr (kernel == NucleationKernel::Tce) {
+            if (er <= 0) return 0;
+            if (m.kr_b > -1.5) return density * psi * pow(er, m.kr_b + m.omega - 1);
+        }
+        if constexpr (kernel == NucleationKernel::Regularized)
+            return density * scale * pow(1 + er / (m.ereg_factor * m.D2()), m.kr_b + m.omega - 1);
+        return er < m.Ecut_factor * m.D2() ? density * scale : 0.;
+    }
+    DSMC_HD double P_dim_raw(const Model& m, double er, double density, double scale) const {
+        using K = NucleationKernel;
+        switch (m.nucleation_kernel) {
+        case K::Regularized: return probability<K::Regularized>(m, er, density, scale);
+        case K::Cutoff: return probability<K::Cutoff>(m, er, density, scale);
+        default: return probability<K::Tce>(m, er, density, scale);
+        }
     }
 };
 
@@ -137,8 +155,8 @@ inline double diss_scale(const Model& m, double t) {
     return m.kr(t) / (m.mean21(t) * volume * (integral * du / 3));
 }
 
-inline double cutoff_rate(const Model& m, double t) {
-    if (m.kr_b > -1.5) return 0.;
+// Positive series for the regularized lower incomplete gamma P(a,x).
+DSMC_HD inline double cutoff_rate(const Model& m, double t) {
     const double a = 2.5 - m.omega, x = m.Ecut_factor * m.D2_K / t;
     double fraction = 1;
     if (x < 50) {
@@ -147,7 +165,7 @@ inline double cutoff_rate(const Model& m, double t) {
             term *= x / (a + i);
             sum += term;
         }
-        fraction = sum * exp(a * log(x) - x - std::lgamma(a + 1));
+        fraction = sum * exp(a * log(x) - x - lgamma(a + 1));
     }
     return 2 * m.kr(t) / (m.mean11(t) * fraction);
 }

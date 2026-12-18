@@ -65,6 +65,41 @@ void write_vector(hid_t file, hid_t dxpl, const char* name,
     H5Dclose(dset); H5Sclose(mspace); H5Sclose(fspace);
 }
 
+// The histogram has already been summed across ranks. All ranks participate
+// in metadata and collective writes, with only rank zero selecting data.
+void write_csd(hid_t file, hid_t dxpl, const std::vector<CsdOutput>& stations, int rank) {
+    H5Guard root{H5Gcreate2(file, "csd", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)};
+    if (root.id < 0) throw std::runtime_error("HDF5: create /csd");
+    for (const auto& st : stations) {
+        H5Guard group{H5Gcreate2(root.id, st.name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)};
+        if (group.id < 0) throw std::runtime_error("HDF5: create CSD station " + st.name);
+        H5Guard scalar{H5Screate(H5S_SCALAR)};
+        auto attr = [&](const char* key, hid_t type, const void* value) {
+            H5Guard a{H5Acreate2(group.id, key, type, scalar.id, H5P_DEFAULT, H5P_DEFAULT)};
+            h5_check(H5Awrite(a.id, type, value), key);
+        };
+        attr("x", H5T_NATIVE_DOUBLE, &st.x);
+        attr("dx", H5T_NATIVE_DOUBLE, &st.dx);
+        attr("sample_count", H5T_NATIVE_INT, &st.samples);
+        auto dataset = [&](const char* key, const std::vector<double>& data, hsize_t columns = 0) {
+            hsize_t dims[] = {columns ? data.size() / columns : data.size(), columns};
+            H5Guard fs{H5Screate_simple(columns ? 2 : 1, dims, nullptr)};
+            H5Guard ms{H5Scopy(fs.id)};
+            H5Guard ds{H5Dcreate2(group.id, key, H5T_IEEE_F64LE, fs.id,
+                                  H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)};
+            if (rank) {
+                h5_check(H5Sselect_none(fs.id), "empty station file selection");
+                h5_check(H5Sselect_none(ms.id), "empty station memory selection");
+            }
+            h5_check(H5Dwrite(ds.id, H5T_NATIVE_DOUBLE, ms.id, fs.id, dxpl, data.data()), key);
+        };
+        dataset("size_edges", st.size_edges);
+        dataset("radial_edges", st.radial_edges);
+        dataset("volume", st.volume);
+        dataset("f", st.f, st.size_edges.size() - 1);
+    }
+}
+
 std::string xdmf_text(const std::string& h5_basename,
                       const std::array<Index,3>& gd,
                       const Vec<Real,3>& origin, const Vec<Real,3>& dx,
@@ -155,6 +190,15 @@ void write_step(MPI_Comm comm,
         h5_check(H5Awrite(at, H5T_NATIVE_DOUBLE, &time), "attr time");
         H5Aclose(at);
         if (cluster) {
+            // Store in physical x,y,z order for standalone optical analysis.
+            hsize_t three = 3;
+            H5Guard xyz{H5Screate_simple(1, &three, nullptr)};
+            auto geometry = [&](const char* name, const Vec<Real,3>& v) {
+                H5Guard attr{H5Acreate2(file, name, H5T_NATIVE_DOUBLE, xyz.id, H5P_DEFAULT, H5P_DEFAULT)};
+                h5_check(H5Awrite(attr.id, H5T_NATIVE_DOUBLE, v.data), name);
+            };
+            geometry("origin", origin);
+            geometry("spacing", spacing);
             at = H5Acreate2(file, "max_rpdim", H5T_NATIVE_DOUBLE, a, H5P_DEFAULT, H5P_DEFAULT);
             h5_check(H5Awrite(at, H5T_NATIVE_DOUBLE, &cluster->max_rpdim), "attr max_rpdim");
             H5Aclose(at);
@@ -172,10 +216,12 @@ void write_step(MPI_Comm comm,
         write_vector(file, dxpl, "velocity", global_dims, offset,
                      local_dims, velocity);
 
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    if (cluster && !cluster->csd.empty()) write_csd(file, dxpl, cluster->csd, rank);
     h5_check(H5Fclose(file), "H5Fclose");
     H5Pclose(dxpl); H5Pclose(fapl);
 
-    int rank = 0; MPI_Comm_rank(comm, &rank);
     if (rank == 0) {
         std::ofstream o(xdmf);
         o << xdmf_text(basename_of(h5), global_dims, origin, spacing,

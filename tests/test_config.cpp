@@ -409,6 +409,23 @@ TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]")
     REQUIRE(base);
     CHECK(base->cluster.on);
     CHECK_FALSE(base->cluster.tiered);
+    CHECK(base->cluster.nucleation_kernel == cluster::NucleationKernel::Tce);
+    CHECK(base->cluster.Ecut_factor == 2.);
+    CHECK(base->cluster.ereg_factor == 1.);
+    CHECK(base->csd_stations.empty());
+    auto cut = Config::load(write_tmp(domain + "cluster: {nucleation_kernel: cutoff, Ecut_factor: 3}\n"));
+    REQUIRE(cut);
+    CHECK(cut->cluster.nucleation_kernel == cluster::NucleationKernel::Cutoff);
+    CHECK(cut->cluster.Ecut_factor == 3.);
+    auto reg = Config::load(write_tmp(domain +
+        "cluster:\n  nucleation_kernel: regularized\n  ereg_factor: .75\n"
+        "  csd_stations:\n    - {name: z1D, x: 0.000726, dx: 0.00005, r_max: 0.00025, r_bins: 4}\n"));
+    REQUIRE(reg);
+    CHECK(reg->cluster.nucleation_kernel == cluster::NucleationKernel::Regularized);
+    CHECK(reg->cluster.ereg_factor == .75);
+    REQUIRE(reg->csd_stations.size() == 1);
+    CHECK(reg->csd_stations.front().name == "z1D");
+    CHECK(reg->csd_stations.front().r_bins == 4);
     CHECK(base->gas.sp[0].mass == 6.6335e-26);
     CHECK(base->gas.mass_avg == base->cluster.m1);
     CHECK(base->gas.zeta_rot_avg == 0.);
@@ -428,6 +445,13 @@ TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]")
     CHECK(flat->cluster.weight(3) == 1.);
     for (const char* line : {"tier_weights: [1,.1]", "tier_weights: [1,0,0,0,0,0,0,0]",
                              "tier_weights: [1,.1,1,1,1,1,1,1]", "tier_hyst: 1",
-                             "alpha_int: 1.1", "Zc: 0", "nucelation: false"})
+                             "alpha_int: 1.1", "Zc: 0", "nucelation: false",
+                             "nucleation_kernel: foo", "Ecut_factor: 0", "ereg_factor: -1",
+                             "ereg_factor: .nan", "csd_stations: {}",
+                             "csd_stations: [{name: a/b, x: .5, dx: 1, r_max: 1}]",
+                             "csd_stations: [{name: a, x: .5, dx: 1, r_max: 1, r_bins: 0}]",
+                             "csd_stations: [{name: a, x: .5, dx: 0, r_max: 1}]",
+                             "csd_stations: [{name: a, x: .5, dx: 1, r_max: 0}]",
+                             "csd_stations: [&st {name: z, x: .5, dx: 1, r_max: 1}, *st]"})
         CHECK_FALSE(Config::load(write_tmp(domain + "cluster:\n  " + line + "\n")));
 }

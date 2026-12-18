@@ -1,5 +1,7 @@
 #include "cluster/device.cuh"
 #include "cluster/random.cuh"
+#include "cluster/regularization.hpp"
+#include "axisymmetric/geometry.hpp"
 #include <cub/cub.cuh>
 #include <vector>
 #include <stdexcept>
@@ -21,12 +23,7 @@ struct Cell {
     double major[pairs], temp;
     int count[bins], start, stride, draws;
     int born, delta, tail, available;
-    // Cartesian cells store fn/V. Rings store the tier-weighted n_tot.
-    union {
-        double density;
-        double third_body;
-    };
-    double factor, diss, cut;
+    double third_body, factor, diss, formation;
 };
 struct Control {
     int active, dense, mixed, extra;
@@ -274,7 +271,8 @@ __device__ int budget(const Step& s, Cell& w, int a, int b, double major, Random
 
 // One warp per CSR range. Each lane owns one bin count in a register.
 // Only nonempty cells enter subsequent passes, including isolated clusters.
-template <bool rings> __global__ void prepare(const Step s) {
+template <bool rings, NucleationKernel kernel>
+__global__ void prepare(const Step s, const Regularization* reg) {
     int c = tid() / warp, l = lane();
     if (c >= s.nc) return;
     int first = s.off[c], n = s.off[c + 1] - first;
@@ -324,7 +322,13 @@ template <bool rings> __global__ void prepare(const Step s) {
     int k = min(nt - 2, int(idx));
     Table a = s.table[k], b = s.table[k + 1];
     w.diss = a.diss + (idx - k) * (b.diss - a.diss);
-    w.cut = a.cut + (idx - k) * (b.cut - a.cut);
+    const double t = fmax(w.temp, 0x1p-12);
+    if constexpr (kernel == NucleationKernel::Cutoff)
+        w.formation = cutoff_rate(s.m, t);
+    else if constexpr (kernel == NucleationKernel::Regularized)
+        w.formation = reg->rate(s.m, t);
+    else
+        w.formation = a.cut + (idx - k) * (b.cut - a.cut);
     w.start = first * bins;
     w.stride = n;
     w.available = count;
@@ -335,8 +339,10 @@ template <bool rings> __global__ void prepare(const Step s) {
         w.third_body = s.cell_density[c] * norm;
         w.factor = s.cell_density[c] * s.dt;
     } else {
-        w.density = s.density / fmax(1. / 64, s.frac ? s.frac[c] : 1.);
-        w.factor = w.density * s.dt;
+        const double unit = s.density / fmax(1. / 64, s.frac ? s.frac[c] : 1.);
+        // Preserve the original Cartesian monomer bath for legacy TCE.
+        w.third_body = unit * (kernel == NucleationKernel::Tce ? count : norm);
+        w.factor = unit * s.dt;
     }
     s.active[atomicAdd(&s.ctrl->active, 1)] = c;
     if (count < n) s.mixed[atomicAdd(&s.ctrl->mixed, 1)] = c;
@@ -350,7 +356,7 @@ struct Trial {
     double er, raw;
     bool accepted, form;
 };
-template <bool rings>
+template <NucleationKernel kernel>
 __device__ Trial trial(const Step& s, const Cell& w, int i, int j, double& maxrate, Random& r) {
     if (!s.a.csize[i] || !s.a.csize[j]) return {};
     double cr2 = (s.a.v[i] - s.a.v[j]).norm2();
@@ -358,8 +364,7 @@ __device__ Trial trial(const Step& s, const Cell& w, int i, int j, double& maxra
     maxrate = fmax(maxrate, rate);
     if (r.open() * maxrate >= rate) return {};
     double er = .25 * s.m.m1 * cr2;
-    double n_tot = rings ? w.third_body : w.density * w.count[0];
-    double raw = s.rates.P_dim_raw(s.m, er, n_tot, w.cut) / s.m.weight(1);
+    double raw = s.rates.probability<kernel>(s.m, er, w.third_body, w.formation) / s.m.weight(1);
     return {er, raw, true, r.test(raw)};
 }
 __device__ void elastic11(Arrays a, int i, int j, Random& r) {
@@ -371,17 +376,43 @@ __device__ void elastic11(Arrays a, int i, int j, Random& r) {
 
 // Only equal-weight, distinct monomers can act as the third body.
 // One common Bernoulli draw gates both removals and the recoil of M.
+template<NucleationKernel kernel>
 __device__ void nucleate(const Step& s, int c, int i, int j, double er, Random& r) {
     Cell& w = s.cells[c];
     if (w.available < 3) {
         elastic11(s.a, i, j, r);
         return;
     }
-    int k;
-    do {
-        k = s.index(w, 0, r.pick(w.count[0]));
-    } while (k == i || k == j || !s.a.csize[k]);
-    Velocity v12 = (s.a.v[i] + s.a.v[j]) * .5, vk = s.a.v[k];
+    const Velocity v12 = (s.a.v[i] + s.a.v[j]) * .5;
+    auto candidate = [&]() {
+        int k;
+        do {
+            k = s.index(w, 0, r.pick(w.count[0]));
+        } while (k == i || k == j || !s.a.csize[k]);
+        return k;
+    };
+    int k = candidate();
+    if constexpr (kernel != NucleationKernel::Tce) {
+        // Condition the spectator on the reverse channel. In units of D2,
+        // u = spectator energy, z = er/D2 + u. Dissociation's flux is
+        // proportional to (z+1/3) h(z+1) exp(-z D2/kT). Its Beta(2,2)
+        // split gives u (er/D2)/z^3. Divide by the Maxwell spectator
+        // density sqrt(u) exp(-u D2/kT) at fixed er. Weighted reservoir
+        // sampling chooses a spectator without vetoing the formation.
+        const double d = s.m.D2();
+        constexpr int proposals = 8;
+        double sum = 0;
+        for (int h = 0; h < proposals; ++h) {
+            const int l = h ? candidate() : k;
+            const double u = s.m.m1 * (v12 - s.a.v[l]).norm2() / (3 * d);
+            const double z = er / d + u;
+            const double weight =
+                sqrt(u) * (z + 1. / 3) / (z * z * z) * pow(z / (1 + z), s.m.diss_gamma);
+            sum += weight;
+            if (r.open() * sum < weight) k = l;
+        }
+    }
+    Velocity vk = s.a.v[k];
     Velocity cm = (v12 * 2. + vk) / 3.;
     double total = er + s.m.D2() + s.m.m1 * (v12 - vk).norm2() / 3;
     double eint = r.bound(total, s.m.D2());
@@ -403,7 +434,7 @@ __device__ void tally(Counters& stats, int draws, int coll, int clips, double pe
     stats.clips += clips;
     stats.peak = fmax(stats.peak, peak);
 }
-template <bool rings> __global__ void monomers(const Step s) {
+template <NucleationKernel kernel> __global__ void monomers(const Step s) {
     if (tid() >= s.ctrl->active) return;
     int c = s.active[tid()];
     Cell& w = s.cells[c];
@@ -415,13 +446,13 @@ template <bool rings> __global__ void monomers(const Step s) {
     for (int h = 0; h < w.draws; ++h) {
         int x = r.pick(n), y = r.pick(n - 1);
         int i = s.index(w, 0, x), j = s.index(w, 0, y + (y >= x));
-        Trial t = trial<rings>(s, w, i, j, major, r);
+        Trial t = trial<kernel>(s, w, i, j, major, r);
         if (!t.accepted) continue;
         ++coll;
         clips += t.raw > 1;
         peak = fmax(peak, t.raw);
         if (t.form)
-            nucleate(s, c, i, j, t.er, r);
+            nucleate<kernel>(s, c, i, j, t.er, r);
         else
             elastic11(s.a, i, j, r);
     }
@@ -433,7 +464,7 @@ template <bool rings> __global__ void monomers(const Step s) {
 // Commit the longest conflict-free prefix of a warp of NTC proposals.
 // Retry the first conflicting pair, so a particle selected twice is not
 // biased out of the distribution. Third-body access is exclusive.
-template <bool rings> __global__ __launch_bounds__(128, 5) void dense_monomers(const Step s) {
+template <NucleationKernel kernel> __global__ __launch_bounds__(128, 5) void dense_monomers(const Step s) {
     __shared__ int owners[block / warp][512];
     int job = tid() / warp, l = lane();
     if (job >= s.ctrl->dense) return;
@@ -464,7 +495,7 @@ template <bool rings> __global__ __launch_bounds__(128, 5) void dense_monomers(c
         int width = min(draws - base, conflicts ? __ffs(conflicts) - 1 : 32);
         double next = major;
         Trial t{};
-        if (l < width) t = trial<rings>(s, w, i, j, next, r);
+        if (l < width) t = trial<kernel>(s, w, i, j, next, r);
         unsigned stops = __ballot_sync(mask, t.form || next > major);
         int take = stops ? __ffs(stops) : width;
         major = __shfl_sync(mask, next, take - 1);
@@ -481,7 +512,7 @@ template <bool rings> __global__ __launch_bounds__(128, 5) void dense_monomers(c
             if (!t.form) elastic11(s.a, i, j, r);
         }
         __syncwarp();
-        if (l == take - 1 && t.form) nucleate(s, c, i, j, t.er, r);
+        if (l == take - 1 && t.form) nucleate<kernel>(s, c, i, j, t.er, r);
         __syncwarp();
         base += take;
     }
@@ -771,7 +802,7 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
     int c = tid() / warp, l = lane();
     if (c >= nc) return;
     Moments z{};
-    double hist = 0;
+    double hist = 0, clu_m2 = 0;
     for (int j = off[c]; j < off[c + 1]; j += warp) {
         int i = j + l, b = 0;
         double weight = 0, dimer = 0;
@@ -787,6 +818,7 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
             if constexpr (count_dimers) dimer = q.csize == 2 ? weight : 0.;
             if (b) {
                 z.clusters += weight;
+                if (sample) clu_m2 += mass * q.csize;
                 z.internal += weight * q.ceint;
                 z.dof += weight * zeta(q.csize);
             } else {
@@ -809,6 +841,10 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
     }
     if constexpr (count_dimers) {
         if (l == bins) dimers[c] += hist;
+    }
+    if (sample) {
+        const double m2 = sum(clu_m2);
+        if (!l) sample[c].clu_m2 += m2;
     }
     auto add = [&](double v, double& field, double* agg) {
         double x = sum(v);
@@ -838,6 +874,36 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
         if (h) h->hist[l - 1] += hist;
     }
 }
+
+// Stations use particle positions, independent of mesh cuts and compact
+// CSR indices. Flush one sum per occupied block bin to global memory.
+constexpr int tile_rows = 16;
+__global__ void station_histogram(Arrays a, const Particle* p, int n, Grid g, bool axial,
+                                  bool weighted, double left, double right, double radius,
+                                  int rows, double* out) {
+    extern __shared__ double hist[];
+    for (int base = blockIdx.y * tile_rows; base < rows; base += gridDim.y * tile_rows) {
+        const int count = min(tile_rows, rows - base) * csd_bins;
+        for (int k = threadIdx.x; k < count; k += blockDim.x) hist[k] = 0;
+        __syncthreads();
+        for (int i = tid(); i < n; i += gridDim.x * blockDim.x) {
+            const auto x = p[i].x;
+            if (x[0] < left || x[0] >= right) continue;
+            const double y = x[1] - .5 * (g.glo[1] + g.ghi[1]);
+            const double z = x[2] - .5 * (g.glo[2] + g.ghi[2]);
+            const double r = axial ? x[1] : sqrt(y * y + z * z);
+            if (r >= radius) continue;
+            const int row = min(rows - 1, int(r * rows / radius)) - base;
+            if (row < 0 || row >= tile_rows) continue;
+            const double w = axial ? axis::weight(g, axis::ring(g, r), weighted) : 1.;
+            atomicAdd(hist + row * csd_bins + csd_bin(a.csize[i]), w * a.cwfac[i]);
+        }
+        __syncthreads();
+        for (int k = threadIdx.x; k < count; k += blockDim.x)
+            if (hist[k]) atomicAdd(out + base * csd_bins + k, hist[k]);
+        __syncthreads();
+    }
+}
 } // namespace
 
 std::size_t Workspace::per_slot() {
@@ -847,9 +913,11 @@ std::size_t Workspace::per_cell() {
     return sizeof(Cell) + chunk * sizeof(Product) + 4 * sizeof(int) + sizeof(Counters) +
            sizeof(Moments) + sizeof(Sample);
 }
-std::size_t Workspace::fixed(int cap, int nc) {
-    return scan_bytes(cap, nc) + sizeof(Table) * nt + sizeof(Control) + chunk * sizeof(Product) +
-           sizeof(int) + 8192;
+std::size_t Workspace::fixed(int cap, int nc, const Model& m) {
+    const auto reg_bytes =
+        m.nucleation_kernel == NucleationKernel::Regularized ? sizeof(Regularization) : 0;
+    return reg_bytes + scan_bytes(cap, nc) + sizeof(Table) * nt + sizeof(Control) +
+           chunk * sizeof(Product) + sizeof(int) + 8192;
 }
 // Axisymmetric standard gas uses the same FP64 transport, sort and wire
 // records, without allocating the chemistry tables or reaction scratch.
@@ -862,7 +930,8 @@ void Workspace::allocate_transport(Arena& arena, int n) {
     bytes = scan_bytes(cap, cells);
     temp = arena.carve_bytes(bytes);
 }
-void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream_t stream) {
+void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream_t stream,
+                         int csd_values) {
     model = m;
     rates = Rates(m);
     cells = nc;
@@ -877,14 +946,24 @@ void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream
     work = arena.carve<Cell>(nc);
     stats = arena.carve<Counters>(nc);
     samples = arena.carve<Sample>(nc);
+    if (csd_values) {
+        csd = arena.carve<double>(csd_values);
+        check(cudaMemsetAsync(csd, 0, sizeof(double) * csd_values, stream));
+    }
     moments = arena.carve<Moments>(nc);
     product = arena.carve<Product>(n + chunk * (nc + 1));
     control = arena.carve<Control>(1);
     table = arena.carve<Table>(nt);
+    if (m.nucleation_kernel == NucleationKernel::Regularized) {
+        reg = arena.carve<Regularization>(1);
+        const Regularization normalization(m);
+        check(cudaMemcpy(reg, &normalization, sizeof(normalization), cudaMemcpyHostToDevice));
+    }
+    const bool legacy_cut = m.nucleation_kernel == NucleationKernel::Tce && m.kr_b <= -1.5;
     std::vector<Table> lut(nt);
     for (int k = 0; k < nt; ++k) {
         double t = exp2(k / 64. - 12);
-        lut[k] = {m.dimer_dissoc ? diss_scale(m, t) : 0., cutoff_rate(m, t)};
+        lut[k] = {m.dimer_dissoc ? diss_scale(m, t) : 0., legacy_cut ? cutoff_rate(m, t) : 0.};
     }
     check(cudaMemcpyAsync(table, lut.data(), nt * sizeof(Table), cudaMemcpyHostToDevice, stream));
     check(cudaMemsetAsync(control, 0, sizeof(Control), stream));
@@ -946,9 +1025,19 @@ void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc
     int teams = blocks(nc * warp);
     auto collide = [&]<bool rings>() {
         if constexpr (rings) s.cell_density = cell_density;
-        prepare<rings><<<teams, block, 0, stream>>>(s);
-        monomers<rings><<<blocks(nc), block, 0, stream>>>(s);
-        dense_monomers<rings><<<teams, block, 0, stream>>>(s);
+        // Dispatch once per step. No kernel selection or normalization
+        // work in the default TCE pair loop.
+        auto form = [&]<NucleationKernel kernel>() {
+            prepare<rings, kernel><<<teams, block, 0, stream>>>(s, reg);
+            monomers<kernel><<<blocks(nc), block, 0, stream>>>(s);
+            dense_monomers<kernel><<<teams, block, 0, stream>>>(s);
+        };
+        using K = NucleationKernel;
+        switch (model.nucleation_kernel) {
+        case K::Regularized: form.template operator()<K::Regularized>(); break;
+        case K::Cutoff: form.template operator()<K::Cutoff>(); break;
+        default: form.template operator()<K::Tce>(); break;
+        }
         collisions<true, rings><<<blocks(nc), block, 0, stream>>>(s);
         collisions<false, rings><<<blocks(nc), block, 0, stream>>>(s);
     };
@@ -984,6 +1073,23 @@ void Workspace::measure(const int* off, int nc, bool sample, cudaStream_t stream
     else
         measure_cells<false><<<blocks(nc * warp), block, 0, stream>>>(
             cur, off, nc, model, moments, sample ? samples : nullptr, nullptr);
+}
+void Workspace::sample_csd(const std::vector<CsdStation>& stations, const Particle* p, int n,
+                           const Grid& g, bool axial, bool weighted, cudaStream_t stream) const {
+    if (!n) return;
+    double* dest = csd;
+    for (const auto& st : stations) {
+        const double left = st.x - .5 * st.dx, right = st.x + .5 * st.dx;
+        if (left < g.hi[0] && right > g.lo[0]) {
+            const int tiles = (st.r_bins + tile_rows - 1) / tile_rows;
+            dim3 grid(std::min(512, blocks(n)), std::min(65535, tiles));
+            const auto bytes = std::min(st.r_bins, tile_rows) * csd_bins * sizeof(double);
+            station_histogram<<<grid, block, bytes, stream>>>(cur, p, n, g, axial, weighted, left,
+                                                              right, st.r_max, st.r_bins, dest);
+            check(cudaGetLastError());
+        }
+        dest += st.r_bins * csd_bins;
+    }
 }
 void Workspace::bath_state(int n, double* acc, cudaStream_t stream) const {
     check(cudaMemsetAsync(acc, 0, 5 * sizeof(double), stream));
