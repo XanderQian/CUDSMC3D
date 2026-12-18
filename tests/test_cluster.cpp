@@ -631,23 +631,44 @@ TEST_CASE("Cluster wire, permutation, compact and accommodation", "[cluster][clu
 TEST_CASE("Cluster V100 collision throughput", "[cluster][cluster-bench]") {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, 0));
-    for (int np : {64, 1024}) {
+    for (int np : {64, 1024, 8192}) {
         Model m;
-        int nc = 1048576 / np;
-        Boxes b(m, nc, np, 5.e24, 40, 1.e-10, 6123, {2, 5, 10}, 40);
+        const bool throat = np == 8192;
+        const int nc = throat ? 64 : 1048576 / np;
+        const int steps = throat ? 120 : 300;
+        std::vector<int> sizes{2, 5, 10};
+        if (throat) {
+            // Reactive 4 bar, 150 K boxes. Seed dimers and 64..191-mers
+            // to exercise both mixed and cluster-cluster proposals.
+            m.tiered = true;
+            for (int k = 1; k < bins; ++k) m.tier_weights[k] = .2;
+            m.nucleation_kernel = NucleationKernel::Cutoff;
+            m.Ps0 = .3;
+            m.Pcoal = .5;
+            sizes.assign(128, 2);
+            for (int i = 0; i < 1024; ++i) sizes.push_back(64 + i % 128);
+        }
+        Boxes b(m, nc, np, throat ? 4.e5 / (150 * kBoltzmann) : 5.e24, throat ? 150 : 40,
+                throat ? 1.e-11 : 1.e-10, 6123, sizes, throat ? 55 : 40, throat ? 4 : 2);
         b.run(20);
         auto a = b.counters();
         auto start = std::chrono::steady_clock::now();
-        b.run(300);
+        b.run(steps);
         double sec =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         auto z = b.counters();
         auto attempts = z.attempts - a.attempts, accepted = z.collisions - a.collisions;
-        std::printf("bench %s cells=%d ppc=%d sec=%.6f attempts=%ld collisions=%ld attempts/s=%.6g "
+        std::printf("bench %s cells=%d ppc=%d steps=%d sec=%.6f attempts=%ld collisions=%ld attempts/s=%.6g "
                     "collisions/s=%.6g\n",
-                    prop.name, nc, np, sec, attempts, accepted, attempts / sec, accepted / sec);
+                    prop.name, nc, np, steps, sec, attempts, accepted, attempts / sec, accepted / sec);
         CHECK(attempts >= accepted);
         CHECK(accepted > 0);
+        if (throat) {
+            CHECK(z.stick > a.stick);
+            CHECK(z.coal > a.coal);
+            CHECK(z.diss > a.diss);
+            CHECK(z.evap > a.evap);
+        }
     }
 }
 
@@ -1280,4 +1301,121 @@ TEST_CASE("Stage2 helium is the only possible spectator", "[cluster][stage2][clu
             CHECK(n == 0);
         CHECK(b.size() == 384 - n);
     }
+}
+
+TEST_CASE("Hot cell conserves atoms by species, momentum and generalized energy",
+          "[cluster][hot-cell]") {
+    // Non-divisible bin and candidate counts, interleaved sparse and dense
+    // cluster tiers and a segregated carrier tail before permutation.
+    std::vector<int> sizes(137, 2);
+    for (int i = 0; i < 400; ++i) sizes.push_back(4 + i % 60);
+    sizes.insert(sizes.end(), 9, 70);
+    for (int setup : {0, 1, 2, 3}) {
+        CAPTURE(setup);
+        if (setup == 3) sizes.erase(sizes.begin(), sizes.begin() + 128); // sparse dimer bath
+        auto m = setup ? bykov_model() : Model{};
+        m.three_body_max_size = setup ? 15 : 2;
+        m.nucleation_kernel = setup == 1 ? NucleationKernel::Regularized
+                                          : NucleationKernel::Cutoff;
+        if (setup == 3) m.nucleation_kernel = NucleationKernel::Tce;
+        m.Zc = 1;
+        m.Ps0 = m.Pcoal = .6;
+        auto gas = setup ? helium(m) : SpeciesTable{};
+        Boxes b(m, 1, 8209, 8.e25, 75, 3.e-12, 7841, sizes, 55, 3, 0, gas, setup ? 1777 : 0);
+        conservation(b, gas, 12);
+        int slices = 0;
+        b.ws.size(b.off, 1, nullptr, &slices);
+        REQUIRE(slices > 1);
+        auto a = b.counters();
+        CHECK(a.attempts >= a.collisions);
+        CHECK(a.nuc > 0);
+        CHECK(a.stick > 0);
+        CHECK(a.heat > 0);
+        CHECK(a.diss > 0);
+        CHECK(a.evap > 0);
+        CHECK(a.coal > 0);
+        auto z = read(b.ws.samples, 1).front();
+        CHECK(z.nuc == a.nuc);
+        CHECK(z.stick == a.stick);
+        CHECK(z.evap == a.evap);
+        CHECK(z.coal == a.coal);
+        CHECK(z.collisions == a.collisions);
+    }
+}
+
+TEST_CASE("Hot-cell split and unsplit ensembles agree", "[cluster][hot-stat]") {
+    constexpr int seeds = 32, cells = 64, n = 2048;
+    constexpr double rho = 1.e26, temp = 80;
+    using Point = std::array<double, 5>;
+    using Curve = std::array<Point, 3>;
+    // Matched initial Maxwell samples and independent per-cell streams.
+    // Sample the transient twice, and K_eq from a separate reversible
+    // dimer bath after equilibration (no irreversible growth channels).
+    auto run = [&](unsigned seed, bool split) {
+        Model m;
+        m.nucleation_kernel = NucleationKernel::Regularized;
+        m.Ps0 = m.Pcoal = .4;
+        std::vector<int> sizes;
+        for (int g : {2, 3, 5, 8, 17}) sizes.insert(sizes.end(), 20, g);
+        double dt = .04 / (rho * m.mean11(temp));
+        Curve curve{};
+        Boxes b(m, cells, n, rho, temp, dt, seed, sizes, 35);
+        b.ws.split_hot = split;
+        for (int sample = 0; sample < 2; ++sample) {
+            b.run(sample ? 32 : 8);
+            double atoms = 0, mon = 0, clu = 0, thermal = 0, e = 0, dof = 0;
+            for (auto& z : b.moments()) {
+                atoms += z.atoms;
+                mon += z.mon;
+                clu += z.clusters;
+                thermal += z.mono_v2 - z.mono_v.norm2() / z.mon;
+                e += z.internal;
+                dof += z.dof;
+            }
+            curve[sample] = {(atoms - mon) / atoms, (atoms - mon) / clu,
+                             m.m1 * thermal / (3 * kBoltzmann * (mon - cells)),
+                             2 * e / (dof * kBoltzmann), 0};
+        }
+        m.max_size = 2;
+        m.coalescence = m.sticking = false;
+        Boxes d(m, cells, n, rho, temp, dt, seed, std::vector<int>(28, 2), 30);
+        d.ws.split_hot = split;
+        d.run(120);
+        constexpr int samples = 32;
+        for (int i = 0; i < samples; ++i) {
+            d.run(4);
+            d.ws.measure(d.off, cells, true, nullptr);
+        }
+        double dim = 0, mon = 0;
+        for (auto& a : read(d.ws.samples, cells)) {
+            dim += a.sums.clusters;
+            mon += a.sums.mon;
+        }
+        curve[2][4] = dim * cells * samples * n / (mon * mon * rho);
+        return curve;
+    };
+    Curve ref{}, diff{}, square{};
+    for (unsigned seed = 1; seed <= seeds; ++seed) {
+        auto a = run(seed, false), b = run(seed, true);
+        for (int t = 0; t < 3; ++t)
+            for (int k = 0; k < 5; ++k) {
+                double delta = b[t][k] - a[t][k];
+                ref[t][k] += a[t][k];
+                diff[t][k] += delta;
+                square[t][k] += delta * delta;
+            }
+    }
+    for (int t = 0; t < 3; ++t)
+        for (int k = 0; k < 5; ++k) {
+            if ((k == 4) != (t == 2)) continue;
+            double mean = ref[t][k] / seeds, delta = diff[t][k] / seeds;
+            double se = sqrt((square[t][k] / seeds - delta * delta) / (seeds - 1));
+            CAPTURE(t, k, mean, delta, se);
+            constexpr const char* names[] = {"g", "N_ave", "T_gas", "T_clu", "K_eq"};
+            constexpr const char* when[] = {"step 8", "step 40", "equilibrium"};
+            std::printf("hot %s %s ref=%.9g split=%.9g rel=%.5g z=%.6g\n", when[t], names[k],
+                        mean, mean + delta, delta / mean, delta / se);
+            CHECK(std::abs(delta) < .02 * mean);
+            CHECK(std::abs(delta) < 2 * se);
+        }
 }

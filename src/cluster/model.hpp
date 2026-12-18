@@ -117,21 +117,32 @@ constexpr auto solid_table() {
         sum[g] = sum[g - 1] + e[g];
     return sum;
 }
+// Dynamically indexed local constexpr arrays materialize per-thread
+// stack frames under nvcc. Keep a single copy in device constant memory.
+#ifdef __CUDA_ARCH__
+#define DSMC_BYKOV_TABLE static __device__ __constant__
+#else
+#define DSMC_BYKOV_TABLE inline constexpr
+#endif
+DSMC_BYKOV_TABLE auto solid = solid_table();
+DSMC_BYKOV_TABLE double liquid[] = {0,    0,    1.98, 3.37, 5.05, 5.17, 5.86, 6.37,
+                                    5.41, 7.06, 7.01, 7.03, 8.38, 8.83, 8.90, 8.95};
+DSMC_BYKOV_TABLE double prob[] = {0,   0,   .06, .075, .10,  .16,  .30,  .50,
+                                  .67, .75, .80, .833, .857, .876, .891, .90};
+#undef DSMC_BYKOV_TABLE
+
 DSMC_HD inline double binding(int n) {
     if (n < 2) return 0;
-    constexpr auto sum = solid_table();
-    if (n <= 15) return sum[n] * 1.e-21;
+    if (n <= 15) return solid[n] * 1.e-21;
     // A3 telescopes. Replace the g=19 term by the bulk value, retaining
     // its increment at every larger size, including the smooth tail.
     double area = pow(n - 1., .6) - pow(14., .6);
     if (n >= 19) area -= pow(18., .6) - pow(17., .6);
-    return sum[15] * 1.e-21 + (n - 15) * solid_bulk - (solid_bulk - dimer) * area;
+    return solid[15] * 1.e-21 + (n - 15) * solid_bulk - (solid_bulk - dimer) * area;
 }
 
 DSMC_HD inline double liquid_energy(int n) {
-    constexpr double e[] = {0,    0,    1.98, 3.37, 5.05, 5.17, 5.86, 6.37,
-                            5.41, 7.06, 7.01, 7.03, 8.38, 8.83, 8.90, 8.95};
-    if (n <= 15) return 1.e-21 * e[n];
+    if (n <= 15) return 1.e-21 * liquid[n];
     // Liquid has no magic-number correction.
     return liquid_bulk - (liquid_bulk - .85 * dimer) * (pow(n - 1., .6) - pow(n - 2., .6));
 }
@@ -139,9 +150,7 @@ DSMC_HD constexpr double melting(int n) {
     return n < 13 ? 20. : 35. + .069 * ((n > 100 ? 100 : n) - 13);
 }
 DSMC_HD inline double sticking(int n) {
-    constexpr double p[] = {0,   0,   .06, .075, .10,  .16,  .30,  .50,
-                            .67, .75, .80, .833, .857, .876, .891, .90};
-    return n < 15 ? p[n] : .90;
+    return n < 15 ? prob[n] : .90;
 }
 } // namespace bykov
 

@@ -19,19 +19,31 @@ struct Product {
     double eint;
     int source, size, prev;
 };
+// With n >= hot_min there are at most floor(cap / hot_min) plans
+// and sum(floor(n / grain)) <= floor(cap / grain) partial records.
+// Legacy cells already have warp NTC above 128 monomers. The
+// single-thread extended path benefits from splitting much earlier.
+constexpr int hot_min = 512, legacy_min = 1536, grain = 128, min_bath = 8;
+struct Plan {
+    int cell, begin, parts;
+    int draws[pairs]; // full-cell budget, or -1 if handled by the parent
+};
 struct Cell {
     double major[pairs], temp;
-    int count[bins], start, stride, draws;
+    int count[bins], start, stride;
+    int draws; // monomer attempts, reused for product offset after reduction
     int born, delta, tail, available;
     double third_body, factor;
     union {
-        double diss;       // original dimer LUT
-        double carriers;   // opt-in kinetics counts live spectators
+        double diss;     // original dimer LUT
+        double carriers; // opt-in kinetics counts live spectators
     };
     double formation;
+    int pitch, plan; // bin-list step and plan index (-1 for unsplit)
+    int sequence;    // stable across different GPU reservation orders
 };
 struct Control {
-    int active, dense, mixed, extra;
+    int active, dense, mixed, extra, hot, slices;
     int error;
 };
 
@@ -245,23 +257,27 @@ struct Step {
     Rates rates;
     double density, dt;
     std::uint64_t seed;
-    int step, nc, cap;
+    int step, nc, capacity_cells, cap;
+    Plan* plans;
+
+    __device__ int slots() const { return capacity_cells + cap / grain; }
+    __device__ int stream(int c) const { return c < nc ? c : cells[c].sequence; }
 
     __device__ int index(const Cell& w, int b, int k) const {
-        return list[w.start + size_t(b) * w.stride + k];
+        return list[w.start + size_t(b) * w.stride + k * w.pitch];
     }
     __device__ void kill(Cell& w, int i) const {
         a.csize[i] = 0;
         --w.delta;
     }
-    // One writer per reacting cell. The first eight products have reserved
+    // One writer per reacting cell or slice. The first eight products have reserved
     // slots. Allocate overflow in chunks, never an atomic per particle.
     __device__ void add(Cell& w, int i, Velocity v, int size = 1, double e = 0) const {
         int j = w.born++;
         if (j % chunk == 0) {
             int prev = w.tail;
-            w.tail = j ? nc * chunk + atomicAdd(&ctrl->extra, chunk) : int(&w - cells) * chunk;
-            if (w.tail >= nc * chunk + cap) {
+            w.tail = j ? slots() * chunk + atomicAdd(&ctrl->extra, chunk) : int(&w - cells) * chunk;
+            if (w.tail >= slots() * chunk + cap) {
                 atomicExch(&ctrl->error, 1);
                 w.tail = prev;
                 --w.born;
@@ -318,7 +334,7 @@ __global__ void prepare(const Step s, const Regularization* reg, const Chemistry
             mass += wm;
             mv += v * wm;
             v2 += wm * v.norm2();
-            s.time[i] = 0;
+            if (b) s.time[i] = 0;
         }
         unsigned group = __match_any_sync(mask, b);
         int base = __shfl_sync(mask, count, b < 0 ? 0 : b);
@@ -360,6 +376,8 @@ __global__ void prepare(const Step s, const Regularization* reg, const Chemistry
         w.formation = a.cut + (idx - k) * (b.cut - a.cut);
     w.start = first * bins;
     w.stride = n;
+    w.pitch = 1;
+    w.plan = -1;
     w.available = count;
     w.delta = w.born = w.tail = 0;
     // One density unit per unit-tier simulator. Every pair budget gets
@@ -375,6 +393,18 @@ __global__ void prepare(const Step s, const Regularization* reg, const Chemistry
     }
     s.active[atomicAdd(&s.ctrl->active, 1)] = c;
     if (count < n) s.mixed[atomicAdd(&s.ctrl->mixed, 1)] = c;
+    if (s.plans && n >= (extended ? hot_min : legacy_min)) {
+        const int parts = n / grain;
+        w.plan = atomicAdd(&s.ctrl->hot, 1);
+        auto& plan = s.plans[w.plan];
+        plan.cell = c;
+        plan.parts = parts;
+        plan.begin = s.capacity_cells + atomicAdd(&s.ctrl->slices, parts);
+        w.draws = 0;
+        // A cluster-dominated cell can still have a tiny monomer bin.
+        // Keep it intact if a slice could run out of third bodies.
+        if (count >= min_bath * parts || count < 2) return;
+    }
     if constexpr (extended) return;
     Random rng(s.seed, c, s.step, 0);
     if (!w.major[0]) w.major[0] = 2.5 * s.m.mean11(fmax(1., w.temp));
@@ -464,94 +494,30 @@ __device__ void tally(Counters& stats, int draws, int coll, int clips, double pe
     stats.clips += clips;
     stats.peak = fmax(stats.peak, peak);
 }
-template <NucleationKernel kernel> __global__ void monomers(const Step s) {
-    if (tid() >= s.ctrl->active) return;
-    int c = s.active[tid()];
-    Cell& w = s.cells[c];
-    int n = w.count[0];
-    if (!w.draws || (w.draws >= 64 && n >= 128)) return;
-    Random r(s.seed, c, s.step, 1);
-    double major = w.major[0], peak = 0;
-    int coll = 0, clips = 0;
-    for (int h = 0; h < w.draws; ++h) {
-        int x = r.pick(n), y = r.pick(n - 1);
-        int i = s.index(w, 0, x), j = s.index(w, 0, y + (y >= x));
-        Trial t = trial<kernel>(s, w, i, j, major, r);
-        if (!t.accepted) continue;
-        ++coll;
-        clips += t.raw > 1;
-        peak = fmax(peak, t.raw);
-        if (t.form)
-            nucleate<kernel>(s, c, i, j, t.er, r);
-        else
-            elastic11(s.a, i, j, r);
-    }
-    w.major[0] = major;
-    tally(s.stats[c], w.draws, coll, clips, peak);
-    s.samples[c].collisions += coll;
-}
-
-// Commit the longest conflict-free prefix of a warp of NTC proposals.
-// Retry the first conflicting pair, so a particle selected twice is not
-// biased out of the distribution. Third-body access is exclusive.
-template <NucleationKernel kernel> __global__ __launch_bounds__(128, 5) void dense_monomers(const Step s) {
-    __shared__ int owners[block / warp][512];
-    int job = tid() / warp, l = lane();
-    if (job >= s.ctrl->dense) return;
-    int* owner = owners[threadIdx.x / warp];
-    int c = s.dense[job];
-    Cell& w = s.cells[c];
-    int n = w.count[0], draws = w.draws;
-    Random r(s.seed, c * warp + l, s.step, 2);
-    int coll = 0, clips = 0;
-    double major = w.major[0], peak = 0;
-    int x = 0, y = 0;
-    bool retry = false;
-    for (int base = 0; base < draws;) {
-        if (l || !retry) {
-            x = r.pick(n);
-            y = r.pick(n - 1);
-            y += y >= x;
-        }
-        int i = s.index(w, 0, x), j = s.index(w, 0, y);
-        atomicExch(owner + x % 512, 32);
-        atomicExch(owner + y % 512, 32);
-        __syncwarp();
-        atomicMin(owner + x % 512, l);
-        atomicMin(owner + y % 512, l);
-        __syncwarp();
-        bool conflict = owner[x % 512] < l || owner[y % 512] < l;
-        unsigned conflicts = __ballot_sync(mask, conflict);
-        int width = min(draws - base, conflicts ? __ffs(conflicts) - 1 : 32);
-        double next = major;
-        Trial t{};
-        if (l < width) t = trial<kernel>(s, w, i, j, next, r);
-        unsigned stops = __ballot_sync(mask, t.form || next > major);
-        int take = stops ? __ffs(stops) : width;
-        major = __shfl_sync(mask, next, take - 1);
-        retry = !stops && take < 32;
-        int ax = __shfl_sync(mask, x, take % 32), ay = __shfl_sync(mask, y, take % 32);
-        if (!l) {
-            x = ax;
-            y = ay;
-        }
-        if (l < take && t.accepted) {
+template<NucleationKernel kernel> __global__ void monomers(const Step s) {
+    for (int job = tid(); job < s.ctrl->active; job += blockDim.x * gridDim.x) {
+        int c = s.active[job];
+        Cell& w = s.cells[c];
+        int n = w.count[0];
+        if (!w.draws || (w.draws >= 64 && n >= 128)) continue;
+        Random r(s.seed, c, s.step, 1);
+        double major = w.major[0], peak = 0;
+        int coll = 0, clips = 0;
+        for (int h = 0; h < w.draws; ++h) {
+            int x = r.pick(n), y = r.pick(n - 1);
+            int i = s.index(w, 0, x), j = s.index(w, 0, y + (y >= x));
+            Trial t = trial<kernel>(s, w, i, j, major, r);
+            if (!t.accepted) continue;
             ++coll;
             clips += t.raw > 1;
             peak = fmax(peak, t.raw);
-            if (!t.form) elastic11(s.a, i, j, r);
+            if (t.form)
+                nucleate<kernel>(s, c, i, j, t.er, r);
+            else
+                elastic11(s.a, i, j, r);
         }
-        __syncwarp();
-        if (l == take - 1 && t.form) nucleate<kernel>(s, c, i, j, t.er, r);
-        __syncwarp();
-        base += take;
-    }
-    coll = int(sum(coll));
-    clips = int(sum(clips));
-    for (int i = 16; i; i >>= 1) peak = fmax(peak, __shfl_xor_sync(mask, peak, i));
-    if (!l) {
         w.major[0] = major;
-        tally(s.stats[c], draws, coll, clips, peak);
+        tally(s.stats[c], w.draws, coll, clips, peak);
         s.samples[c].collisions += coll;
     }
 }
@@ -657,17 +623,179 @@ __device__ void react(const Step& s, int c, int i, int j, int a, int b, double e
     if (r.test(eta)) s.a.v[i] = cm - u * double(b);
 }
 
-template <bool mixed, bool rings>
-__global__ __launch_bounds__(128, 5) void collisions(const Step s) {
-    if (tid() >= s.ctrl->mixed) return;
-    int c = s.mixed[tid()];
+__device__ double initial_extended(const Step& s, const Cell& w, const Model& m, int x, int y) {
+    const double t = fmax(1., w.temp);
+    const int key = pair(x, y), ny = w.count[y];
+    int a = lower(x), b = lower(y);
+    double speed = sqrt(8 * kBoltzmann * t * (1. / a + 1. / b) / (pi * m.m1));
+    double estimate = b == 1 ? m.mean11(t) : speed * m.geometric(a, b);
+    // Dissociation has an energetic tail even on the first step
+    // a bin is occupied. Include its thermal scale in the budget.
+    if (!x && y && b <= m.three_body_max_size && m.dimer_dissoc) {
+        double kd = 0;
+        int last = -1;
+        for (int k = 0; k < ny; ++k) {
+            int g = s.a.csize[s.index(w, y, k)];
+            if (g == last) continue;
+            last = g;
+            if (g >= 2 && g <= m.three_body_max_size) {
+                double kc = m.kc(g, t, m.phase_state);
+                kd = fmax(kd, m.kappa(g) * kc * (g == 2 ? 6 : 24));
+            }
+        }
+        estimate += m.kr(t) * kd;
+    }
+    // A rare low-energy TCE pair can dominate a whole cell's
+    // budget long after the pair has reacted. Forget that peak
+    // faster than the thermal tail of persistent cluster bins.
+    const bool singular =
+        !y && m.nucleation_kernel == NucleationKernel::Tce && m.kr_b > -1.5 && m.kr_b < 0;
+    double major = fmax(4 * estimate, (singular ? .5 : .998) * w.major[key]);
+    return major;
+}
+__device__ double initial_pair(const Step& s, const Cell& w, int x, int y) {
+    const int key = pair(x, y);
+    double major = w.major[key];
+    if (!major) {
+        int a = lower(x), b = lower(y);
+        double g = sqrt(8 * kBoltzmann * fmax(1., w.temp) * (1. / a + 1. / b) / (pi * s.m.m1));
+        major = 4 * g * s.m.geometric(a, b);
+    }
+    return major;
+}
+
+// Generate Fisher-Yates swaps by position. Commit only a disjoint prefix of
+// each warp tile. Recomputing a deferred swap with the same position
+// key is essential: drawing a different partner would bias the shuffle.
+__device__ void shuffle_bin(int* list, int n, std::uint64_t seed, int base, int step) {
+    const int l = lane();
+    for (int end = n; end > 1;) {
+        int x = end - 1 - l;
+        Random rng(seed, base + x, step, 8);
+        unsigned range = max(1, x + 1);
+        unsigned bits = rng.next();
+        // Multiply-high with rejection (unbiased even for non-powers of two).
+        if (bits * range < range)
+            while (bits * range < -range % range) bits = rng.next();
+        int y = __umulhi(bits, range);
+        unsigned same = __match_any_sync(mask, y);
+        bool stop = x <= 0 || (same & ((1u << l) - 1)) || (y >= end - warp && x != y);
+        unsigned stops = __ballot_sync(mask, stop);
+        int take = stops ? max(1, __ffs(stops) - 1) : warp;
+        if (l < take) {
+            int tmp = list[x];
+            list[x] = list[y];
+            list[y] = tmp;
+        }
+        __syncwarp();
+        end -= take;
+    }
+}
+
+__device__ int portion(int n, int rank, int parts) {
+    return n / parts + (rank < n % parts);
+}
+
+// Preserve the physical cell volume, thermal state and NTC envelope.
+// A slice owns positions rank + parts*k in each shuffled bin. Sparse
+// pairs retain the full list or use a narrower group in sparse_bath.
+template<bool extended>
+__global__ void partition(const Step s, const Chemistry* chem, const Particle* p) {
+    for (int job = tid() / warp; job < s.ctrl->hot; job += gridDim.x * (block / warp)) {
+        Plan& plan = s.plans[job];
+        const int l = lane(), c = plan.cell, parts = plan.parts;
+        Cell& w = s.cells[c];
+        int base = s.off[c];
+        for (int b = 0; b < bins; ++b) {
+            int n = w.count[b];
+            if (n) shuffle_bin(s.list + w.start + b * w.stride, n, s.seed, base, s.step);
+            base += n;
+        }
+        for (int key = l; key < pairs; key += warp) {
+            int x = 0, y = key;
+            while (y >= bins) y -= bins - ++x;
+            plan.draws[key] = -1;
+            if (w.count[x] < (x == 0 ? min_bath : 1 + (x == y)) * parts ||
+                w.count[y] < (extended && !x ? 1 : parts))
+                continue;
+            double major;
+            if constexpr (extended)
+                major = initial_extended(s, w, chem->m, x, y);
+            else if (key)
+                major = initial_pair(s, w, x, y);
+            else
+                major = w.major[0] ? w.major[0] : 2.5 * s.m.mean11(fmax(1., w.temp));
+            w.major[key] = major;
+            Random r(s.seed, c * pairs + key, s.step, 9);
+            plan.draws[key] = budget(s, w, x, y, major, r);
+        }
+        __syncwarp();
+        for (int rank = l; rank < parts; rank += warp) {
+            const int u = plan.begin + rank;
+            Cell& a = s.cells[u];
+            a.pitch = parts;
+            a.start = w.start + rank;
+            a.stride = w.stride;
+            a.sequence = s.off[c] + rank;
+            a.plan = job;
+            a.draws = portion(max(0, plan.draws[0]), rank, parts);
+            a.temp = w.temp;
+            a.factor = w.factor;
+            a.formation = w.formation;
+            a.third_body = w.third_body;
+            a.delta = a.born = a.tail = 0;
+            for (int b = 0; b < bins; ++b) a.count[b] = portion(w.count[b], rank, parts);
+            a.available = a.count[0];
+            if constexpr (extended) {
+                int nc = 0;
+                if (w.carriers)
+                    for (int j = 0; j < a.available; ++j)
+                        nc += p[s.index(a, 0, j)].species != chem->m.condensable_species;
+                a.carriers = nc;
+            } else
+                a.diss = w.diss;
+            a.major[0] = w.major[0];
+            if constexpr (extended)
+                for (int y = 1; y < bins; ++y)
+                    if (w.count[y] < parts) a.major[y] = w.major[y];
+            s.stats[u] = {};
+            auto& z = s.samples[u];
+            z.nuc = z.stick = z.coal = z.evap = z.collisions = 0;
+        }
+    }
+}
+
+// Stride the full candidate timeline. Restarting the RRK clock at the
+// midpoint in every one-draw slice changes the evaporation competition.
+struct Proposals {
+    double major;
+    int total, first = 0, stride = 1;
+
+    template<bool partial> __device__ bool begin(const Step& s, int c, int key) {
+        const int id = s.cells[c].plan;
+        if constexpr (!partial) return id < 0 || s.plans[id].draws[key] < 0;
+        const auto& plan = s.plans[id];
+        total = plan.draws[key];
+        if (total < 0) return false;
+        major = s.cells[plan.cell].major[key];
+        first = c - plan.begin;
+        stride = plan.parts;
+        return true;
+    }
+    __device__ int count() const { return portion(total, first, stride); }
+    __device__ double time(double dt, int k) const {
+        return dt * (first + stride * k + .5) / total;
+    }
+};
+
+template<bool mixed, bool rings, bool partial> __device__ void pair_pass(const Step& s, int c) {
     Cell& w = s.cells[c];
-    Random r(s.seed, c, s.step, mixed ? 3 : 4);
+    Random r(s.seed, s.stream(c), s.step, (mixed ? 3 : 4) + (partial ? 8 : 0));
     int coll = 0;
     double weighted = 0;
-// Fixed bin membership and proposal counts. Tombstones reject, new
-// products join the lists at the next step. Advance each selected
-// cluster's own Poisson clock before computing the collision energy.
+    // Fixed bin membership and proposal counts. Tombstones reject, new
+    // products join the lists at the next step. Advance each selected
+    // cluster's own Poisson clock before computing the collision energy.
 #pragma unroll 1
     for (int x = mixed ? 0 : 1; x < (mixed ? 1 : bins); ++x) {
         int nx = w.count[x];
@@ -677,20 +805,20 @@ __global__ __launch_bounds__(128, 5) void collisions(const Step s) {
             int ny = w.count[y];
             if (ny < 1 + (x == y)) continue;
             int key = pair(x, y);
-            double major = w.major[key];
-            if (!major) {
-                int a = lower(x), b = lower(y);
-                double g =
-                    sqrt(8 * kBoltzmann * fmax(1., w.temp) * (1. / a + 1. / b) / (pi * s.m.m1));
-                major = 4 * g * s.m.geometric(a, b);
+            Proposals trials;
+            if (!trials.begin<partial>(s, c, key)) continue;
+            if constexpr (!partial) {
+                trials.major = initial_pair(s, w, x, y);
+                trials.total = budget(s, w, x, y, trials.major, r);
             }
-            int draws = budget(s, w, x, y, major, r);
-            s.stats[c].attempts += draws;
-            for (int h = 0; h < draws; ++h) {
+            const int local = trials.count();
+            double major = trials.major;
+            s.stats[c].attempts += local;
+            for (int k = 0; k < local; ++k) {
                 int u = r.pick(nx), v = r.pick(ny - (x == y));
                 int i = s.index(w, x, u), j = s.index(w, y, v + (x == y && v >= u));
                 if (!s.a.csize[i] || !s.a.csize[j]) continue;
-                double t = s.dt * (h + .5) / draws;
+                double t = trials.time(s.dt, k);
                 if constexpr (!mixed) advance(s, c, i, t, r, s.m);
                 advance(s, c, j, t, r, s.m);
                 int a = mixed ? 1 : s.a.csize[i], b = s.a.csize[j];
@@ -720,8 +848,17 @@ __global__ __launch_bounds__(128, 5) void collisions(const Step s) {
     s.samples[c].collisions += rings ? weighted : double(coll);
 }
 
-// Extended kinetics has one writer per cell, including the spectator and
-// both mode mirrors. All indices refer to the frozen CSR until scatter.
+template<bool rings, bool partial> __global__ void collisions(const Step s) {
+    for (int job = tid(); job < (partial ? s.ctrl->slices : s.ctrl->mixed);
+         job += blockDim.x * gridDim.x) {
+        int c = partial ? s.capacity_cells + job : s.mixed[job];
+        pair_pass<true, rings, partial>(s, c);
+        pair_pass<false, rings, partial>(s, c);
+    }
+}
+
+// Extended kinetics has exclusive access to its slice, including the
+// spectator and both mode mirrors. Indices refer to the frozen CSR.
 struct ReactionCell {
     const Step& s;
     Particle* p;
@@ -734,6 +871,17 @@ struct ReactionCell {
     // The same efficiency multiplies the reverse rate against this species.
     __device__ double eligible(int b) const {
         return w.available - w.carriers - 1 - (b == 1) + chem.m.carrier_efficiency * w.carriers;
+    }
+    // Conditional on the selected condensable pair, each remaining
+    // monomer is in this slice with probability (local-excl)/(full-excl).
+    // Invert that sampling fraction only for the forward density. The
+    // actual spectator selection always uses live, local candidates.
+    __device__ double bath(int b) const {
+        double n = eligible(b);
+        if (w.pitch == 1 || n <= 0) return n;
+        int exclude = 1 + (b == 1);
+        int full = s.cells[s.plans[w.plan].cell].count[0];
+        return n * (full - exclude) / (w.count[0] - exclude);
     }
     __device__ int spectator(int i, int j, int b) const {
         const Model& m = chem.m;
@@ -884,7 +1032,7 @@ struct ReactionCell {
             // same Gamma(3/2) law for all reduced masses. The 1/2 pair
             // symmetry belongs only to the identical A+A encounter.
             double unit = w.factor / s.dt;
-            double prob = s.rates.P_dim_raw(s.m, er, unit * eligible(b), w.formation);
+            double prob = s.rates.P_dim_raw(s.m, er, unit * bath(b), w.formation);
             kf = s.rates.rate11(s.m, 4 * er / m.m1) * prob * m.kappa(b + 1) *
                  (b == 1 ? 1. : .5) * s.a.cwfac[j] / m.weight(bin(b + 1));
         }
@@ -905,158 +1053,434 @@ struct ReactionCell {
         ++s.stats[c].collisions;
         s.samples[c].collisions += rings ? s.a.cwfac[j] : 1.;
         const Velocity cm = center_of_mass(s.a.v[i], ma, s.a.v[j], mb);
-        if (test < kf) form(i, j, b, er, cm);
-        else if (test < kf + kd) dissociate(i, j, b, cm, split);
-        else binary(i, j, a, b, ma, mb, er, cm);
+        if (test < kf)
+            form(i, j, b, er, cm);
+        else if (test < kf + kd)
+            dissociate(i, j, b, cm, split);
+        else
+            binary(i, j, a, b, ma, mb, er, cm);
     }
 };
 
-__global__ void extended_collisions(const Step s, Particle* p, const Chemistry* chem, bool rings) {
-    if (tid() >= s.ctrl->active) return;
-    int c = s.active[tid()];
-    Cell& w = s.cells[c];
-    Random r(s.seed, c, s.step, 7);
-    ReactionCell cell{s, p, *chem, c, w, r};
-    const Model& m = chem->m;
-    const double t = fmax(1., w.temp);
-#pragma unroll 1
-    for (int x = 0; x < bins; ++x) {
-        int nx = w.count[x];
-        if (!nx) continue;
-#pragma unroll 1
-        for (int y = x; y < bins; ++y) {
-            int ny = w.count[y];
-            if (ny <= (x == y)) continue;
-            int key = pair(x, y);
-            int a = lower(x), b = lower(y);
-            double speed = sqrt(8 * kBoltzmann * t * (1. / a + 1. / b) / (pi * m.m1));
-            double estimate = b == 1 ? m.mean11(t) : speed * m.geometric(a, b);
-            // Dissociation has an energetic tail even on the first step
-            // a bin is occupied. Include its thermal scale in the budget.
-            if (!x && y && b <= m.three_body_max_size && m.dimer_dissoc) {
-                double kd = 0;
-                for (int k = 0; k < ny; ++k) {
-                    int g = s.a.csize[s.index(w, y, k)];
-                    if (g >= 2 && g <= m.three_body_max_size) {
-                        double kc = m.kc(g, t, m.phase_state);
-                        kd = fmax(kd, m.kappa(g) * kc * (g == 2 ? 6 : 24));
+// Commit the longest conflict-free prefix of a warp of NTC proposals.
+// Retry the first conflicting pair, so a particle selected twice is not
+// biased out of the distribution. Third-body access is exclusive.
+template<NucleationKernel kernel, bool extended = false>
+__global__ void dense_monomers(const Step s, Particle* p, const Chemistry* chem) {
+    __shared__ int owner[512];
+    // One warp per CTA. No other slice touches the ownership table.
+    int job = blockIdx.x, l = lane();
+    const int normal = extended ? 0 : s.ctrl->dense;
+    for (; job < normal + s.ctrl->slices; job += gridDim.x) {
+        int c = job < normal ? s.dense[job] : s.capacity_cells + job - normal;
+        Cell& w = s.cells[c];
+        int n = w.count[0], draws = w.draws;
+        if (!draws) continue;
+        Random r(s.seed, int(unsigned(s.stream(c)) * warp + l), s.step, c < s.nc ? 2 : 10);
+        int coll = 0, clips = 0;
+        double major = w.major[0], peak = 0;
+        int x = 0, y = 0;
+        bool retry = false;
+        for (int base = 0; base < draws;) {
+            if (l || !retry) {
+                x = r.pick(n);
+                y = r.pick(n - 1);
+                y += y >= x;
+            }
+            int i = s.index(w, 0, x), j = s.index(w, 0, y);
+            atomicExch(owner + x % 512, 32);
+            atomicExch(owner + y % 512, 32);
+            __syncwarp();
+            atomicMin(owner + x % 512, l);
+            atomicMin(owner + y % 512, l);
+            __syncwarp();
+            bool conflict = owner[x % 512] < l || owner[y % 512] < l;
+            unsigned conflicts = __ballot_sync(mask, conflict);
+            int width = min(draws - base, conflicts ? __ffs(conflicts) - 1 : 32);
+            double next = major;
+            Trial t{};
+            if (l < width) {
+                if constexpr (extended) {
+                    if (s.a.csize[i] && s.a.csize[j]) {
+                        ReactionCell cell{s, p, *chem, c, w, r};
+                        int si = p[i].species, sj = p[j].species;
+                        const double ma = chem->sp[si].mass, mb = chem->sp[sj].mass;
+                        double cr2 = (s.a.v[i] - s.a.v[j]).norm2();
+                        t.er = .5 * (ma * mb / (ma + mb)) * cr2;
+                        double kf = 0;
+                        if (si == chem->m.condensable_species && sj == si && cell.eligible(1) > 0)
+                            kf = s.rates.rate11(s.m, 4 * t.er / s.m.m1) *
+                                 s.rates.P_dim_raw(s.m, t.er, w.factor / s.dt * cell.bath(1),
+                                                   w.formation) /
+                                 s.m.weight(1);
+                        double rate = chem->rate(si, sj, cr2) + kf;
+                        next = fmax(next, rate);
+                        double test = r.open() * next;
+                        t.raw = kf / next;
+                        t.accepted = test < rate;
+                        t.form = test < kf;
                     }
+                } else
+                    t = trial<kernel>(s, w, i, j, next, r);
+            }
+            unsigned stops = __ballot_sync(mask, t.form || next > major);
+            int take = stops ? __ffs(stops) : width;
+            major = __shfl_sync(mask, next, take - 1);
+            retry = !stops && take < 32;
+            int ax = __shfl_sync(mask, x, take % 32), ay = __shfl_sync(mask, y, take % 32);
+            if (!l) {
+                x = ax;
+                y = ay;
+            }
+            if constexpr (extended)
+                if (l < take) peak = fmax(peak, t.raw);
+            if (l < take && t.accepted) {
+                ++coll;
+                clips += t.raw > 1;
+                peak = fmax(peak, t.raw);
+                if (!t.form) {
+                    if constexpr (extended) {
+                        ReactionCell cell{s, p, *chem, c, w, r};
+                        double ma = chem->sp[p[i].species].mass, mb = chem->sp[p[j].species].mass;
+                        cell.binary(i, j, 1, 1, ma, mb, t.er,
+                                    center_of_mass(s.a.v[i], ma, s.a.v[j], mb));
+                    } else
+                        elastic11(s.a, i, j, r);
                 }
-                estimate += m.kr(t) * kd;
             }
-            // A rare low-energy TCE pair can dominate a whole cell's
-            // budget long after the pair has reacted. Forget that peak
-            // faster than the thermal tail of persistent cluster bins.
-            const bool singular = !y && m.nucleation_kernel == NucleationKernel::Tce &&
-                                  m.kr_b > -1.5 && m.kr_b < 0;
-            double major = fmax(4 * estimate, (singular ? .5 : .998) * w.major[key]);
-            int draws = budget(s, w, x, y, major, r);
-            s.stats[c].attempts += draws;
-            for (int h = 0; h < draws; ++h) {
-                int u = r.pick(nx), v = r.pick(ny - (x == y));
-                int i = s.index(w, x, u), j = s.index(w, y, v + (x == y && v >= u));
-                cell.encounter(i, j, s.dt * (h + .5) / draws, major, rings);
+            __syncwarp();
+            if (l == take - 1 && t.form) {
+                if constexpr (extended) {
+                    ReactionCell cell{s, p, *chem, c, w, r};
+                    cell.form(i, j, 1, t.er, (s.a.v[i] + s.a.v[j]) * .5);
+                } else
+                    nucleate<kernel>(s, c, i, j, t.er, r);
             }
-            w.major[key] = major;
+            __syncwarp();
+            base += take;
+        }
+        coll = int(sum(coll));
+        clips = int(sum(clips));
+        for (int i = 16; i; i >>= 1) peak = fmax(peak, __shfl_xor_sync(mask, peak, i));
+        if (!l) {
+            w.major[0] = major;
+            tally(s.stats[c], draws, coll, clips, peak);
+            s.samples[c].collisions += coll;
+        }
+        __syncwarp();
+    }
+}
+
+template<bool partial>
+__global__ void extended_collisions(const Step s, Particle* p, const Chemistry* chem, bool rings) {
+    for (int job = tid(); job < (partial ? s.ctrl->slices : s.ctrl->active);
+         job += blockDim.x * gridDim.x) {
+        int c = partial ? s.capacity_cells + job : s.active[job];
+        Cell& w = s.cells[c];
+        Random r(s.seed, s.stream(c), s.step, partial ? 13 : 7);
+        ReactionCell cell{s, p, *chem, c, w, r};
+        const Model& m = chem->m;
+#pragma unroll 1
+        for (int x = 0; x < bins; ++x) {
+            int nx = w.count[x];
+            if (!nx) continue;
+#pragma unroll 1
+            for (int y = x; y < bins; ++y) {
+                int ny = w.count[y];
+                if (ny <= (x == y)) continue;
+                int key = pair(x, y);
+                if constexpr (partial) {
+                    if (!key || (!x && s.cells[s.plans[w.plan].cell].count[y] < w.pitch)) continue;
+                }
+                Proposals trials;
+                if (!trials.begin<partial>(s, c, key)) continue;
+                if constexpr (!partial) {
+                    trials.major = initial_extended(s, w, m, x, y);
+                    trials.total = budget(s, w, x, y, trials.major, r);
+                }
+                const int local = trials.count();
+                double major = trials.major;
+                s.stats[c].attempts += local;
+                for (int k = 0; k < local; ++k) {
+                    int u = r.pick(nx), v = r.pick(ny - (x == y));
+                    int i = s.index(w, x, u), j = s.index(w, y, v + (x == y && v >= u));
+                    cell.encounter(i, j, trials.time(s.dt, k), major, rings);
+                }
+                w.major[key] = major;
+            }
         }
     }
 }
 
-template<bool extended>
-__global__ void evaporate(const Step s, const Chemistry* chem) {
-    if (tid() >= s.ctrl->mixed) return;
-    int c = s.mixed[tid()];
-    Cell& w = s.cells[c];
-    Random r(s.seed, c, s.step, 5);
-#pragma unroll 1
-    for (int b = 1; b < bins; ++b)
-        for (int k = 0; k < w.count[b]; ++k) {
-            int i = s.index(w, b, k);
-            if constexpr (extended) advance(s, c, i, s.dt, r, chem->m);
-            else advance(s, c, i, s.dt, r, s.m);
+// A few dimers can dominate a reservoir cell even when they cannot
+// fill all its slices. Redistribute *all* monomers over the smaller
+// partner population. Only this warp touches the cell in this pass.
+__global__ void sparse_bath(const Step s, Particle* p, const Chemistry* chem, bool rings) {
+    for (int job = blockIdx.x; job < s.ctrl->hot; job += gridDim.x) {
+        const auto& plan = s.plans[job];
+        Cell& parent = s.cells[plan.cell];
+        int n = parent.count[0], rank = lane();
+        for (int y = 1; y < bins; ++y) {
+            int ny = parent.count[y], total = plan.draws[y];
+            if (ny >= plan.parts || total <= 0) continue;
+            int width = min(warp, ny);
+            if (rank < width) {
+                int c = plan.begin + rank;
+                Cell& w = s.cells[c];
+                int nx = portion(n, rank, width), nc = portion(ny, rank, width);
+                w.pitch = width;
+                w.count[0] = nx;
+                int live = 0, carriers = 0;
+                for (int k = 0; k < nx; ++k) {
+                    int i = s.index(w, 0, k);
+                    live += s.a.csize[i] != 0;
+                    if (parent.carriers) carriers += p[i].species != chem->m.condensable_species;
+                }
+                w.available = live;
+                w.carriers = carriers;
+                Random r(s.seed ^ 0xB8475196AD3EC579ULL, w.sequence * bins + y, s.step, 1);
+                ReactionCell cell{s, p, *chem, c, w, r};
+                double major = parent.major[y];
+                // With only one or two partners per lane, equal trial counts
+                // systematically shorten survival. Keep the full-cell draws
+                // with replacement. Each lane skips to its own next index
+                // in the same deterministic stream, then reacts in parallel.
+                Random owners(s.seed ^ 0x53AB8949E4610D75ULL, plan.cell * bins + y, s.step, 2);
+                if (!rank) s.stats[c].attempts += total; // includes tombstones
+                for (int k = 0; k < total;) {
+                    int dest;
+                    do {
+                        dest = owners.pick(ny);
+                        ++k;
+                    } while (k < total && (dest & (warp - 1)) != rank);
+                    if ((dest & (warp - 1)) != rank) break;
+                    int j = s.index(w, y, dest / warp);
+                    if (nc == 1 && !s.a.csize[j]) break;
+                    int i = s.index(w, 0, r.pick(nx));
+                    cell.encounter(i, j, s.dt * (k - .5) / total, major, rings);
+                }
+                w.major[y] = major;
+                w.pitch = plan.parts;
+                w.count[0] = portion(n, rank, plan.parts);
+            }
+            __syncwarp();
         }
+    }
+}
+
+template<bool extended> __global__ void evaporate(const Step s, const Chemistry* chem) {
+    for (int job = tid(); job < s.ctrl->mixed + s.ctrl->slices; job += blockDim.x * gridDim.x) {
+        int c = job < s.ctrl->mixed ? s.mixed[job] : s.capacity_cells + job - s.ctrl->mixed;
+        Cell& w = s.cells[c];
+        if (c < s.nc && w.plan >= 0) continue;
+        Random r(s.seed, s.stream(c), s.step, c < s.nc ? 5 : 14);
+#pragma unroll 1
+        for (int b = 1; b < bins; ++b)
+            for (int k = 0; k < w.count[b]; ++k) {
+                int i = s.index(w, b, k);
+                if constexpr (extended)
+                    advance(s, c, i, s.dt, r, chem->m);
+                else
+                    advance(s, c, i, s.dt, r, s.m);
+            }
+    }
 }
 
 __global__ void tiers(const Step s) {
-    if (tid() >= s.ctrl->mixed) return;
-    int c = s.mixed[tid()];
-    Cell& w = s.cells[c];
-    Random r(s.seed, c, s.step, 6);
-    for (int b = 1; b < bins; ++b) {
-        for (int k = 0; k < w.count[b]; ++k) {
-            int i = s.index(w, b, k), n = s.a.csize[i];
-            if (!n) continue;
-            int tier = s.m.target(n, b);
-            double weight = s.m.weight(tier);
-            double ratio = s.a.cwfac[i] / weight;
-            if (ratio > s.cap) {
-                atomicExch(&s.ctrl->error, 1);
-                return;
+    for (int job = tid(); job < s.ctrl->mixed + s.ctrl->slices; job += blockDim.x * gridDim.x) {
+        int c = job < s.ctrl->mixed ? s.mixed[job] : s.capacity_cells + job - s.ctrl->mixed;
+        Cell& w = s.cells[c];
+        if (c < s.nc && w.plan >= 0) continue;
+        Random r(s.seed, s.stream(c), s.step, c < s.nc ? 6 : 15);
+        for (int b = 1; b < bins; ++b) {
+            for (int k = 0; k < w.count[b]; ++k) {
+                int i = s.index(w, b, k), n = s.a.csize[i];
+                if (!n) continue;
+                int tier = s.m.target(n, b);
+                double weight = s.m.weight(tier);
+                double ratio = s.a.cwfac[i] / weight;
+                if (ratio > s.cap) {
+                    atomicExch(&s.ctrl->error, 1);
+                    return;
+                }
+                int copies = int(ratio) + r.test(ratio - floor(ratio));
+                if (ratio < 1) {
+                    if (copies)
+                        ++s.stats[c].kept;
+                    else
+                        ++s.stats[c].killed;
+                }
+                if (!copies) {
+                    s.kill(w, i);
+                    continue;
+                }
+                s.a.ctier[i] = tier;
+                s.a.cwfac[i] = weight;
+                s.copies[i] = copies;
+                w.delta += copies - 1;
+                if (w.delta > s.cap) {
+                    atomicExch(&s.ctrl->error, 1);
+                    return;
+                }
+                s.stats[c].clones += copies - 1;
             }
-            int copies = int(ratio) + r.test(ratio - floor(ratio));
-            if (ratio < 1) {
-                if (copies)
-                    ++s.stats[c].kept;
-                else
-                    ++s.stats[c].killed;
-            }
-            if (!copies) {
-                s.kill(w, i);
-                continue;
-            }
-            s.a.ctier[i] = tier;
-            s.a.cwfac[i] = weight;
-            s.copies[i] = copies;
-            w.delta += copies - 1;
-            if (w.delta > s.cap) {
-                atomicExch(&s.ctrl->error, 1);
-                return;
-            }
-            s.stats[c].clones += copies - 1;
         }
     }
 }
+// One warp owns the physical cell. No global atomics on majorants,
+// statistics or product tails. Product chains stay independent: a scan
+// gives each chain a deterministic range after the parent products.
+__global__ void merge_hot(const Step s) {
+    for (int job = tid() / warp; job < s.ctrl->hot; job += gridDim.x * (block / warp)) {
+        const auto& plan = s.plans[job];
+        int c = plan.cell, l = lane(), offset = 0;
+        Cell& w = s.cells[c];
+        Count delta = 0;
+        Counters a{};
+        double nuc = 0, stick = 0, coal = 0, evap = 0, coll = 0;
+        for (int i = 0; i < plan.parts; i += warp) {
+            int u = plan.begin + i + l;
+            bool valid = i + l < plan.parts;
+            int end = prefix(valid ? s.cells[u].born : 0);
+            if (valid) {
+                Cell& slice = s.cells[u];
+                slice.draws = offset + end - slice.born;
+                delta += slice.delta;
+                auto& z = s.samples[u];
+                nuc += z.nuc;
+                stick += z.stick;
+                coal += z.coal;
+                evap += z.evap;
+                coll += z.collisions;
+                auto& b = s.stats[u];
+                a.attempts += b.attempts;
+                a.collisions += b.collisions;
+                a.nuc += b.nuc;
+                a.stick += b.stick;
+                a.coal += b.coal;
+                a.evap += b.evap;
+                a.heat += b.heat;
+                a.diss += b.diss;
+                a.kept += b.kept;
+                a.killed += b.killed;
+                a.clones += b.clones;
+                a.clips += b.clips;
+                a.peak = fmax(a.peak, b.peak);
+            }
+            offset += __shfl_sync(mask, end, 31);
+        }
+        for (int key = l; key < pairs; key += warp) {
+            if (plan.draws[key] < 0) continue;
+            double major = w.major[key];
+            for (int i = 0; i < plan.parts; ++i)
+                major = fmax(major, s.cells[plan.begin + i].major[key]);
+            w.major[key] = major;
+        }
+        auto add = [l](auto& dst, auto value) {
+            for (int i = 16; i; i >>= 1) value += __shfl_down_sync(mask, value, i);
+            if (!l) dst += value;
+        };
+        auto& b = s.stats[c];
+        add(b.attempts, a.attempts);
+        add(b.collisions, a.collisions);
+        add(b.nuc, a.nuc);
+        add(b.stick, a.stick);
+        add(b.coal, a.coal);
+        add(b.evap, a.evap);
+        add(b.heat, a.heat);
+        add(b.diss, a.diss);
+        add(b.kept, a.kept);
+        add(b.killed, a.killed);
+        add(b.clones, a.clones);
+        add(b.clips, a.clips);
+        auto& z = s.samples[c];
+        add(z.nuc, nuc);
+        add(z.stick, stick);
+        add(z.coal, coal);
+        add(z.evap, evap);
+        add(z.collisions, coll);
+        for (int i = 16; i; i >>= 1) {
+            delta += __shfl_down_sync(mask, delta, i);
+            a.peak = fmax(a.peak, __shfl_down_sync(mask, a.peak, i));
+        }
+        if (!l) {
+            b.peak = fmax(b.peak, a.peak);
+            delta += w.delta;
+            if (delta > s.cap - w.stride)
+                atomicExch(&s.ctrl->error, 1);
+            else
+                w.delta = int(delta);
+        }
+    }
+}
+
 __global__ void lengths(const Step s, int* count) {
     int c = tid();
     if (c >= s.nc) return;
     int n = s.off[c + 1] - s.off[c];
     count[c] = n ? n + s.cells[c].delta : 0;
 }
-__global__ void scatter(const Step s, Arrays alt, const Particle* p, Particle* out, int* off) {
-    int job = tid() / warp, l = lane();
-    if (job >= s.ctrl->active) return;
-    int c = s.active[job];
-    const Cell& w = s.cells[c];
-    int dst = off[c];
-    for (int base = s.off[c]; base < s.off[c + 1]; base += 32) {
-        int i = base + l, n = 0;
-        if (i < s.off[c + 1] && s.a.csize[i]) n = s.m.tiered && s.a.ctier[i] ? s.copies[i] : 1;
-        int end = prefix(n);
-        if (n) {
-            State q = s.a.get(i);
-            if (!s.m.tiered) q.ctier = bin(q.csize);
-            auto particle = p[i];
-            mirror(particle, q.v);
-            for (int k = dst + end - n; k < dst + end; ++k) {
-                alt.put(k, q);
-                out[k] = particle;
+template<bool tiered>
+__global__ void scatter(const Step s, Arrays alt, const Particle* __restrict__ p,
+                        Particle* __restrict__ out, const int* __restrict__ off) {
+    int l = lane();
+    for (int job = tid() / warp; job < s.ctrl->active; job += gridDim.x * (block / warp)) {
+        int c = s.active[job];
+        const Cell& w = s.cells[c];
+        int dst = off[c];
+        const int last = s.off[c + 1];
+        for (int base = s.off[c]; base < last; base += warp) {
+            int i = base + l;
+            int size = i < last ? s.a.csize[i] : 0;
+            int n = size ? 1 : 0;
+            int end;
+            if constexpr (tiered) {
+                if (size && s.a.ctier[i]) n = s.copies[i];
+                end = prefix(n);
+            } else {
+                end = __popc(__ballot_sync(mask, n) & (mask >> (31 - l)));
+            }
+            if (n) {
+                State q = s.a.get(i);
+                auto particle = p[i];
+                mirror(particle, q.v);
+                if constexpr (!tiered) {
+                    q.ctier = bin(size);
+                    alt.put(dst + end - 1, q);
+                    out[dst + end - 1] = particle;
+                } else {
+                    for (int k = dst + end - n; k < dst + end; ++k) {
+                        alt.put(k, q);
+                        out[k] = particle;
+                    }
+                }
+            }
+            dst += __shfl_sync(mask, end, 31);
+        }
+        auto emit = [&](const Cell& src, int dest, int lane, int width) {
+            int tail = src.tail;
+            for (int j = src.born; j > 0;) {
+                int size = (j - 1) % chunk + 1;
+                j -= size;
+                for (int h = lane; h < size; h += width) {
+                    auto q = s.products[tail + h];
+                    int k = dest + j + h, b = bin(q.size);
+                    auto particle = p[q.source];
+                    mirror(particle, q.v);
+                    alt.put(k, {q.v, q.eint, s.m.weight(b), q.size, b});
+                    out[k] = particle;
+                }
+                tail = s.products[tail].prev;
+            }
+        };
+        emit(w, dst, l, warp);
+        if (w.plan >= 0) {
+            const auto& plan = s.plans[w.plan];
+            for (int i = l; i < plan.parts; i += warp) {
+                const Cell& slice = s.cells[plan.begin + i];
+                emit(slice, dst + w.born + slice.draws, 0, 1);
             }
         }
-        dst += __shfl_sync(mask, end, 31);
-    }
-    int tail = w.tail;
-    for (int j = w.born; j > 0;) {
-        int size = (j - 1) % chunk + 1;
-        j -= size;
-        if (l < size) {
-            auto q = s.products[tail + l];
-            int k = dst + j + l, b = bin(q.size);
-            auto particle = p[q.source];
-            mirror(particle, q.v);
-            alt.put(k, {q.v, q.eint, s.m.weight(b), q.size, b});
-            out[k] = particle;
-        }
-        tail = s.products[tail].prev;
     }
 }
 // Saturation makes the scan safe even for pathological clone ratios.
@@ -1235,7 +1659,10 @@ __global__ void station_histogram(Arrays a, const Particle* p, int n, Grid g, bo
 } // namespace
 
 std::size_t Workspace::per_slot() {
-    return 2 * sizeof(State) + (bins + 1) * sizeof(int) + sizeof(double) + sizeof(Product);
+    constexpr auto partial =
+        sizeof(Cell) + sizeof(Counters) + sizeof(Sample) + chunk * sizeof(Product);
+    return 2 * sizeof(State) + (bins + 1) * sizeof(int) + sizeof(double) + sizeof(Product) +
+           (partial + grain - 1) / grain + (sizeof(Plan) + hot_min - 1) / hot_min;
 }
 std::size_t Workspace::per_cell(bool mixture) {
     return sizeof(Cell) + chunk * sizeof(Product) + 4 * sizeof(int) + sizeof(Counters) +
@@ -1244,8 +1671,8 @@ std::size_t Workspace::per_cell(bool mixture) {
 std::size_t Workspace::fixed(int cap, int nc, const Model& m, bool mixture) {
     const auto reg_bytes =
         m.nucleation_kernel == NucleationKernel::Regularized ? sizeof(Regularization) : 0;
-    return (mixture || m.extended() ? sizeof(Chemistry) : 0) + reg_bytes + scan_bytes(cap, nc) + sizeof(Table) * nt + sizeof(Control) +
-           chunk * sizeof(Product) + sizeof(int) + 8192;
+    return (mixture || m.extended() ? sizeof(Chemistry) : 0) + reg_bytes + scan_bytes(cap, nc) +
+           sizeof(Table) * nt + sizeof(Control) + chunk * sizeof(Product) + sizeof(int) + 8192;
 }
 // Axisymmetric standard gas uses the same FP64 transport, sort and wire
 // records, without allocating the chemistry tables or reaction scratch.
@@ -1280,15 +1707,17 @@ void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream
     active = arena.carve<int>(nc);
     dense = arena.carve<int>(nc);
     mixed = arena.carve<int>(nc);
-    work = arena.carve<Cell>(nc);
-    stats = arena.carve<Counters>(nc);
-    samples = arena.carve<Sample>(nc);
+    const int slots = nc + n / grain;
+    plans = arena.carve<Plan>(n / hot_min);
+    work = arena.carve<Cell>(slots);
+    stats = arena.carve<Counters>(slots);
+    samples = arena.carve<Sample>(slots);
     if (csd_values) {
         csd = arena.carve<double>(csd_values);
         check(cudaMemsetAsync(csd, 0, sizeof(double) * csd_values, stream));
     }
     moments = arena.carve<Moments>(nc);
-    product = arena.carve<Product>(n + chunk * (nc + 1));
+    product = arena.carve<Product>(n + chunk * (slots + 1));
     control = arena.carve<Control>(1);
     table = arena.carve<Table>(nt);
     if (m.nucleation_kernel == NucleationKernel::Regularized) {
@@ -1362,12 +1791,24 @@ void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc
                      const float* fraction, double density, double dt, std::uint64_t seed, int it,
                      cudaStream_t stream, const double* cell_density) {
     if (!nc) return;
-    Step s{cur,    off,     {fraction}, work, control, product, list,  copies,
-           active, dense,   mixed,    time, stats,   samples, table, model,
-           rates,  density, dt,       seed, it,      nc,      cap};
+    Step s{cur,     off,   {fraction}, work,    control,
+           product, list,  copies,     active,  dense,
+           mixed,   time,  stats,      samples, table,
+           model,   rates, density,    dt,      seed,
+           it,      nc,    cells,      cap,     split_hot ? plans : nullptr};
     // Error is sticky across asynchronous steps.
     check(cudaMemsetAsync(control, 0, offsetof(Control, error), stream));
+    // Only prepare and the CSR lengths and offsets require the entire grid.
+    // Grid-stride consumers read device queue lengths. The caps bound
+    // empty blocks even on vacuum-filled domains, without a D2H fence.
     int teams = blocks(nc * warp);
+    const bool split = split_hot && cap >= (chemistry ? hot_min : legacy_min);
+    int hot = std::min(512, blocks(std::min(nc, cap / hot_min) * warp));
+    int batches = std::min(2048, cap / grain);
+    int work_blocks = std::min(512, blocks(nc + (split ? cap / grain : 0)));
+    int split_blocks = std::min(2048, std::max(1, (cap / grain + warp - 1) / warp));
+    int active_blocks = std::min(8192, teams);
+    int cell_blocks = std::min(512, blocks(nc));
     auto collide = [&]<bool rings>() {
         if constexpr (rings) s.cell_density = cell_density;
         // Dispatch once per step. No kernel selection or normalization
@@ -1375,11 +1816,22 @@ void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc
         auto form = [&]<NucleationKernel kernel>() {
             if (chemistry) {
                 prepare<rings, kernel, true><<<teams, block, 0, stream>>>(s, reg, chemistry, p);
+                if (split) {
+                    partition<true><<<hot, block, 0, stream>>>(s, chemistry, p);
+                    dense_monomers<NucleationKernel::Tce, true>
+                        <<<batches, warp, 0, stream>>>(s, p, chemistry);
+                    extended_collisions<true>
+                        <<<split_blocks, warp, 0, stream>>>(s, p, chemistry, rings);
+                    sparse_bath<<<std::min(2048, hot * 4), warp, 0, stream>>>(s, p, chemistry,
+                                                                              rings);
+                }
                 return;
             }
             prepare<rings, kernel><<<teams, block, 0, stream>>>(s, reg, nullptr, nullptr);
-            monomers<kernel><<<blocks(nc), block, 0, stream>>>(s);
-            dense_monomers<kernel><<<teams, block, 0, stream>>>(s);
+            if (split) partition<false><<<hot, block, 0, stream>>>(s, nullptr, nullptr);
+            monomers<kernel><<<cell_blocks, block, 0, stream>>>(s);
+            dense_monomers<kernel>
+                <<<std::max(batches, active_blocks), warp, 0, stream>>>(s, nullptr, nullptr);
         };
         using K = NucleationKernel;
         switch (model.nucleation_kernel) {
@@ -1388,36 +1840,46 @@ void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc
         default: form.template operator()<K::Tce>(); break;
         }
         if (chemistry) {
-            extended_collisions<<<blocks(nc), block, 0, stream>>>(s, p, chemistry, rings);
+            extended_collisions<false><<<cell_blocks, block, 0, stream>>>(s, p, chemistry, rings);
             return;
         }
-        collisions<true, rings><<<blocks(nc), block, 0, stream>>>(s);
-        collisions<false, rings><<<blocks(nc), block, 0, stream>>>(s);
+        if (split) collisions<rings, true><<<split_blocks, warp, 0, stream>>>(s);
+        collisions<rings, false><<<cell_blocks, block, 0, stream>>>(s);
     };
-    if (cell_density) collide.operator()<true>();
-    else collide.operator()<false>();
+    if (cell_density)
+        collide.operator()<true>();
+    else
+        collide.operator()<false>();
     if (model.evaporation) {
-        if (chemistry) evaporate<true><<<blocks(nc), block, 0, stream>>>(s, chemistry);
-        else evaporate<false><<<blocks(nc), block, 0, stream>>>(s, nullptr);
+        if (chemistry)
+            evaporate<true><<<work_blocks, block, 0, stream>>>(s, chemistry);
+        else
+            evaporate<false><<<work_blocks, block, 0, stream>>>(s, nullptr);
     }
-    if (model.tiered) tiers<<<blocks(nc), block, 0, stream>>>(s);
+    if (model.tiered) tiers<<<work_blocks, block, 0, stream>>>(s);
+    if (split) merge_hot<<<hot, block, 0, stream>>>(s);
     lengths<<<blocks(nc), block, 0, stream>>>(s, count);
     check(cub::DeviceScan::ExclusiveScan(temp, bytes, count, next_off, CappedAdd{cap}, 0, nc,
                                          stream));
     finish<<<1, 1, 0, stream>>>(count, next_off, nc, control, cap);
-    scatter<<<teams, block, 0, stream>>>(s, alt, p, out, next_off);
+    if (model.tiered)
+        scatter<true><<<active_blocks, block, 0, stream>>>(s, alt, p, out, next_off);
+    else
+        scatter<false><<<active_blocks, block, 0, stream>>>(s, alt, p, out, next_off);
     check(cudaGetLastError());
     std::swap(cur, alt);
     std::swap(p, out);
     std::swap(off, next_off);
 }
-int Workspace::size(const int* off, int nc, cudaStream_t stream) const {
-    int n, err;
+int Workspace::size(const int* off, int nc, cudaStream_t stream, int* slices) const {
+    int n;
+    Control result;
     check(cudaMemcpyAsync(&n, off + nc, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    check(cudaMemcpyAsync(&err, &control->error, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    check(cudaMemcpyAsync(&result, control, sizeof(result), cudaMemcpyDeviceToHost, stream));
     check(cudaStreamSynchronize(stream));
-    if (err == 2) throw std::runtime_error("cluster NTC budget overflow: decrease dt");
-    if (err || n > cap)
+    if (slices) *slices = result.slices;
+    if (result.error == 2) throw std::runtime_error("cluster NTC budget overflow: decrease dt");
+    if (result.error || n > cap)
         throw std::runtime_error("cluster capacity exceeded: increase max_particles");
     return n;
 }

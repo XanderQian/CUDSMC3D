@@ -212,6 +212,37 @@ the probability at 0.90 above size 15. For N ≥ 2 the collision radius is
   load balancing are supported. The parser rejects combinations with
   octree AMR, unresolved point particles or mode-sum forcing.
 
+### Collision scheduling on the GPU
+
+Each step builds compact lists from the sorted particle ranges. Cells with
+at least 1,536 simulators (512 for extended kinetics) receive
+`K = floor(n / 128)` slices. Each occupied bin in a split cell gets a fresh
+Fisher–Yates permutation. Slice `r` owns positions `r + K*j`, including the monomers
+that can act as its third bodies. The shuffle runs disjoint swaps in
+parallel and replays deferred swaps with the original random choices.
+
+* The physical cell supplies one majorant and one rounded NTC budget per
+  bin pair. For dense bins slice `r` processes proposals `r + K*j` on the original
+  timestep. Repeated NTC proposals are allowed. A warp-sized block commits
+  disjoint monomer encounters and reserves exclusive access for formation.
+* For mixed and cluster pairs, independent lanes advance the particles in
+  their own slices. Underpopulated pairs use the whole cell. Extended
+  kinetics can repartition the monomer bath over a smaller number of
+  clusters. Each lane follows the same sequence of random cluster indices
+  and takes only the proposals owned by that lane, at their original times.
+  This preserves the variation in proposals per cluster even when there is
+  only one dimer per lane. Both paths retain the local spectator composition
+  and exclude consumed reactants. The sampled spectator density in extended
+  kinetics accounts for the fraction of the full bath assigned to the slice.
+* Majorants reduce by maximum. Collision and reaction counts, weighted
+  samples and population changes reduce by sum. Products have private
+  chains and enter the next CSR at offsets from a prefix scan. All
+  descriptors and partial results live in the startup Arena.
+
+The random streams of split cells differ from the unsplit reference.
+For a controlled GPU comparison set `Workspace::split_hot = false` before
+calling `step`. The solver uses automatic splitting without a YAML option.
+
 ## Diagnostics
 
 HDF5 cell densities and rates use m⁻³ and m⁻³ s⁻¹. Rates integrate all steps
@@ -304,3 +335,10 @@ effect of He at matched Ar partial pressure, inlet drift and temperature.
 
 Run the known polydisperse mixture on two ranks with
 `mpirun -n 2 --mca opal_cuda_support 1 ./build/dsmc_tests '[cluster-optics]' --order decl --rng-seed 1234`.
+
+Run `./build/dsmc_tests '[hot-cell]'` for split-cell conservation and
+`./build/dsmc_tests '[hot-stat]'` for a paired 32-seed comparison with the
+unsplit implementation. The latter checks both relative error and the
+standard error of the paired differences. The `[cluster-bench]` target
+times the two uniform controls and a 64-cell reactive throat fixture at
+4 bar and 150 K with 8,192 initial simulators per cell.

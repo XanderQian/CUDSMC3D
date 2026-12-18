@@ -57,6 +57,7 @@ struct Product;
 struct Table;
 struct Regularization;
 struct Control;
+struct Plan;
 
 // The current CSR range supplies the bin lists for a whole step. Products
 // enter the next CSR in a single gather, including multiple RRK emissions.
@@ -65,6 +66,10 @@ struct Workspace {
     int cap = 0, cells = 0;
     int *list = nullptr, *copies = nullptr, *next_off = nullptr;
     int *active = nullptr, *dense = nullptr, *mixed = nullptr;
+    // Reference mode for ensemble comparisons. The default uses only
+    // device-side decisions, including when the distribution changes.
+    bool split_hot = true;
+    Plan* plans = nullptr;
     double* time = nullptr;
     Cell* work = nullptr;
     Product* product = nullptr;
@@ -101,7 +106,7 @@ struct Workspace {
     void step(Particle*& p, Particle*& out, int*& off, int* count, int nc, const float* fraction,
               double fn_over_vol, double dt, std::uint64_t seed, int step, cudaStream_t,
               const double* cell_density = nullptr);
-    int size(const int* off, int nc, cudaStream_t) const;
+    int size(const int* off, int nc, cudaStream_t, int* slices = nullptr) const;
     void measure(const int* off, int nc, bool sample, cudaStream_t, double* dimers = nullptr,
                  const Particle* p = nullptr);
     void sample_csd(const std::vector<CsdStation>&, const Particle*, int n, const Grid&,
