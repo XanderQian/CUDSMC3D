@@ -43,7 +43,7 @@ struct Config {
     int cond_out_every = 0;
 
     // --- gas ----------------------------------------------------------
-    cluster::Model cluster{};              ///< opt-in pure condensable gas
+    cluster::Model cluster{};              ///< one condensable species and optional carriers
     std::vector<cluster::CsdStation> csd_stations;
     SpeciesTable gas{};                      ///< species table + fractions
     /// real molecules per sim particle; <= 0 -> derived as n0*V_cell/ppc

@@ -1,5 +1,5 @@
 #include "cluster/device.cuh"
-#include "cluster/random.cuh"
+#include "cluster/kinetics.cuh"
 #include "cluster/regularization.hpp"
 #include "axisymmetric/geometry.hpp"
 #include <cub/cub.cuh>
@@ -23,7 +23,12 @@ struct Cell {
     double major[pairs], temp;
     int count[bins], start, stride, draws;
     int born, delta, tail, available;
-    double third_body, factor, diss, formation;
+    double third_body, factor;
+    union {
+        double diss;       // original dimer LUT
+        double carriers;   // opt-in kinetics counts live spectators
+    };
+    double formation;
 };
 struct Control {
     int active, dense, mixed, extra;
@@ -60,12 +65,14 @@ __device__ void mirror(Particle& p, Velocity v) {
     for (int d = 0; d < 3; ++d) p.v[d] = float(v[d]);
 }
 
+template<bool mixture>
 __global__ void initialize(Arrays a, const Particle* p, int start, int n) {
     int j = tid();
     if (j >= n) return;
     int i = start + j;
     auto v = p[i].v;
-    a.put(i, {{v[0], v[1], v[2]}, 0, 1, 1, 0});
+    double e = mixture ? double(p[i].e_rot) + p[i].e_vib : 0.;
+    a.put(i, {{v[0], v[1], v[2]}, e, 1, 1, 0});
 }
 __global__ void gather_state(Arrays a, Arrays b, const int* perm, int n) {
     int i = tid();
@@ -107,11 +114,19 @@ __global__ void unpack(Arrays a, Particle* p, int tail, const Wire* src, int n) 
 // The thermal bath acts only on monomers, like SPARTA's cluster thermostat.
 // Sum the first two monomer velocity moments, then use the same global
 // factor on every rank. No changes to binding or internal reservoirs.
-__global__ void bath_sum(Arrays a, int n, double* acc) {
+template<bool mixture>
+__global__ void bath_sum(Arrays a, int n, double* acc, const Particle* p, const Chemistry* chem) {
     int i = tid();
     bool mon = i < n && a.csize[i] == 1;
     Velocity v = mon ? a.v[i] : Velocity{};
-    double number = sum(mon), v2 = sum(v.norm2());
+    double mass = 1.;
+    if constexpr (mixture) {
+        mass = mon ? chem->sp[p[i].species].mass / chem->m.m1 : 0.;
+        double total = sum(mass);
+        if (!lane() && total) atomicAdd(acc + 5, total);
+    }
+    double number = sum(mon), v2 = sum(mass * v.norm2());
+    v *= mass;
     for (int d = 0; d < 3; ++d) v[d] = sum(v[d]);
     if (!lane() && number) {
         atomicAdd(acc, number);
@@ -136,9 +151,10 @@ __global__ void kick(Arrays a, Particle* p, int n, Velocity dv) {
 // Plane-only domains need no quadrics, image tables or STL scratch.
 // FP64 flight and exact periodic folding for undecomposed axes. At a
 // rank boundary leave the coordinate outside for mark_axis / pack_state.
+template<bool mixture>
 __global__ void flight(Arrays a, Particle* p, int n, Grid g, BCParams bc,
                        const __grid_constant__ std::array<BCKind, 6> kinds, double dt, double m1,
-                       double alpha, std::uint64_t seed, int step) {
+                       double alpha, std::uint64_t seed, int step, const Chemistry* chem) {
     int i = tid();
     if (i >= n || p[i].flag) return;
     Velocity x{p[i].x[0], p[i].x[1], p[i].x[2]}, v = a.v[i];
@@ -174,7 +190,8 @@ __global__ void flight(Arrays a, Particle* p, int n, Grid g, BCParams bc,
         int axis = f / 2;
         if (kind == BCKind::WallDiffuse ||
             (kind == BCKind::WallMixed && rng.uniform() < bc.alpha[f])) {
-            const double scale = sqrt(2 * kBoltzmann * bc.T[f] / (size * m1));
+            double mass = mixture ? chem->sp[p[i].species].mass : m1;
+            const double scale = sqrt(2 * kBoltzmann * bc.T[f] / (size * mass));
             double u = (rng.next() + .5) * 0x1p-32;
             double vn = -face_side(f) * scale * sqrt(-log(u));
             double vt = scale * sqrt(-log((rng.next() + .5) * 0x1p-32)), sn, cs;
@@ -183,6 +200,8 @@ __global__ void flight(Arrays a, Particle* p, int n, Grid g, BCParams bc,
             for (int d = 0; d < 3; ++d)
                 v[d] = bc.vel[f][d] + (axis == d ? vn : axis == (d + 1) % 3 ? vt * sn : vt * cs);
             if (size > 1) a.ceint[i] = wall_internal(rng, size, a.ceint[i], bc.T[f], alpha);
+            else if constexpr (mixture)
+                a.ceint[i] = thermal_modes(p[i], chem->sp[p[i].species], rng, bc.T[f]);
         } else {
 #pragma unroll
             for (int d = 0; d < 3; ++d)
@@ -222,7 +241,7 @@ struct Step {
     Counters* stats;
     Sample* samples;
     const Table* table;
-    Model m;
+    BaseModel m;
     Rates rates;
     double density, dt;
     std::uint64_t seed;
@@ -271,14 +290,15 @@ __device__ int budget(const Step& s, Cell& w, int a, int b, double major, Random
 
 // One warp per CSR range. Each lane owns one bin count in a register.
 // Only nonempty cells enter subsequent passes, including isolated clusters.
-template <bool rings, NucleationKernel kernel>
-__global__ void prepare(const Step s, const Regularization* reg) {
+template <bool rings, NucleationKernel kernel, bool extended = false>
+__global__ void prepare(const Step s, const Regularization* reg, const Chemistry* chem,
+                        const Particle* p) {
     int c = tid() / warp, l = lane();
     if (c >= s.nc) return;
     int first = s.off[c], n = s.off[c + 1] - first;
     if (n == 0) return;
     Cell& w = s.cells[c];
-    double total = 0, mass = 0, v2 = 0;
+    double total = 0, mass = 0, v2 = 0, carriers = 0;
     Velocity mv{};
     int count = 0;
     for (int j = 0; j < n; j += warp) {
@@ -286,6 +306,13 @@ __global__ void prepare(const Step s, const Regularization* reg) {
         if (j + l < n) {
             b = s.a.ctier[i];
             double weight = s.a.cwfac[i], wm = weight * s.a.csize[i];
+            if constexpr (extended) {
+                int sp = p[i].species;
+                if (sp != chem->m.condensable_species) {
+                    wm *= chem->sp[sp].mass / s.m.m1;
+                    carriers += weight;
+                }
+            }
             Velocity v = s.a.v[i];
             total += weight;
             mass += wm;
@@ -308,6 +335,7 @@ __global__ void prepare(const Step s, const Regularization* reg) {
         }
     }
     if (l < bins) w.count[l] = count;
+    if constexpr (extended) carriers = sum(carriers);
     double atoms = sum(mass), norm = sum(total);
     double thermal = sum(v2);
     for (int d = 0; d < 3; ++d) {
@@ -321,7 +349,8 @@ __global__ void prepare(const Step s, const Regularization* reg) {
     double idx = fmin(double(nt - 1), fmax(0., (log2(fmax(w.temp, 1.e-6)) + 12) * 64));
     int k = min(nt - 2, int(idx));
     Table a = s.table[k], b = s.table[k + 1];
-    w.diss = a.diss + (idx - k) * (b.diss - a.diss);
+    if constexpr (extended) w.carriers = carriers;
+    else w.diss = a.diss + (idx - k) * (b.diss - a.diss);
     const double t = fmax(w.temp, 0x1p-12);
     if constexpr (kernel == NucleationKernel::Cutoff)
         w.formation = cutoff_rate(s.m, t);
@@ -346,6 +375,7 @@ __global__ void prepare(const Step s, const Regularization* reg) {
     }
     s.active[atomicAdd(&s.ctrl->active, 1)] = c;
     if (count < n) s.mixed[atomicAdd(&s.ctrl->mixed, 1)] = c;
+    if constexpr (extended) return;
     Random rng(s.seed, c, s.step, 0);
     if (!w.major[0]) w.major[0] = 2.5 * s.m.mean11(fmax(1., w.temp));
     w.draws = budget(s, w, 0, 0, w.major[0], rng);
@@ -526,7 +556,8 @@ template <NucleationKernel kernel> __global__ __launch_bounds__(128, 5) void den
     }
 }
 
-__device__ void advance(const Step& s, int c, int i, double until, Random& r) {
+template<class Material>
+__device__ void advance(const Step& s, int c, int i, double until, Random& r, const Material& m) {
     int n = s.a.csize[i];
     if (!s.m.evaporation || n < 2 || s.time[i] >= until) return;
     double dt = until - s.time[i];
@@ -535,12 +566,22 @@ __device__ void advance(const Step& s, int c, int i, double until, Random& r) {
     Velocity v = s.a.v[i];
     int start = n;
     while (n >= 2) {
-        double rate = s.m.evap_rate(n, e);
+        double rate = m.evap_rate(n, e);
         if (!(rate > 0)) break;
         dt += log(r.open()) / rate;
         if (dt <= 0) break;
-        double available = e - s.m.removal(n);
-        double tr = available * (n == 2 ? 1. : r.beta2(.5 * zeta(n - 1)));
+        double available = e - m.removal(n);
+        double tr;
+        if constexpr (std::is_same_v<Material, Model>) {
+            // The last RRK loss can return a cluster to the reversible
+            // small-size chain. Its internal mode must be bound on entry.
+            const double h = .5 * zeta(n - 1);
+            tr = n - 1 == m.three_body_max_size
+                     ? available - r.bound_mode(available, m.removal(n - 1), h)
+                     : available * r.beta2(h);
+        } else {
+            tr = available * (n == 2 ? 1. : r.beta2(.5 * zeta(n - 1)));
+        }
         Velocity u = r.direction() * sqrt(2 * tr / (s.m.m1 * n * (n - 1)));
         if (r.test(weight)) s.add(s.cells[c], i, v - u * double(n - 1));
         v += u;
@@ -650,8 +691,8 @@ __global__ __launch_bounds__(128, 5) void collisions(const Step s) {
                 int i = s.index(w, x, u), j = s.index(w, y, v + (x == y && v >= u));
                 if (!s.a.csize[i] || !s.a.csize[j]) continue;
                 double t = s.dt * (h + .5) / draws;
-                if constexpr (!mixed) advance(s, c, i, t, r);
-                advance(s, c, j, t, r);
+                if constexpr (!mixed) advance(s, c, i, t, r, s.m);
+                advance(s, c, j, t, r, s.m);
                 int a = mixed ? 1 : s.a.csize[i], b = s.a.csize[j];
                 if ((!mixed && a < 2) || b < 2) continue;
                 double cr2 = (s.a.v[i] - s.a.v[j]).norm2();
@@ -679,14 +720,261 @@ __global__ __launch_bounds__(128, 5) void collisions(const Step s) {
     s.samples[c].collisions += rings ? weighted : double(coll);
 }
 
-__global__ void evaporate(const Step s) {
+// Extended kinetics has one writer per cell, including the spectator and
+// both mode mirrors. All indices refer to the frozen CSR until scatter.
+struct ReactionCell {
+    const Step& s;
+    Particle* p;
+    const Chemistry& chem;
+    int c;
+    Cell& w;
+    Random& r;
+
+    // An explicit count of live monomers excludes consumed reactants.
+    // The same efficiency multiplies the reverse rate against this species.
+    __device__ double eligible(int b) const {
+        return w.available - w.carriers - 1 - (b == 1) + chem.m.carrier_efficiency * w.carriers;
+    }
+    __device__ int spectator(int i, int j, int b) const {
+        const Model& m = chem.m;
+        const double carriers = m.carrier_efficiency * w.carriers;
+        const bool want_carrier = r.open() * eligible(b) < carriers;
+        // Rejection is fast in a well populated cell. Bound it for a
+        // trace component and finish with a uniform reservoir draw.
+        auto valid = [&](int k) {
+            return k != i && k != j && s.a.csize[k] &&
+                   (p[k].species != m.condensable_species) == want_carrier;
+        };
+        for (int h = 0; h < 8; ++h) {
+            int k = s.index(w, 0, r.pick(w.count[0]));
+            if (valid(k)) return k;
+        }
+        int choice = -1, count = 0;
+        for (int h = 0; h < w.count[0]; ++h) {
+            int k = s.index(w, 0, h);
+            if (valid(k) && !r.pick(++count)) choice = k;
+        }
+        return choice;
+    }
+
+    __device__ void form(int i, int j, int b, double er, Velocity pair_cm) const {
+        const Model& m = chem.m;
+        const int k = spectator(i, j, b);
+        if (k < 0) return;
+        const int g = b + 1;
+        const auto& third = chem.sp[p[k].species];
+        const double mg = g * m.m1, mk = third.mass;
+        Velocity cm = center_of_mass(pair_cm, mg, s.a.v[k], mk);
+        double outer = .5 * (mg * mk / (mg + mk)) * (pair_cm - s.a.v[k]).norm2();
+        Modes modes(third, p[k], s.a.ceint[k]);
+        modes.exchange(r, third, outer, 1.5, true);
+        const double d = m.removal(g);
+        const double pool = er + s.a.ceint[j] + d + outer;
+        const double e = r.bound_mode(pool, d, .5 * zeta(g));
+        Recoil v(r, cm, mg, mk, pool - e);
+        const double weight = m.weight(bin(g));
+        // One correlated roulette for all heavier partners. At unit
+        // weight every partner is updated in every reaction.
+        const double u = r.open();
+        if (u < weight) {
+            s.kill(w, i);
+            --w.available;
+            s.a.v[k] = v.second;
+            modes.store(p[k], s.a.ceint[k]);
+        }
+        if (u < weight / s.a.cwfac[j]) {
+            s.kill(w, j);
+            if (b == 1) --w.available;
+        }
+        s.add(w, j, v.first, g, e);
+        ++s.stats[c].nuc;
+        s.samples[c].nuc += weight;
+    }
+
+    __device__ void dissociate(int i, int j, int g, Velocity cm, Split split) const {
+        const Model& m = chem.m;
+        const auto& third = chem.sp[p[i].species];
+        Modes modes(third, p[i], s.a.ceint[i]);
+        modes.exchange(r, third, split.spectator, 1.5, true);
+        Recoil outer(r, cm, g * m.m1, third.mass, split.spectator);
+        Recoil inner(r, outer.first, (g - 1) * m.m1, m.m1, split.pair);
+        const double u = r.open(), weight = s.a.cwfac[j];
+        if (u < weight) {
+            s.a.v[i] = outer.second;
+            modes.store(p[i], s.a.ceint[i]);
+            s.add(w, j, inner.second);
+        }
+        if (u < weight / m.weight(bin(g - 1)))
+            s.add(w, j, inner.first, g - 1, split.parent);
+        s.kill(w, j);
+        ++s.stats[c].diss;
+    }
+
+    __device__ void binary(int i, int j, int a, int b, double ma, double mb, double er,
+                           Velocity cm) const {
+        const auto& m = chem.m;
+        const bool mon = a == 1;
+        double weight = s.a.cwfac[j], eta = weight / s.a.cwfac[i];
+        if (b > 1 && (mon ? p[i].species == m.condensable_species && r.test(m.stick(b, er))
+                          : m.coalescence && a + b > m.three_body_max_size &&
+                            (!m.max_size || a + b <= m.max_size) && r.test(m.Pcoal))) {
+            s.a.v[j] = cm;
+            s.a.ceint[j] += s.a.ceint[i] + er + m.release(a, b);
+            s.a.csize[j] = a + b;
+            if (r.test(eta)) {
+                s.kill(w, i);
+                if (mon) --w.available;
+            }
+            if (mon) {
+                ++s.stats[c].stick;
+                s.samples[c].stick += weight;
+            } else {
+                ++s.stats[c].coal;
+                s.samples[c].coal += weight;
+            }
+            return;
+        }
+        bool update_i = r.test(eta);
+        if (mon) {
+            const auto& sp = chem.sp[p[i].species];
+            Modes im(sp, p[i], s.a.ceint[i]);
+            if (b == 1) {
+                const auto& other = chem.sp[p[j].species];
+                double shape = 2.5 - .5 * (sp.omega + other.omega);
+                Modes jm(other, p[j], s.a.ceint[j]);
+                im.exchange(r, sp, er, shape);
+                jm.exchange(r, other, er, shape);
+                jm.store(p[j], s.a.ceint[j]);
+            } else if (m.heat_transfer && r.test(1 / m.Zc)) {
+                ++s.stats[c].heat;
+                im.exchange(r, sp, er, 2.);
+                double pool = er + s.a.ceint[j], h = .5 * zeta(b);
+                bool bound = b <= m.three_body_max_size &&
+                             (m.nucleation || m.dimer_dissoc || m.evaporation);
+                double e = bound ? r.bound_mode(pool, m.removal(b), h) : pool * (1 - r.beta2(h));
+                er = pool - e;
+                s.a.ceint[j] = e;
+            }
+            if (update_i) im.store(p[i], s.a.ceint[i]);
+        }
+        Recoil v(r, cm, ma, mb, er);
+        if (update_i) s.a.v[i] = v.first;
+        s.a.v[j] = v.second;
+    }
+
+    __device__ void encounter(int i, int j, double time, double& major, bool rings) const {
+        const Model& m = chem.m;
+        if (!s.a.csize[i] || !s.a.csize[j]) return;
+        if (s.a.ctier[i]) advance(s, c, i, time, r, m);
+        if (s.a.ctier[j]) advance(s, c, j, time, r, m);
+        const int a = s.a.csize[i], b = s.a.csize[j];
+        const int si = p[i].species, sj = p[j].species;
+        const double ma = a * chem.sp[si].mass, mb = b * chem.sp[sj].mass;
+        const double cr2 = (s.a.v[i] - s.a.v[j]).norm2();
+        const double er = .5 * (ma * mb / (ma + mb)) * cr2;
+        const double radius = (a == 1 ? .5 * chem.sp[si].d_ref : m.radius(a)) +
+                              (b == 1 ? .5 * chem.sp[sj].d_ref : m.radius(b));
+        const double binary_rate = b == 1 ? chem.rate(si, sj, cr2) : pi * radius * radius * sqrt(cr2);
+        double kf = 0, kd = 0;
+        Split split{};
+        if (a == 1 && b < m.three_body_max_size && m.nucleation &&
+            (!m.max_size || b < m.max_size) && si == m.condensable_species &&
+            sj == m.condensable_species && eligible(b) > 0) {
+            // Map the pair energy to the AA kernel. Maxwell E has the
+            // same Gamma(3/2) law for all reduced masses. The 1/2 pair
+            // symmetry belongs only to the identical A+A encounter.
+            double unit = w.factor / s.dt;
+            double prob = s.rates.P_dim_raw(s.m, er, unit * eligible(b), w.formation);
+            kf = s.rates.rate11(s.m, 4 * er / m.m1) * prob * m.kappa(b + 1) *
+                 (b == 1 ? 1. : .5) * s.a.cwfac[j] / m.weight(bin(b + 1));
+        }
+        if (a == 1 && b > 1 && b <= m.three_body_max_size && m.dimer_dissoc) {
+            double eff = si == m.condensable_species ? 1. : m.carrier_efficiency;
+            if (eff > 0)
+                kd = eff * reverse_rate(m, b, fmax(w.temp, 0x1p-12), er, s.a.ceint[j],
+                                        w.formation, r, split);
+        }
+        // Superpose independent reactive and scattering cross sections.
+        // Even a singular TCE rate is tested against an enlarged NTC
+        // envelope instead of clipping a probability at one.
+        const double rate = binary_rate + kf + kd;
+        major = fmax(major, rate);
+        const double test = r.open() * major;
+        if (kf > 0) s.stats[c].peak = fmax(s.stats[c].peak, kf / major);
+        if (test >= rate) return;
+        ++s.stats[c].collisions;
+        s.samples[c].collisions += rings ? s.a.cwfac[j] : 1.;
+        const Velocity cm = center_of_mass(s.a.v[i], ma, s.a.v[j], mb);
+        if (test < kf) form(i, j, b, er, cm);
+        else if (test < kf + kd) dissociate(i, j, b, cm, split);
+        else binary(i, j, a, b, ma, mb, er, cm);
+    }
+};
+
+__global__ void extended_collisions(const Step s, Particle* p, const Chemistry* chem, bool rings) {
+    if (tid() >= s.ctrl->active) return;
+    int c = s.active[tid()];
+    Cell& w = s.cells[c];
+    Random r(s.seed, c, s.step, 7);
+    ReactionCell cell{s, p, *chem, c, w, r};
+    const Model& m = chem->m;
+    const double t = fmax(1., w.temp);
+#pragma unroll 1
+    for (int x = 0; x < bins; ++x) {
+        int nx = w.count[x];
+        if (!nx) continue;
+#pragma unroll 1
+        for (int y = x; y < bins; ++y) {
+            int ny = w.count[y];
+            if (ny <= (x == y)) continue;
+            int key = pair(x, y);
+            int a = lower(x), b = lower(y);
+            double speed = sqrt(8 * kBoltzmann * t * (1. / a + 1. / b) / (pi * m.m1));
+            double estimate = b == 1 ? m.mean11(t) : speed * m.geometric(a, b);
+            // Dissociation has an energetic tail even on the first step
+            // a bin is occupied. Include its thermal scale in the budget.
+            if (!x && y && b <= m.three_body_max_size && m.dimer_dissoc) {
+                double kd = 0;
+                for (int k = 0; k < ny; ++k) {
+                    int g = s.a.csize[s.index(w, y, k)];
+                    if (g >= 2 && g <= m.three_body_max_size) {
+                        double kc = m.kc(g, t, m.phase_state);
+                        kd = fmax(kd, m.kappa(g) * kc * (g == 2 ? 6 : 24));
+                    }
+                }
+                estimate += m.kr(t) * kd;
+            }
+            // A rare low-energy TCE pair can dominate a whole cell's
+            // budget long after the pair has reacted. Forget that peak
+            // faster than the thermal tail of persistent cluster bins.
+            const bool singular = !y && m.nucleation_kernel == NucleationKernel::Tce &&
+                                  m.kr_b > -1.5 && m.kr_b < 0;
+            double major = fmax(4 * estimate, (singular ? .5 : .998) * w.major[key]);
+            int draws = budget(s, w, x, y, major, r);
+            s.stats[c].attempts += draws;
+            for (int h = 0; h < draws; ++h) {
+                int u = r.pick(nx), v = r.pick(ny - (x == y));
+                int i = s.index(w, x, u), j = s.index(w, y, v + (x == y && v >= u));
+                cell.encounter(i, j, s.dt * (h + .5) / draws, major, rings);
+            }
+            w.major[key] = major;
+        }
+    }
+}
+
+template<bool extended>
+__global__ void evaporate(const Step s, const Chemistry* chem) {
     if (tid() >= s.ctrl->mixed) return;
     int c = s.mixed[tid()];
     Cell& w = s.cells[c];
     Random r(s.seed, c, s.step, 5);
 #pragma unroll 1
     for (int b = 1; b < bins; ++b)
-        for (int k = 0; k < w.count[b]; ++k) advance(s, c, s.index(w, b, k), s.dt, r);
+        for (int k = 0; k < w.count[b]; ++k) {
+            int i = s.index(w, b, k);
+            if constexpr (extended) advance(s, c, i, s.dt, r, chem->m);
+            else advance(s, c, i, s.dt, r, s.m);
+        }
 }
 
 __global__ void tiers(const Step s) {
@@ -796,12 +1084,14 @@ std::size_t scan_bytes(int cap, int nc) {
 
 // Monomer peculiar energy and cluster internal temperature need separate
 // denominators. Accumulate extensive moments before taking time averages.
-template<bool count_dimers>
-__global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments* dst,
-                              Sample* sample, double* dimers) {
+template<bool count_dimers, class Material>
+__global__ void measure_cells(Arrays a, const int* off, int nc, Material m, Moments* dst,
+                              Sample* sample, double* dimers, const Particle* p,
+                              const Chemistry* chem, CarrierMoments* gas) {
     int c = tid() / warp, l = lane();
     if (c >= nc) return;
     Moments z{};
+    CarrierMoments bath{};
     double hist = 0, clu_m2 = 0;
     for (int j = off[c]; j < off[c + 1]; j += warp) {
         int i = j + l, b = 0;
@@ -809,10 +1099,28 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
         if (i < off[c + 1]) {
             State q = a.get(i);
             double mass = q.csize * q.cwfac, v2 = q.v.norm2();
-            z.atoms += mass;
+            bool carrier = false;
+            if constexpr (std::is_same_v<Material, Model>) {
+                if (gas && p[i].species != chem->m.condensable_species) {
+                    carrier = true;
+                    const auto& sp = chem->sp[p[i].species];
+                    mass *= sp.mass / m.m1;
+                    bath.count += q.cwfac;
+                    bath.mass += mass;
+                    if (sample) {
+                        Modes modes(sp, p[i], q.ceint);
+                        bath.rot += modes.rot;
+                        bath.vib += modes.vib;
+                        bath.zr += sp.zeta_rot;
+                        bath.zv += sp.zeta_vib;
+                    }
+                }
+            }
+            if (!carrier) z.atoms += mass;
             z.momentum += q.v * mass;
             z.all_v2 += mass * v2;
-            z.energy += q.cwfac * (.5 * m.m1 * q.csize * v2 + q.ceint - m.bind(q.csize));
+            if (carrier) z.energy += .5 * m.m1 * mass * v2 + q.cwfac * q.ceint;
+            else z.energy += q.cwfac * (.5 * m.m1 * q.csize * v2 + q.ceint - m.bind(q.csize));
             b = bin(q.csize);
             weight = q.cwfac;
             if constexpr (count_dimers) dimer = q.csize == 2 ? weight : 0.;
@@ -822,9 +1130,9 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
                 z.internal += weight * q.ceint;
                 z.dof += weight * zeta(q.csize);
             } else {
-                z.mon += weight;
-                z.mono_v += q.v * weight;
-                z.mono_v2 += weight * v2;
+                if (!carrier) z.mon += weight;
+                z.mono_v += q.v * mass;
+                z.mono_v2 += mass * v2;
             }
         }
 #pragma unroll
@@ -853,6 +1161,23 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
             if (agg) *agg += x;
         }
     };
+    if constexpr (std::is_same_v<Material, Model>) {
+        if (gas) {
+            auto& a = gas[c];
+            add(bath.count, a.count, sample ? &a.count_sum : nullptr);
+            add(bath.mass, a.mass, sample ? &a.mass_sum : nullptr);
+            if (sample) {
+                double rot = sum(bath.rot), vib = sum(bath.vib);
+                double zr = sum(bath.zr), zv = sum(bath.zv);
+                if (!l) {
+                    a.rot += rot;
+                    a.vib += vib;
+                    a.zr += zr;
+                    a.zv += zv;
+                }
+            }
+        }
+    }
     Moments& d = dst[c];
     Moments* h = sample ? &sample[c].sums : nullptr;
 #define MOM(f) add(z.f, d.f, h ? &h->f : nullptr)
@@ -878,15 +1203,18 @@ __global__ void measure_cells(Arrays a, const int* off, int nc, Model m, Moments
 // Stations use particle positions, independent of mesh cuts and compact
 // CSR indices. Flush one sum per occupied block bin to global memory.
 constexpr int tile_rows = 16;
+template<bool mixture>
 __global__ void station_histogram(Arrays a, const Particle* p, int n, Grid g, bool axial,
                                   bool weighted, double left, double right, double radius,
-                                  int rows, double* out) {
+                                  int rows, double* out, int condensable) {
     extern __shared__ double hist[];
     for (int base = blockIdx.y * tile_rows; base < rows; base += gridDim.y * tile_rows) {
         const int count = min(tile_rows, rows - base) * csd_bins;
         for (int k = threadIdx.x; k < count; k += blockDim.x) hist[k] = 0;
         __syncthreads();
         for (int i = tid(); i < n; i += gridDim.x * blockDim.x) {
+            if constexpr (mixture)
+                if (p[i].species != condensable) continue;
             const auto x = p[i].x;
             if (x[0] < left || x[0] >= right) continue;
             const double y = x[1] - .5 * (g.glo[1] + g.ghi[1]);
@@ -909,14 +1237,14 @@ __global__ void station_histogram(Arrays a, const Particle* p, int n, Grid g, bo
 std::size_t Workspace::per_slot() {
     return 2 * sizeof(State) + (bins + 1) * sizeof(int) + sizeof(double) + sizeof(Product);
 }
-std::size_t Workspace::per_cell() {
+std::size_t Workspace::per_cell(bool mixture) {
     return sizeof(Cell) + chunk * sizeof(Product) + 4 * sizeof(int) + sizeof(Counters) +
-           sizeof(Moments) + sizeof(Sample);
+           sizeof(Moments) + sizeof(Sample) + (mixture ? sizeof(CarrierMoments) : 0);
 }
-std::size_t Workspace::fixed(int cap, int nc, const Model& m) {
+std::size_t Workspace::fixed(int cap, int nc, const Model& m, bool mixture) {
     const auto reg_bytes =
         m.nucleation_kernel == NucleationKernel::Regularized ? sizeof(Regularization) : 0;
-    return reg_bytes + scan_bytes(cap, nc) + sizeof(Table) * nt + sizeof(Control) +
+    return (mixture || m.extended() ? sizeof(Chemistry) : 0) + reg_bytes + scan_bytes(cap, nc) + sizeof(Table) * nt + sizeof(Control) +
            chunk * sizeof(Product) + sizeof(int) + 8192;
 }
 // Axisymmetric standard gas uses the same FP64 transport, sort and wire
@@ -931,8 +1259,17 @@ void Workspace::allocate_transport(Arena& arena, int n) {
     temp = arena.carve_bytes(bytes);
 }
 void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream_t stream,
-                         int csd_values) {
+                         int csd_values, const SpeciesTable& gas) {
     model = m;
+    if (gas.n > kMaxSpecies || m.condensable_species < 0 || m.condensable_species >= gas.n)
+        throw std::runtime_error("cluster: invalid condensable species");
+    if (m.tabulated()) model.D2_K = m.D2() / kBoltzmann;
+    if (gas.n > 1 || model.extended()) {
+        chemistry = arena.carve<Chemistry>(1);
+        const Chemistry h(model, gas);
+        check(cudaMemcpy(chemistry, &h, sizeof(h), cudaMemcpyHostToDevice));
+    }
+    if (gas.n > 1) carriers = arena.carve<CarrierMoments>(nc);
     rates = Rates(m);
     cells = nc;
     allocate_transport(arena, n);
@@ -956,14 +1293,15 @@ void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream
     table = arena.carve<Table>(nt);
     if (m.nucleation_kernel == NucleationKernel::Regularized) {
         reg = arena.carve<Regularization>(1);
-        const Regularization normalization(m);
+        const Regularization normalization(model);
         check(cudaMemcpy(reg, &normalization, sizeof(normalization), cudaMemcpyHostToDevice));
     }
     const bool legacy_cut = m.nucleation_kernel == NucleationKernel::Tce && m.kr_b <= -1.5;
     std::vector<Table> lut(nt);
     for (int k = 0; k < nt; ++k) {
         double t = exp2(k / 64. - 12);
-        lut[k] = {m.dimer_dissoc ? diss_scale(m, t) : 0., legacy_cut ? cutoff_rate(m, t) : 0.};
+        lut[k] = {!chemistry && m.dimer_dissoc ? diss_scale(m, t) : 0.,
+                  legacy_cut ? cutoff_rate(model, t) : 0.};
     }
     check(cudaMemcpyAsync(table, lut.data(), nt * sizeof(Table), cudaMemcpyHostToDevice, stream));
     check(cudaMemsetAsync(control, 0, sizeof(Control), stream));
@@ -972,18 +1310,25 @@ void Workspace::allocate(Arena& arena, const Model& m, int n, int nc, cudaStream
     check(cudaStreamSynchronize(stream));
 }
 void Workspace::reset(int nc, cudaStream_t stream) {
+    if (carriers) check(cudaMemsetAsync(carriers, 0, nc * sizeof(CarrierMoments), stream));
     check(cudaMemsetAsync(work, 0, nc * sizeof(Cell), stream));
     check(cudaMemsetAsync(samples, 0, nc * sizeof(Sample), stream));
 }
 void Workspace::init(const Particle* p, int start, int n, cudaStream_t stream) {
-    if (n) initialize<<<blocks(n), block, 0, stream>>>(cur, p, start, n);
+    if (!n) return;
+    if (carriers) initialize<true><<<blocks(n), block, 0, stream>>>(cur, p, start, n);
+    else initialize<false><<<blocks(n), block, 0, stream>>>(cur, p, start, n);
 }
 void Workspace::move_box(Particle* p, int n, const Grid& g, const BCParams& bc,
                          const std::array<BCKind, 6>& kinds, double dt, std::uint64_t seed,
                          int step, cudaStream_t stream) const {
-    if (n)
-        flight<<<blocks(n), block, 0, stream>>>(cur, p, n, g, bc, kinds, dt, model.m1,
-                                                model.alpha_int, seed, step);
+    if (!n) return;
+    if (carriers)
+        flight<true><<<blocks(n), block, 0, stream>>>(cur, p, n, g, bc, kinds, dt, model.m1,
+                                                     model.alpha_int, seed, step, chemistry);
+    else
+        flight<false><<<blocks(n), block, 0, stream>>>(cur, p, n, g, bc, kinds, dt, model.m1,
+                                                      model.alpha_int, seed, step, nullptr);
 }
 void Workspace::gather(const int* perm, int n, cudaStream_t stream) {
     if (n) gather_state<<<blocks(n), block, 0, stream>>>(cur, alt, perm, n);
@@ -1028,7 +1373,11 @@ void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc
         // Dispatch once per step. No kernel selection or normalization
         // work in the default TCE pair loop.
         auto form = [&]<NucleationKernel kernel>() {
-            prepare<rings, kernel><<<teams, block, 0, stream>>>(s, reg);
+            if (chemistry) {
+                prepare<rings, kernel, true><<<teams, block, 0, stream>>>(s, reg, chemistry, p);
+                return;
+            }
+            prepare<rings, kernel><<<teams, block, 0, stream>>>(s, reg, nullptr, nullptr);
             monomers<kernel><<<blocks(nc), block, 0, stream>>>(s);
             dense_monomers<kernel><<<teams, block, 0, stream>>>(s);
         };
@@ -1038,12 +1387,19 @@ void Workspace::step(Particle*& p, Particle*& out, int*& off, int* count, int nc
         case K::Cutoff: form.template operator()<K::Cutoff>(); break;
         default: form.template operator()<K::Tce>(); break;
         }
+        if (chemistry) {
+            extended_collisions<<<blocks(nc), block, 0, stream>>>(s, p, chemistry, rings);
+            return;
+        }
         collisions<true, rings><<<blocks(nc), block, 0, stream>>>(s);
         collisions<false, rings><<<blocks(nc), block, 0, stream>>>(s);
     };
     if (cell_density) collide.operator()<true>();
     else collide.operator()<false>();
-    if (model.evaporation) evaporate<<<blocks(nc), block, 0, stream>>>(s);
+    if (model.evaporation) {
+        if (chemistry) evaporate<true><<<blocks(nc), block, 0, stream>>>(s, chemistry);
+        else evaporate<false><<<blocks(nc), block, 0, stream>>>(s, nullptr);
+    }
     if (model.tiered) tiers<<<blocks(nc), block, 0, stream>>>(s);
     lengths<<<blocks(nc), block, 0, stream>>>(s, count);
     check(cub::DeviceScan::ExclusiveScan(temp, bytes, count, next_off, CappedAdd{cap}, 0, nc,
@@ -1065,14 +1421,20 @@ int Workspace::size(const int* off, int nc, cudaStream_t stream) const {
         throw std::runtime_error("cluster capacity exceeded: increase max_particles");
     return n;
 }
-void Workspace::measure(const int* off, int nc, bool sample, cudaStream_t stream, double* dimers) {
+void Workspace::measure(const int* off, int nc, bool sample, cudaStream_t stream, double* dimers,
+                        const Particle* p) {
     if (!nc) return;
-    if (sample && dimers)
-        measure_cells<true><<<blocks(nc * warp), block, 0, stream>>>(
-            cur, off, nc, model, moments, samples, dimers);
-    else
-        measure_cells<false><<<blocks(nc * warp), block, 0, stream>>>(
-            cur, off, nc, model, moments, sample ? samples : nullptr, nullptr);
+    if (carriers && !p) throw std::runtime_error("cluster mixture requires particle species");
+    auto launch = [&]<class Material>(Material m) {
+        if (sample && dimers)
+            measure_cells<true><<<blocks(nc * warp), block, 0, stream>>>(
+                cur, off, nc, m, moments, samples, dimers, p, chemistry, carriers);
+        else
+            measure_cells<false><<<blocks(nc * warp), block, 0, stream>>>(
+                cur, off, nc, m, moments, sample ? samples : nullptr, nullptr, p, chemistry, carriers);
+    };
+    if (chemistry) launch(model);
+    else launch(model.base());
 }
 void Workspace::sample_csd(const std::vector<CsdStation>& stations, const Particle* p, int n,
                            const Grid& g, bool axial, bool weighted, cudaStream_t stream) const {
@@ -1084,16 +1446,24 @@ void Workspace::sample_csd(const std::vector<CsdStation>& stations, const Partic
             const int tiles = (st.r_bins + tile_rows - 1) / tile_rows;
             dim3 grid(std::min(512, blocks(n)), std::min(65535, tiles));
             const auto bytes = std::min(st.r_bins, tile_rows) * csd_bins * sizeof(double);
-            station_histogram<<<grid, block, bytes, stream>>>(cur, p, n, g, axial, weighted, left,
-                                                              right, st.r_max, st.r_bins, dest);
+            if (carriers)
+                station_histogram<true><<<grid, block, bytes, stream>>>(
+                    cur, p, n, g, axial, weighted, left, right, st.r_max, st.r_bins, dest,
+                    model.condensable_species);
+            else
+                station_histogram<false><<<grid, block, bytes, stream>>>(
+                    cur, p, n, g, axial, weighted, left, right, st.r_max, st.r_bins, dest, 0);
             check(cudaGetLastError());
         }
         dest += st.r_bins * csd_bins;
     }
 }
-void Workspace::bath_state(int n, double* acc, cudaStream_t stream) const {
-    check(cudaMemsetAsync(acc, 0, 5 * sizeof(double), stream));
-    if (n) bath_sum<<<blocks(n), block, 0, stream>>>(cur, n, acc);
+void Workspace::bath_state(int n, double* acc, cudaStream_t stream, const Particle* p) const {
+    if (carriers && !p) throw std::runtime_error("cluster mixture requires particle species");
+    check(cudaMemsetAsync(acc, 0, (carriers ? 6 : 5) * sizeof(double), stream));
+    if (!n) return;
+    if (carriers) bath_sum<true><<<blocks(n), block, 0, stream>>>(cur, n, acc, p, chemistry);
+    else bath_sum<false><<<blocks(n), block, 0, stream>>>(cur, n, acc, nullptr, nullptr);
 }
 void Workspace::bath_scale(Particle* p, int n, Velocity u, double factor,
                            cudaStream_t stream) const {

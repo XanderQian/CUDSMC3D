@@ -1,11 +1,12 @@
 // io/config.cpp — YAML configuration loading (yaml-cpp) + inlet flux helper.
 //
 // gas.species accepts either a single map (one species, backward compatible)
-// or a sequence of maps (multi-species).  Each entry starts from a named
-// preset (preset::N2/O2/Ar/He) and may override any numeric field; an
-// unknown name requires mass + d_ref explicitly.
+// or a sequence of maps (multi-species). Entries can override numeric
+// defaults for N2, O2, Ar, He and, in cluster runs, Xe. Other named
+// species require explicit mass and d_ref.
 
 #include <yaml-cpp/yaml.h>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -51,29 +52,31 @@ T get(const YAML::Node& n, const char* key, T def) {
 constexpr std::array<const char*,6> kFaceNames =
     {"x-", "x+", "y-", "y+", "z-", "z+"};
 
-bool preset_params(const std::string& name, SpeciesParams& sp,
-                   const char*& preset_name) {
-    if (name == "N2") { sp = preset::N2; preset_name = "N2"; return true; }
-    if (name == "O2") { sp = preset::O2; preset_name = "O2"; return true; }
-    if (name == "Ar") { sp = preset::Ar; preset_name = "Ar"; return true; }
-    if (name == "He") { sp = preset::He; preset_name = "He"; return true; }
-    return false;
+bool cluster_enabled(const YAML::Node& node) {
+    return node && node.IsMap() && get<bool>(node, "enabled", get<bool>(node, "on", true));
+}
+
+bool preset_params(const std::string& name, SpeciesParams& sp, bool clustering) {
+    // Xe used to require explicit properties in standard-gas inputs.
+    // Keep that validation when the cluster model is disabled.
+    if (name == "N2") sp = preset::N2;
+    else if (name == "O2") sp = preset::O2;
+    else if (name == "Ar") sp = preset::Ar;
+    else if (name == "He") sp = preset::He;
+    else if (name == "Xe" && clustering) sp = preset::Xe;
+    else return false;
+    return true;
 }
 
 /// One species entry: {name?, frac?, mass?, d_ref?, ...}.
 /// Presets supply defaults; every numeric key may be overridden.
-SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out) {
+SpeciesParams parse_species(const YAML::Node& sp, std::string& name_out, bool clustering) {
     SpeciesParams p;
     name_out = get<std::string>(sp, "name", "custom");
-    const char* preset_name = nullptr;
-    if (const YAML::Node& nm = sp["name"]) {
-        if (preset_params(nm.as<std::string>(), p, preset_name)) {
-            // preset filled; overrides applied below
-        } else if (!sp["mass"] || !sp["d_ref"]) {
-            throw std::runtime_error(
-                "species '" + nm.as<std::string>() +
-                "' is not a preset and must define mass and d_ref");
-        }
+    if (sp["name"] && !preset_params(name_out, p, clustering) &&
+        (!sp["mass"] || !sp["d_ref"])) {
+        throw std::runtime_error(
+            "species '" + name_out + "' is not a preset and must define mass and d_ref");
     }
     p.mass     = get<Real>(sp, "mass",     p.mass);
     p.d_ref    = get<Real>(sp, "d_ref",    p.d_ref);
@@ -115,10 +118,10 @@ void parse_stations(const YAML::Node& list, Config& cfg) {
     }
 }
 
-void parse_cluster(const YAML::Node& node, Config& cfg) {
+void parse_cluster(const YAML::Node& node, Config& cfg, const std::vector<std::string>& names) {
     auto& m = cfg.cluster;
     if (!node.IsMap()) throw std::runtime_error("cluster: expected a map");
-    m.on = get<bool>(node, "enabled", true);
+    m.on = cluster_enabled(node);
     if (!m.on) return;
     m.tiered = get<bool>(node, "tiered", node["tier_weights"].IsDefined());
     if (get<bool>(node, "uniform_weight", false)) m.tiered = false;
@@ -134,10 +137,40 @@ void parse_cluster(const YAML::Node& node, Config& cfg) {
     }
     for (auto entry : node) {
         const auto key = entry.first.as<std::string>();
-        if (key == "enabled" || key == "tier_weights" || key == "tiered" ||
+        if (key == "on" || key == "enabled" || key == "tier_weights" || key == "tiered" ||
             key == "uniform_weight") continue;
         if (key == "csd_stations") {
             parse_stations(entry.second, cfg);
+            continue;
+        }
+        if (key == "condensable_species") {
+            const auto value = entry.second.as<std::string>();
+            const auto end = value.data() + value.size();
+            int index = -1;
+            const auto parsed = std::from_chars(value.data(), end, index);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                index = -1;
+                for (int i = 0; i < cfg.gas.n; ++i) {
+                    if (names[i] != value) continue;
+                    if (index >= 0) throw std::runtime_error("ambiguous condensable_species, use an index");
+                    index = i;
+                }
+            }
+            if (index < 0 || index >= cfg.gas.n)
+                throw std::runtime_error("unknown cluster.condensable_species: " + value);
+            m.condensable_species = index;
+            continue;
+        }
+        if (key == "binding_model") {
+            const auto value = entry.second.as<std::string>();
+            if (value == "bykov_table") m.binding_model = cluster::BindingModel::BykovTable;
+            else if (value != "drop") throw std::runtime_error("cluster.binding_model expects drop or bykov_table");
+            continue;
+        }
+        if (key == "sticking_model") {
+            const auto value = entry.second.as<std::string>();
+            if (value == "zhong_table") m.sticking_model = cluster::StickingModel::ZhongTable;
+            else if (value != "exp") throw std::runtime_error("cluster.sticking_model expects exp or zhong_table");
             continue;
         }
         if (key == "nucleation_kernel") {
@@ -158,6 +191,7 @@ void parse_cluster(const YAML::Node& node, Config& cfg) {
             found = true;
         };
 #define PARAM(name) field(#name, m.name)
+        PARAM(three_body_max_size); PARAM(r_offset); PARAM(phase_state); PARAM(carrier_efficiency);
         PARAM(m1); PARAM(d_ref); PARAM(T_ref); PARAM(omega); PARAM(r0);
         PARAM(D2_K); PARAM(Einf_K); PARAM(nu0); PARAM(kr_a); PARAM(kr_b);
         PARAM(Ecut_factor); PARAM(ereg_factor); PARAM(Zc); PARAM(diss_gamma); PARAM(Ps0);
@@ -172,7 +206,9 @@ void parse_cluster(const YAML::Node& node, Config& cfg) {
     if (!prob(m.alpha_int) || !prob(m.Ps0) || !prob(m.Pcoal) ||
         !prob(m.ema_alpha) || m.ema_alpha == 0 || m.tier_hyst < 0 || m.tier_hyst >= 1)
         throw std::runtime_error("cluster: invalid probability, smoothing or hysteresis");
-    if (m.m1 <= 0 || m.d_ref <= 0 || m.T_ref <= 0 || m.r0 <= 0 ||
+    if (m.tabulated()) m.D2_K = m.D2() / kBoltzmann;
+    if (m.three_body_max_size < 2 || m.r_offset < 0 || m.carrier_efficiency < 0 ||
+        m.m1 <= 0 || m.d_ref <= 0 || m.T_ref <= 0 || m.r0 <= 0 ||
         m.D2_K <= 0 || m.Einf_K <= m.D2_K || m.nu0 <= 0 || m.kr_a <= 0 ||
         m.Ecut_factor * m.D2() <= 0 || m.ereg_factor * m.D2() <= 0 ||
         !std::isfinite(m.Ecut_factor * m.D2_K) || !std::isfinite(m.ereg_factor * m.D2_K) ||
@@ -417,6 +453,7 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
         }
 
         // ---- gas ----
+        const bool clustering = cluster_enabled(root["cluster"]);
         SpeciesTable& gas = c.gas;
         gas.n = 0;
         std::vector<Real> frac;
@@ -428,14 +465,14 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
                     if (gas.n >= kMaxSpecies)
                         return std::unexpected("too many species (max 8)");
                     std::string nm;
-                    gas.sp[gas.n] = parse_species(item, nm);
+                    gas.sp[gas.n] = parse_species(item, nm, clustering);
                     names.push_back(nm);
                     frac.push_back(get<Real>(item, "frac", 1.0));
                     ++gas.n;
                 }
             } else if (sp && sp.IsMap()) {
                 std::string nm;
-                gas.sp[0] = parse_species(sp, nm);
+                gas.sp[0] = parse_species(sp, nm, clustering);
                 names.push_back(nm);
                 frac.push_back(1.0);
                 gas.n = 1;
@@ -460,26 +497,37 @@ std::expected<Config, std::string> Config::load(const std::string& path) {
         }
         if (const auto node = root["cluster"]) {
             auto& m = c.cluster;
-            parse_cluster(node, c);
+            const bool explicit_gas = root["gas"] && root["gas"]["species"];
+            if (!explicit_gas) names[0] = "Ar";
+            parse_cluster(node, c, names);
             if (m.on) {
-                if (gas.n != 1 || (root["gas"] && root["gas"]["species"] &&
-                    (gas.sp[0].zeta_rot || gas.sp[0].zeta_vib)))
-                    return std::unexpected("cluster requires one monatomic condensable gas");
-                // The Ar preset rounds m1. Use the cluster value consistently
-                // for inlet flux, Maxwellians, collisions and diagnostics.
-                if (root["gas"] && root["gas"]["species"]) {
+                const int a = m.condensable_species;
+                auto& sp = gas.sp[a];
+                if (!explicit_gas) sp = preset::Ar;
+                if (sp.zeta_rot || sp.zeta_vib)
+                    return std::unexpected("cluster requires a monatomic condensable species");
+                if (explicit_gas) {
                     const auto seq = root["gas"]["species"];
-                    const auto sp = seq.IsSequence() ? seq[0] : seq;
-                    if (!node["m1"] && (sp["mass"] || names[0] != "Ar")) m.m1 = gas.sp[0].mass;
-                    if (!node["d_ref"]) m.d_ref = gas.sp[0].d_ref;
-                    if (!node["T_ref"]) m.T_ref = gas.sp[0].t_ref;
-                    if (!node["omega"]) m.omega = gas.sp[0].omega;
+                    const auto item = seq.IsSequence() ? seq[a] : seq;
+                    // Retain the higher-precision legacy pure Ar preset unless
+                    // the species is explicitly selected or its mass supplied.
+                    if (!node["m1"] && (gas.n > 1 || node["condensable_species"] ||
+                        item["mass"] || names[a] != "Ar")) m.m1 = sp.mass;
+                    if (!node["d_ref"]) m.d_ref = sp.d_ref;
+                    if (!node["T_ref"]) m.T_ref = sp.t_ref;
+                    if (!node["omega"]) m.omega = sp.omega;
                 }
-                if (!(m.m1>0 && m.d_ref>0 && m.T_ref>0 && m.omega>=.5 && m.omega<=1))
-                    return std::unexpected("cluster: invalid gas parameters");
-                gas.sp[0] = preset::Ar;
-                gas.sp[0].mass = m.m1; gas.sp[0].d_ref = m.d_ref;
-                gas.sp[0].t_ref = m.T_ref; gas.sp[0].omega = m.omega;
+                sp.mass = m.m1; sp.d_ref = m.d_ref;
+                sp.t_ref = m.T_ref; sp.omega = m.omega;
+                for (int k = 0; k < gas.n; ++k) {
+                    const auto& p = gas.sp[k];
+                    if (!(p.mass > 0 && p.d_ref > 0 && p.t_ref > 0 && p.omega >= .5 &&
+                          p.omega <= 1 && p.zeta_rot >= 0 && p.zeta_vib >= 0 &&
+                          p.z_rot >= 0 && p.z_vib >= 0 && frac[k] >= 0 &&
+                          std::isfinite(p.mass + p.d_ref + p.t_ref + p.zeta_rot +
+                                        p.zeta_vib + p.z_rot + p.z_vib + frac[k])))
+                        return std::unexpected("cluster: invalid gas parameters");
+                }
             }
         }
         // normalise fractions into a cdf + mixture means

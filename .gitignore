@@ -4,3 +4,4 @@ output/
 *.a
 __pycache__/
 *.pyc
+refpaper/*.pdf

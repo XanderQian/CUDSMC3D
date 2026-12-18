@@ -16,6 +16,7 @@
 #include <numeric>
 #include <random>
 #include <vector>
+#include "jet_fixture.hpp"
 #include "cluster/output.hpp"
 #include "cluster/regularization.hpp"
 #include "device/device_ops.cuh"
@@ -47,11 +48,12 @@ struct Boxes {
     int *off, *count;
     // Seed sizes replace the first entries in each box.
     Boxes(Model m, int nc, int np, double rho, double t, double timestep, unsigned key,
-          const std::vector<int>& sizes = {}, double tc = 0, int extra = 2, int csd_values = 0)
+          const std::vector<int>& sizes = {}, double tc = 0, int extra = 2, int csd_values = 0,
+          const SpeciesTable& gas = {}, int carriers = 0)
         : cells(nc), ppc(np), cap(nc * np * extra), density(rho), dt(timestep), seed(key),
-          arena(Workspace::fixed(cap, nc, m) + (Workspace::per_slot() + 2 * sizeof(Particle)) * cap +
-                (Workspace::per_cell() + 2 * sizeof(int)) * nc + csd_values * sizeof(double) + 8192) {
-        ws.allocate(arena, m, cap, nc, nullptr, csd_values);
+          arena(Workspace::fixed(cap, nc, m, gas.n > 1) + (Workspace::per_slot() + 2 * sizeof(Particle)) * cap +
+                (Workspace::per_cell(gas.n > 1) + 2 * sizeof(int)) * nc + csd_values * sizeof(double) + 8192) {
+        ws.allocate(arena, m, cap, nc, nullptr, csd_values, gas);
         p = arena.carve<Particle>(cap);
         alt = arena.carve<Particle>(cap);
         off = arena.carve<int>(nc + 1);
@@ -68,7 +70,22 @@ struct Boxes {
             n[i] = k < int(sizes.size()) ? sizes[k] : 1;
             tier[i] = bin(n[i]);
             w[i] = m.weight(tier[i]);
-            double sigma = sqrt(kBoltzmann * t / (n[i] * m.m1));
+            auto& q = particles[i];
+            q.species = m.condensable_species;
+            if (k >= np - carriers) {
+                if (n[i] != 1 || gas.n < 2) throw std::runtime_error("invalid carrier fixture");
+                int sp = (np - 1 - k) % (gas.n - 1);
+                q.species = sp + (sp >= m.condensable_species);
+                const auto& a = gas.sp[q.species];
+                auto mode = [&](double z) {
+                    return z ? std::gamma_distribution<double>(.5 * z)(rng) * kBoltzmann * t : 0.;
+                };
+                q.e_rot = mode(a.zeta_rot);
+                q.e_vib = mode(a.zeta_vib);
+                e[i] = double(q.e_rot) + q.e_vib;
+            }
+            double mass = q.species == m.condensable_species ? m.m1 : gas.sp[q.species].mass;
+            double sigma = sqrt(kBoltzmann * t / (n[i] * mass));
             for (int d = 0; d < 3; ++d) {
                 v[i][d] = sigma * normal(rng);
                 particles[i].v[d] = v[i][d];
@@ -99,7 +116,7 @@ struct Boxes {
         REQUIRE(alive > 0);
     }
     std::vector<Moments> moments() {
-        ws.measure(off, cells, false, nullptr);
+        ws.measure(off, cells, false, nullptr, nullptr, p);
         return read(ws.moments, cells);
     }
     Counters counters() {
@@ -869,4 +886,398 @@ TEST_CASE("Cluster HDF5 Rayleigh moments and CSD across ranks", "[cluster][clust
     }
     std::printf("optics axial=%d ranks=%d Dp=%.10g max relative error=%.4g\n", axial, ranks, dp, worst);
     CHECK(worst < 2e-15);
+}
+
+namespace {
+SpeciesTable helium(const Model& m) {
+    SpeciesTable gas;
+    gas.n = 2;
+    gas.sp[m.condensable_species] = preset::Ar;
+    gas.sp[m.condensable_species].mass = m.m1;
+    gas.sp[1 - m.condensable_species] = preset::He;
+    return gas;
+}
+
+Model bykov_model() {
+    Model m;
+    m.binding_model = BindingModel::BykovTable;
+    m.sticking_model = StickingModel::ZhongTable;
+    m.phase_state = true;
+    m.three_body_max_size = 8;
+    m.r_offset = 3.76e-10;
+    m.nucleation_kernel = NucleationKernel::Cutoff;
+    return m;
+}
+
+// Independent per-cell sums from the raw FP64 arrays and particle species.
+// This catches a matching mistake in the GPU collision and moment routines.
+struct Inventory {
+    std::array<long long, kMaxSpecies> counts{};
+    Velocity p{};
+    // Binding and thermal sums can nearly cancel in a cold box.
+    long double energy = 0;
+};
+std::vector<Inventory> inventory(Boxes& b, const SpeciesTable& gas) {
+    const auto& m = b.ws.model;
+    const int n = b.size();
+    auto off = read(b.off, b.cells + 1);
+    auto ps = read(b.p, n);
+    auto v = read(b.ws.cur.v, n);
+    auto sizes = read(b.ws.cur.csize, n);
+    auto weights = read(b.ws.cur.cwfac, n);
+    auto e = read(b.ws.cur.ceint, n);
+    std::vector<Inventory> out(b.cells);
+    bool valid = true;
+    for (int c = 0; c < b.cells; ++c) {
+        auto& s = out[c];
+        for (int i = off[c]; i < off[c + 1]; ++i) {
+            int sp = ps[i].species, g = sizes[i];
+            if (sp >= gas.n) FAIL("invalid species index");
+            bool vapor = sp == m.condensable_species;
+            valid &= weights[i] == 1 && g >= 1 && (vapor || g == 1) && e[i] >= 0;
+            double mass = vapor ? g * m.m1 : gas.sp[sp].mass;
+            s.counts[sp] += g;
+            s.p += v[i] * mass;
+            long double v2 = 0;
+            for (int d = 0; d < 3; ++d)
+                v2 += static_cast<long double>(v[i][d]) * v[i][d];
+            s.energy += .5L * mass * v2 + e[i] - m.bind(g);
+        }
+    }
+    REQUIRE(valid);
+    return out;
+}
+void conservation(Boxes& b, const SpeciesTable& gas, int steps) {
+    auto before = inventory(b, gas);
+    b.run(steps);
+    auto after = inventory(b, gas);
+    auto z = b.moments();
+    double dp = 0, de = 0;
+    for (int c = 0; c < b.cells; ++c) {
+        REQUIRE(before[c].counts == after[c].counts);
+        CHECK(z[c].atoms == after[c].counts[b.ws.model.condensable_species]);
+        CAPTURE(c, before[c].energy, after[c].energy);
+        CHECK_THAT(double(z[c].energy / after[c].energy), Catch::Matchers::WithinRel(1., 1.e-12));
+        dp = std::max(dp, sqrt((after[c].p - before[c].p).norm2() / before[c].p.norm2()));
+        double err = double((after[c].energy - before[c].energy) / before[c].energy);
+        REQUIRE(std::isfinite(err));
+        de = std::max(de, std::abs(err));
+    }
+    auto x = b.counters();
+    std::printf("Stage2 gmax=%d species=%d steps=%d dp=%.5g de=%.5g nuc=%ld stick=%ld "
+                "diss=%ld heat=%ld evap=%ld coal=%ld peak=%.5g clips=%ld\n",
+                b.ws.model.three_body_max_size, gas.n, steps, dp, de, x.nuc, x.stick, x.diss,
+                x.heat, x.evap, x.coal, x.peak, x.clips);
+    CHECK(dp < 1.e-11);
+    CHECK(de < 1.e-11);
+    CHECK(x.clips == 0);
+    CHECK(x.peak <= 1.);
+    if (steps >= 5000) {
+        CHECK(x.nuc > 0);
+        CHECK(x.stick > 0);
+        CHECK(x.diss > 0);
+        CHECK(x.evap > 0);
+        CHECK(x.coal > 0);
+        CHECK(x.heat > 0);
+    }
+}
+} // namespace
+
+TEST_CASE("Stage2 three-body carrier and polyatomic recoil", "[cluster][stage2][cluster-smoke]") {
+    Model m = bykov_model();
+    m.condensable_species = 1;
+    m.carrier_efficiency = 2;
+    auto gas = helium(m);
+    gas.n = 3;
+    gas.sp[2] = preset::N2;
+    gas.sp[2].zeta_rot = 3;
+    m.Zc = gas.sp[2].z_rot = gas.sp[2].z_vib = 1;
+    for (auto kernel :
+         {NucleationKernel::Cutoff, NucleationKernel::Regularized, NucleationKernel::Tce}) {
+        m.nucleation_kernel = kernel;
+        Boxes b(m, 8, 48, 1.e26, 75, 2.e-12, 3081, {2, 2, 3, 4, 7, 8, 13, 19, 21}, 50, 2, 0, gas,
+                18);
+        conservation(b, gas, 24);
+        CHECK(b.counters().heat > 0);
+    }
+}
+
+TEST_CASE("Stage2 isolated Ar-He and Bykov Model 1 conservation", "[cluster][stage2][stage2-1a]") {
+    for (int setup : {0, 1, 2}) {
+        auto m = setup ? bykov_model() : Model{};
+        m.nucleation_kernel = NucleationKernel::Regularized;
+        auto gas = setup == 1 ? SpeciesTable{} : helium(m);
+        Boxes b(m, 32, 160, 1.e25, 65, 1.5e-11, 24680,
+                {2, 2, 2, 3, 3, 4, 5, 7, 8, 9, 10, 13, 19, 20, 23}, 95, 3, 0, gas,
+                setup == 1 ? 0 : 64);
+        conservation(b, gas, 5000);
+    }
+}
+
+TEST_CASE("Stage2 helium equilibrates Ar clusters", "[cluster][stage2][stage2-2a]") {
+    Model m;
+    m.nucleation = m.sticking = m.coalescence = m.dimer_dissoc = m.evaporation = false;
+    m.Zc = 1;
+    auto gas = helium(m);
+    std::vector<int> sizes;
+    for (int g : {2, 10, 100})
+        sizes.insert(sizes.end(), 4, g);
+    Boxes b(m, 512, 128, 4.e24, 60, 1.2e-10, 13073, sizes, 175, 2, 0, gas, 116);
+    double e = 0, dof = 0;
+    std::vector<Velocity> bulk;
+    for (auto& z : b.moments()) {
+        double mass = z.atoms + 116 * preset::He.mass / m.m1;
+        bulk.push_back(z.momentum / mass);
+        e += z.energy - .5 * m.m1 * z.momentum.norm2() / mass;
+        for (int g : sizes)
+            e += m.bind(g);
+        dof += 3 * (b.ppc - 1) + z.dof;
+    }
+    double teq = 2 * e / (dof * kBoltzmann);
+    b.run(1400);
+    double t[3]{}, tr[3]{}, tg = 0;
+    constexpr int ns = 40;
+    for (int j = 0; j < ns; ++j) {
+        b.run(20);
+        auto eint = read(b.ws.cur.ceint, b.size());
+        auto v = read(b.ws.cur.v, b.size());
+        for (int c = 0; c < b.cells; ++c)
+            for (int k = 0; k < 12; ++k) {
+                t[k / 4] += eint[c * b.ppc + k];
+                tr[k / 4] += (v[c * b.ppc + k] - bulk[c]).norm2();
+            }
+        for (auto& z : b.moments()) {
+            double mass = 116 * preset::He.mass / m.m1;
+            tg += m.m1 * (z.mono_v2 - z.mono_v.norm2() / mass) / (3 * kBoltzmann * 115);
+        }
+    }
+    tg /= ns * b.cells;
+    std::printf("Stage2 T_eq=%.5f He=%.5f\n", teq, tg);
+    CHECK_THAT(tg, Catch::Matchers::WithinRel(teq, .02));
+    for (int k = 0; k < 3; ++k) {
+        int n = sizes[k * 4];
+        t[k] /= ns * b.cells * 4 * .5 * kBoltzmann * zeta(n);
+        // Conditioning on each box's conserved momentum removes m_i/M
+        // of each particle's translational variance.
+        double total = 4 * (2 + 10 + 100) + 116 * preset::He.mass / m.m1;
+        tr[k] *= n * m.m1 / (ns * b.cells * 4 * 3 * kBoltzmann * (1 - n / total));
+        std::printf("Ar%d Tint=%.6g ratio=%.6f Ttr=%.6g ratio=%.6f\n", n, t[k], t[k] / teq, tr[k],
+                    tr[k] / teq);
+        CHECK_THAT(tr[k], Catch::Matchers::WithinRel(teq, .02));
+        CHECK_THAT(t[k], Catch::Matchers::WithinRel(teq, .02));
+    }
+}
+
+TEST_CASE("Stage2 He density sweep at fixed Ar density", "[cluster][stage2][stage2-2b]") {
+    Model m;
+    m.max_size = 2;
+    m.nucleation_kernel =
+        GENERATE(NucleationKernel::Cutoff, NucleationKernel::Regularized, NucleationKernel::Tce);
+    std::printf("Stage2 He kernel=%d\n", int(m.nucleation_kernel));
+    constexpr double t = 80, ar = 2.e25;
+    const int na = 128;
+    std::vector<double> sweep;
+    for (int he : {32, 80, 160}) {
+        double rho = ar * (na + he) / na;
+        Boxes b(m, 1024, na + he, rho, t, .06 / (rho * m.mean11(t)), 874 + he, {}, 0, 2, 0,
+                helium(m), he);
+        b.run(400);
+        constexpr int ns = 400;
+        for (int j = 0; j < ns; ++j) {
+            b.run(6);
+            b.ws.measure(b.off, b.cells, true, nullptr, nullptr, b.p);
+        }
+        double dim = 0, mon = 0;
+        for (auto& row : read(b.ws.samples, b.cells)) {
+            dim += row.sums.clusters;
+            mon += row.sums.mon;
+        }
+        double measured = dim * b.cells * ns * na / (mon * mon * ar);
+        sweep.push_back(measured);
+        std::printf("Stage2 He=%.3g Ar=%.3g K_eq=%.7g ratio=%.6g dimers=%.0f\n", rho - ar, ar,
+                    measured, measured / m.keq(t), dim);
+        CHECK_THAT(measured, Catch::Matchers::WithinRel(m.keq(t), .05));
+    }
+    auto [lo, hi] = std::minmax_element(sweep.begin(), sweep.end());
+    CHECK(*hi / *lo < 1.05);
+}
+
+namespace {
+// Homogeneous thermostatted ensemble. Only monomer peculiar velocities
+// are rescaled. No cluster population or internal energy is prescribed.
+void hold_temperature(Boxes& b, double t, double* acc) {
+    int n = b.size();
+    b.ws.bath_state(n, acc, nullptr);
+    auto v = read(acc, 5);
+    Velocity cm{v[1] / v[0], v[2] / v[0], v[3] / v[0]};
+    double temp = b.ws.model.m1 * (v[4] / v[0] - cm.norm2()) / (3 * kBoltzmann);
+    b.ws.bath_scale(b.p, n, cm, sqrt(t / temp), nullptr);
+}
+
+std::array<double, 5> population(Boxes& b) {
+    std::array<double, 5> counts{};
+    for (int n : read(b.ws.cur.csize, b.size()))
+        if (n >= 1 && n <= 4) ++counts[n];
+    return counts;
+}
+} // namespace
+
+TEST_CASE("Stage2 Bykov equilibrium chain", "[cluster][stage2][stage2-kc]") {
+    Model m = bykov_model();
+    m.max_size = 4;
+    m.coalescence = false;
+    constexpr double rho = 2.e26, t = 45;
+    Boxes b(m, 1024, 256, rho, t, .02 / (rho * m.mean11(t)), 12193);
+    Arena aux(2048);
+    auto acc = aux.carve<double>(5);
+    std::array<double, 5> density{};
+    constexpr int ns = 400;
+    for (int i = -200; i < ns; ++i) {
+        b.run(10);
+        hold_temperature(b, t, acc);
+        if (i < 0) continue;
+        auto count = population(b);
+        for (int g = 1; g <= 4; ++g)
+            density[g] += count[g] * rho / (b.cells * b.ppc * ns);
+    }
+    for (int g = 2; g <= 4; ++g) {
+        double kc = density[1] * density[g - 1] / density[g];
+        double expected = m.kc(g, t, g > 2);
+        std::printf("Stage2 g=%d T=%g prev=%.5g n=%.5g K_C=%.6g target=%.6g ratio=%.6f\n", g, t,
+                    density[g - 1], density[g], kc, expected, kc / expected);
+        CHECK(std::abs(kc / expected - 1) < .15);
+    }
+}
+
+TEST_CASE("Stage2 Bykov growth after a quench", "[cluster][stage2][stage2-quench]") {
+    constexpr double t = 15., rho = 5.e26;
+    double fraction[2][5]{};
+    for (int run = 0; run < 2; ++run) {
+        Model m = bykov_model();
+        m.three_body_max_size = run ? 8 : 2;
+        m.coalescence = false;
+        Boxes b(m, 2048, 128, rho, t, .01 / (rho * m.mean11(t)), 14159);
+        Arena aux(2048);
+        auto acc = aux.carve<double>(5);
+        for (int i = 0; i < 250; ++i) {
+            b.run(1);
+            hold_temperature(b, t, acc);
+        }
+        auto count = population(b);
+        for (int g = 1; g <= 4; ++g)
+            fraction[run][g] = count[g] / (b.cells * b.ppc);
+        std::printf("Stage2 gmax=%d T=%g n=%g N1=%.0f N2=%.0f N3=%.0f N4=%.0f\n",
+                    m.three_body_max_size, t, rho, count[1], count[2], count[3], count[4]);
+    }
+    for (int g : {3, 4}) {
+        std::printf("Stage2 %d-mer relative abundance=%.5g\n", g, fraction[1][g] / fraction[0][g]);
+        CHECK(fraction[1][g] > 1.5 * fraction[0][g]);
+    }
+}
+
+TEST_CASE("Stage2 axisymmetric Ar-He jet at matched Ar pressure",
+          "[cluster][stage2][axisymmetric][stage2-jet]") {
+    // Same geometry, Ar partial density, inlet T and axial drift. Discard
+    // startup and compare x/D in [1, 3), r/D < .15 in the second window.
+    double speed[2]{}, temp[2]{};
+    for (int mix : {0, 1}) {
+        auto spec = jet_fixture::case4();
+        spec["domain"] = YAML::Load("{hi: [0.001544, 0.000772, 1.e-5], cells: [80,40,1]}");
+        spec["cluster"] = YAML::Load("{nucleation_kernel: cutoff}");
+        auto gas = spec["gas"];
+        gas["species"] = YAML::Load("[{name: Ar, mass: 6.6335e-26, frac: 1}]");
+        if (mix) gas["species"].push_back(YAML::Load("{name: He, frac: 1}"));
+        gas["fn"] = 5.987838111149166e10 * (1 + mix);
+        gas["n0"] = 3.265474842824777e24 * (1 + mix);
+        spec["boundaries"]["x-"]["n_in"] = 2.12098812697894e24 * (1 + mix);
+        auto run = spec["run"];
+        run["steps"] = 5000;
+        run["diag_every"] = run["output_every"] = 2500;
+        run["sample_every"] = 5;
+        run["max_particles"] = 160000;
+        auto data = jet_fixture::run_jet(spec);
+        REQUIRE(data.contains("n_carrier") == bool(mix));
+        double he = 0;
+        bool valid = true;
+        for (int i = 0; i < 3200; ++i) {
+            double n = data.at("number_density")[i];
+            double carrier = mix ? data.at("n_carrier")[i] : 0.;
+            double mon = data.at("n_mon")[i], clu = data.at("n_clu")[i];
+            double atoms = data.at("n_atom")[i], bound = atoms - mon;
+            valid &= carrier >= 0 && std::abs(n - mon - clu - carrier) <= 1e-13 * n;
+            valid &= std::abs(data.at("g")[i] * atoms - bound) <= 1e-13 * atoms;
+            valid &= std::abs(data.at("N_ave")[i] * clu - bound) <= 1e-13 * atoms;
+            valid &= std::abs(data.at("rayleigh_m2")[i] - data.at("rayleigh_clu_m2")[i] - mon) <=
+                     1e-13 * atoms;
+            if (i / 80 < 3 && i % 80 >= 20 && i % 80 < 60) {
+                speed[mix] += data.at("velocity")[3 * i] / 120;
+                temp[mix] += data.at("T_gas")[i] / 120;
+                he += carrier / 120;
+            }
+        }
+        CHECK(valid);
+        if (mix) CHECK(he > 0);
+        std::printf("Stage2 jet mix=%d u=%.5f T=%.5f n_He=%.6g\n", mix, speed[mix], temp[mix], he);
+    }
+    CHECK(speed[1] > 1.1 * speed[0]);
+    CHECK(temp[1] < .95 * temp[0]);
+}
+
+TEST_CASE("Stage2 Bykov tables and kinetic constants", "[cluster][stage2][cluster-smoke]") {
+    auto m = bykov_model();
+    using Catch::Matchers::WithinRel;
+    const double solid[] = {1.98, 3.96, 5.94, 6.08, 6.89, 7.50, 6.36,
+                            8.28, 8.25, 8.27, 9.86, 12.2, 10.4, 10.5};
+    const double ps[] = {.06, .075, .10, .16, .30, .50, .67, .75, .80, .833, .857, .876, .891, .90};
+    double total = 0;
+    for (int g = 2; g <= 100; ++g) {
+        double e =
+            g <= 15 ? solid[g - 2] * 1.e-21
+                    : 12.79e-21 - (g == 19 ? 0. : 10.81e-21 * (pow(g - 1., .6) - pow(g - 2., .6)));
+        total += e;
+        CHECK_THAT(m.bind(g) / total, WithinRel(1., 2.e-15));
+        CHECK_THAT(m.removal(g) / e, WithinRel(1., 5.e-14));
+        CHECK_THAT(m.release(g - 1, 1) / e, WithinRel(1., 5.e-14));
+        CHECK(m.stick(g, 0) == (g < 8 ? 0. : g <= 15 ? ps[g - 2] : .90));
+        CHECK(bykov::sticking(g) == (g <= 15 ? ps[g - 2] : .90));
+        CHECK(m.radius(g) == m.r0 * std::cbrt(double(g)) + m.r_offset);
+    }
+    CHECK(m.radius(1) == .5 * m.d_ref);
+    CHECK(bykov::melting(12) == 20.);
+    CHECK(bykov::melting(13) == 35.);
+    CHECK_THAT(bykov::melting(100), WithinRel(41.003, 1.e-14));
+    const double threshold = .5 * zeta(13) * kBoltzmann * 35.;
+    CHECK_FALSE(m.liquid(13, .99 * threshold));
+    CHECK(m.liquid(13, 1.01 * threshold));
+    CHECK(m.evap_rate(8, 1.e-19) == 0.);
+    CHECK(m.evap_rate(13, m.removal(13) * .99) == 0.);
+    double hot = 2 * m.removal(13);
+    double rate = m.evap_rate(13, hot);
+    m.phase_state = false;
+    CHECK(m.evap_rate(13, hot) < rate);
+    CHECK_THAT(m.kc(2, 80, false) / 3.827e27, WithinRel(1., .001));
+    CHECK_THAT(m.kc(3, 80, true) / 3.446e28, WithinRel(1., .001));
+    CHECK_THAT(m.kc(4, 80, true) / 7.529e27, WithinRel(1., .001));
+    CHECK(m.kappa(2) == 1.);
+    double ratio = (m.radius(1) + m.radius(2)) / (2 * m.radius(2));
+    CHECK_THAT(m.kappa(3), WithinRel(ratio * ratio * pow(4. / 3, -m.kr_b), 1.e-14));
+}
+
+TEST_CASE("Stage2 helium is the only possible spectator", "[cluster][stage2][cluster-smoke]") {
+    for (double eff : {0., 1.}) {
+        Model m;
+        m.max_size = 2;
+        m.dimer_dissoc = m.heat_transfer = false;
+        m.carrier_efficiency = eff;
+        m.nucleation_kernel = NucleationKernel::Cutoff;
+        auto gas = helium(m);
+        Boxes b(m, 128, 3, 3.e26, 50, 1.e-11, 452, {}, 0, 2, 0, gas, 1);
+        conservation(b, gas, 20);
+        auto n = b.counters().nuc;
+        if (eff)
+            CHECK(n > 0);
+        else
+            CHECK(n == 0);
+        CHECK(b.size() == 384 - n);
+    }
 }

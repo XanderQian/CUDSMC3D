@@ -1,0 +1,37 @@
+# Uniform, periodic Ar-He box with the Bykov small-cluster chain.
+domain:
+  hi: [1.e-6, 1.e-6, 1.e-6]
+  cells: [4, 4, 4]
+gas:
+  species:
+    - {name: He, frac: 0.5}
+    - {name: Ar, frac: 0.5}
+  n0: 2.e25
+  t0: 60
+  v0: [200, 0, 0]
+  fn: 0
+boundaries:
+  x-: {type: periodic}
+  x+: {type: periodic}
+  y-: {type: periodic}
+  y+: {type: periodic}
+  z-: {type: periodic}
+  z+: {type: periodic}
+cluster:
+  condensable_species: Ar
+  three_body_max_size: 8
+  binding_model: bykov_table
+  phase_state: true
+  sticking_model: zhong_table
+  r_offset: 3.76e-10
+  nucleation_kernel: cutoff
+run:
+  steps: 300
+  dt: 1.e-11
+  ppc: 128
+  max_particles: 32768
+  seed: 12345
+  diag_every: 100
+  sample_every: 5
+  output_every: 100
+  output_prefix: output/cluster_ar_he

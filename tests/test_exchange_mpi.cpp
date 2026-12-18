@@ -97,7 +97,16 @@ TEST_CASE("HybridExchange keeps extended cluster records", "[mpi][cluster]") {
         cluster::Wire w{};
         const int tag = 2*rank + side;
         w.p.x[0] = .125f * tag;
+        w.p.species = side;
+        w.p.e_rot = side ? 1.e-21f : 0.f;
+        w.p.e_vib = side ? 2.e-21f : 0.f;
         w.state = {{1. + tag*1.e-12, 2., -3.}, (tag+1)*1.e-21, .25, 16+tag, 3};
+        if (side) {
+            w.state.csize = 1;
+            w.state.ctier = 0;
+            w.state.cwfac = 1.;
+            w.state.ceint = 3.e-21;
+        }
         return w;
     };
     Arena arena(4096);
@@ -118,6 +127,9 @@ TEST_CASE("HybridExchange keeps extended cluster records", "[mpi][cluster]") {
         for (int side=0; side<2; ++side) {
             auto peer = record(ring_nb()[0][side], 1-side);
             CHECK(data[side].p.x[0] == peer.p.x[0]);
+            CHECK(data[side].p.species == peer.p.species);
+            CHECK(data[side].p.e_rot == peer.p.e_rot);
+            CHECK(data[side].p.e_vib == peer.p.e_vib);
             CHECK(data[side].state.v[0] == peer.state.v[0]);
             CHECK(data[side].state.csize == peer.state.csize);
             CHECK(data[side].state.ceint == peer.state.ceint);

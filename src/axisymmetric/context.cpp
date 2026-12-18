@@ -70,7 +70,7 @@ int Context::fill(const Config& cfg, const Grid& g, double fn, Particle* p,
     buf.gas[0] = {stagnant ? Vec<VReal, 3>{} : cfg.v0, cfg.t0, {}};
     std::copy_n(cfg.gas.cdf.begin(), cfg.gas.n, buf.gas[0].cdf);
     upload(buf, rows, s);
-    inject(p, state.cur, 0, n, g, cfg.gas, cfg.axis, buf, seed, 0, s);
+    inject(p, state.cur, 0, n, g, cfg.gas, cfg.axis, buf, seed, 0, s, state.carriers != nullptr);
     return n;
 }
 
@@ -154,7 +154,7 @@ int Context::emit(const Config& cfg, const Grid& g, Particle* p, cluster::Worksp
         throw std::runtime_error("axisymmetric inlet exceeded max_particles");
     int n = int(remainder);
     remainder -= n;
-    inject(p, state.cur, tail, n, g, cfg.gas, cfg.axis, buf, seed, step, s);
+    inject(p, state.cur, tail, n, g, cfg.gas, cfg.axis, buf, seed, step, s, state.carriers != nullptr);
     return n;
 }
 

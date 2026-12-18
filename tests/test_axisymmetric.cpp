@@ -1,5 +1,5 @@
 #include <hdf5.h>
-#include <yaml-cpp/yaml.h>
+#include "jet_fixture.hpp"
 #include <spawn.h>
 #include <sys/wait.h>
 #include "core/format_compat.hpp"
@@ -361,6 +361,8 @@ struct RunDir {
         fs::remove_all(path, ignored);
     }
 };
+} // namespace
+namespace jet_fixture {
 YAML::Node case4() {
     return YAML::LoadFile(
         (fs::path(__FILE__).parent_path().parent_path() / "examples/axisym_freejet_ar.yaml")
@@ -369,7 +371,6 @@ YAML::Node case4() {
 
 // Drive the actual solver, including the parser, migration/sort pipeline,
 // sampling windows, collective HDF5 writer and XDMF descriptor.
-using Data = std::map<std::string, std::vector<double>>;
 Data run_jet(YAML::Node spec) {
     RunDir tmp;
     auto file = (tmp.path / "input.yaml").string();
@@ -432,7 +433,9 @@ Data run_jet(YAML::Node spec) {
                 1000 * elapsed / step);
     return data;
 }
-} // namespace
+} // namespace jet_fixture
+using jet_fixture::case4;
+using jet_fixture::run_jet;
 
 TEST_CASE("Axisymmetric Bykov Case 4 sonic plane and tiered cluster freezing",
           "[axisymmetric][jet]") {

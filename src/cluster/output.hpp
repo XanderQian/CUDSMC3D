@@ -30,8 +30,9 @@ inline GlobalDiagnostics global_stats(const Workspace& ws, cudaStream_t stream) 
 }
 
 inline void diagnose(Workspace& ws, const int* off, int nc, double fn, double* h, bool root,
-                     cudaStream_t stream, const axis::Context* rings = nullptr) {
-    ws.measure(off, nc, false, stream);
+                     cudaStream_t stream, const axis::Context* rings = nullptr,
+                     const Particle* p = nullptr) {
+    ws.measure(off, nc, false, stream, nullptr, p);
     std::fill_n(h, 7, 0.);
     double totals[3]{};
     int i = 0;
@@ -142,7 +143,14 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const Con
     std::vector<FieldOut> fields;
     for (auto name : names) fields.push_back({name, data.data() + fields.size() * nc});
     if (rings) rings->fields(fields);
-    std::vector<double> dimers, n_dimer;
+    std::vector<double> dimers, n_dimer, n_carrier;
+    std::vector<CarrierMoments> carriers;
+    if (ws.carriers) {
+        carriers = download(ws.carriers, active, stream);
+        n_carrier.resize(nc);
+        fields.push_back({"n_carrier", n_carrier.data()});
+        cudaMemsetAsync(ws.carriers, 0, active * sizeof(CarrierMoments), stream);
+    }
     if (rings && rings->dimers) {
         dimers = download(rings->dimers, active, stream);
         n_dimer.resize(nc);
@@ -156,21 +164,27 @@ inline void output(Workspace& ws, const float* frac, const Grid& grid, const Con
         double scale = rings ? rings->density[i] : fn / (grid.cell_vol * std::max(1. / 64, double(volumes[i])));
         double density = scale / samples, rate = scale / (steps * dt);
         if (!dimers.empty()) n_dimer[i] = dimers[index] * density;
-        double total = z.mon + z.clusters;
+        const auto gas = ws.carriers ? carriers[index] : CarrierMoments{};
+        if (ws.carriers) n_carrier[i] = gas.count_sum * density;
+        const double mass = z.atoms + gas.mass_sum;
+        const double mono_mass = z.mon + gas.mass_sum;
+        const double monomers = z.mon + gas.count_sum;
+        double total = monomers + z.clusters;
         double bound = z.atoms - z.mon;
         double n = z.clusters ? bound / z.clusters : 0.;
         double factor = m.m1 / (3 * kBoltzmann);
         double t =
-            total ? factor * std::max(0., z.all_v2 - z.momentum.norm2() / z.atoms) / total : 0.;
-        double tg = z.mon ? factor * std::max(0., z.mono_v2 - z.mono_v.norm2() / z.mon) / z.mon : t;
+            total ? factor * std::max(0., z.all_v2 - z.momentum.norm2() / mass) / total : 0.;
+        double tg = monomers ? factor * std::max(0., z.mono_v2 - z.mono_v.norm2() / mono_mass) /
+                                   monomers : t;
         double tc = z.dof ? 2 * z.internal / (kBoltzmann * z.dof) : 0.;
-        for (int d = 0; d < 3; ++d) velocity[3 * i + d] = z.atoms ? z.momentum[d] / z.atoms : 0.;
+        for (int d = 0; d < 3; ++d) velocity[3 * i + d] = mass ? z.momentum[d] / mass : 0.;
         int k = 0;
         auto store = [&](double value) { data[std::size_t(k++) * nc + i] = value; };
         store(total * density);
         store(t);
-        store(0);
-        store(0);
+        store(gas.zr ? 2 * gas.rot / (kBoltzmann * gas.zr) : 0.);
+        store(gas.zv ? 2 * gas.vib / (kBoltzmann * gas.zv) : 0.);
         store(rings ? a.collisions * fn * rings->weights[i] : a.collisions);
         store(z.mon * density);
         store(z.atoms * density);

@@ -54,13 +54,16 @@ namespace dsmc {
 /// Mixture Maxwellian efflux through a unit-area face [particles/(m^2 s)]:
 /// sum over species of (frac_s * n_in) * flux(m_s, T, u_n).
 inline Real inlet_flux_mixture(const SpeciesTable& gas, Real n_in, Real T,
-                               Real u_n) {
+                               Real u_n, double* cdf = nullptr) {
     Real phi = 0;
     for (std::uint8_t s = 0; s < gas.n; ++s) {
         const Real w = (s == 0) ? gas.cdf[0]
                                 : gas.cdf[s] - gas.cdf[s - 1];
         phi += w * inlet_flux(n_in, T, gas.sp[s].mass, u_n);
+        if (cdf) cdf[s] = phi;
     }
+    if (cdf && phi > 0)
+        for (int s = 0; s < gas.n; ++s) cdf[s] /= phi;
     return phi;
 }
 
@@ -636,7 +639,7 @@ private:
             cell_bytes += static_cast<std::size_t>(bal_w_n_) * sizeof(double);
         if (rings_) cell_bytes += axis::Context::storage(cell_cap, g_.n_global[1], cfg_);
         if (cluster_)
-            cell_bytes += cluster::Workspace::per_cell() * cell_cap +
+            cell_bytes += cluster::Workspace::per_cell(cfg_.gas.n > 1) * cell_cap +
                           sizeof(double) * cluster::csd_size(cfg_.csd_stations);
         std::size_t budget = static_cast<std::size_t>(0.80 * free_b);
         budget = (budget > cell_bytes) ? budget - cell_bytes : budget / 4;
@@ -663,7 +666,9 @@ private:
         const std::size_t cub_bytes =
             DeviceOps<Coll>::cub_temp_bytes(cap_, cell_cap, nullsc, s_);
 
-        if (state_) cell_bytes += cluster::Workspace::fixed(cap_, cell_cap, cfg_.cluster);
+        if (state_)
+            cell_bytes += cluster::Workspace::fixed(cap_, cell_cap, cfg_.cluster,
+                                                    cluster_ && cfg_.gas.n > 1);
         if (rings_) cell_bytes += axis::Buffers::scan_storage(cap_);
         arena_ = std::make_unique<Arena>(
             per_slot * static_cast<std::size_t>(cap_) + cell_bytes
@@ -681,7 +686,7 @@ private:
         rhi_ = payload();
         if (cluster_)
             cluster_->allocate(*arena_, cfg_.cluster, cap_, cell_cap, s_,
-                               cluster::csd_size(cfg_.csd_stations));
+                               cluster::csd_size(cfg_.csd_stations), cfg_.gas);
         else if (rings_) state_->allocate_transport(*arena_, cap_);
         if (rings_) rings_->allocate(*arena_, cap_, cell_cap, g_.n_global[1], cfg_);
         sc_.cell_id   = arena_->carve<Index>(cap_);
@@ -725,7 +730,7 @@ private:
         }
         if (cfg_.th.on) {
             sc_.th_u   = arena_->carve<double>(3 * cell_cap);
-            sc_.th_acc = arena_->carve<double>(5);
+            sc_.th_acc = arena_->carve<double>(cluster_ && cfg_.gas.n > 1 ? 6 : 5);
         }
         if (cfg_.fc.on) {
             sc_.fc_modes = arena_->carve<fc::Mode>(fc_modes_.size());
@@ -776,7 +781,7 @@ private:
         DeviceOps<Coll>::init(cur_, n_, cfg_.ppc, g_, cfg_.gas, cfg_.t0,
                               cfg_.v0,
                               cfg_.ic == "tgv" ? cfg_.ic_u0 : 0.0,
-                              surf_, particle_seed_, s_);
+                              surf_, particle_seed_, s_, cluster_ && cfg_.gas.n > 1);
         if (cluster_) cluster_->init(cur_, 0, n_, s_);
         cudaStreamSynchronize(s_);
     }
@@ -872,6 +877,9 @@ private:
     void emit_inlets() {
         using Ops = DeviceOps<Coll>;
         const auto& gas = cfg_.gas;
+        InletCdf flux;
+        const bool mixture = cluster_ && gas.n > 1;
+        if (mixture) flux = {};
         Index cnt[6] = {}, off[6] = {};
         Index total = 0;
         for (std::size_t f = 0; f < 6; ++f) {
@@ -880,7 +888,8 @@ private:
             const VReal u_n = (f & 1) ? -bc_params_.vel[f][ax]
                                       :  bc_params_.vel[f][ax];
             const Real rate = inlet_flux_mixture(
-                gas, bc_params_.n_in[f], bc_params_.T[f], u_n);
+                gas, bc_params_.n_in[f], bc_params_.T[f], u_n,
+                mixture ? flux.values[f] : nullptr);
             const Real expect = rate * g_.face_area(f) * cfg_.dt / fn_
                                 + emit_frac_[f];
             Index k = static_cast<Index>(expect);
@@ -897,7 +906,8 @@ private:
         cudaMemcpyAsync(sc_.emit_off, off, 6 * sizeof(Index),
                         cudaMemcpyHostToDevice, s_);
         Ops::emit(cur_, n_, total, sc_.emit_cnt, sc_.emit_off, g_,
-                  bc_params_, gas, surf_, cfg_.dt, particle_seed_, step_, s_);
+                  bc_params_, gas, surf_, cfg_.dt, particle_seed_, step_, s_,
+                  mixture ? &flux : nullptr);
         if (cluster_) cluster_->init(cur_, n_, total, s_);
         n_ += total;
     }
@@ -1011,21 +1021,23 @@ private:
     /// reservoirs take the linear factor, (r_int-1)*ER.
     void thermo_step() {
         using Ops = DeviceOps<Coll>;
-        if (cluster_) cluster_->bath_state(n_, sc_.th_acc, s_);
+        if (cluster_) cluster_->bath_state(n_, sc_.th_acc, s_, cur_);
         else Ops::th_state(cur_, sc_, g_, cfg_.gas, s_);
-        double h[5];
-        cudaMemcpyAsync(h, sc_.th_acc, 5 * sizeof(double),
+        const int nacc = cluster_ && cfg_.gas.n > 1 ? 6 : 5;
+        double h[6];
+        cudaMemcpyAsync(h, sc_.th_acc, nacc * sizeof(double),
                         cudaMemcpyDeviceToHost, s_);
         cudaStreamSynchronize(s_);
-        double g[5];
-        MPI_Allreduce(h, g, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double g[6];
+        MPI_Allreduce(h, g, nacc, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
         const double T0 = cfg_.th.T0;
         const double dt_eff = cfg_.th.every * cfg_.dt;
         if (cluster_) {
             if (g[0] < 2) return;
-            cluster::Velocity u{g[1]/g[0], g[2]/g[0], g[3]/g[0]};
-            double thermal = cfg_.cluster.m1 * (g[4] - g[0]*u.norm2());
+            const double mass = nacc == 6 ? g[5] : g[0];
+            cluster::Velocity u{g[1]/mass, g[2]/mass, g[3]/mass};
+            double thermal = cfg_.cluster.m1 * (g[4] - mass*u.norm2());
             if (thermal <= 0) return;
             th_last_T_ = thermal / (3*kBoltzmann*g[0]);
             double w = cfg_.th.type == 1 ? dt_eff/cfg_.th.tau : 1.;
@@ -1277,7 +1289,7 @@ private:
     void diagnostics() {
         double h[7];
         if (cluster_) {
-            cluster::diagnose(*cluster_, sc_.cell_off, active_cells(), fn_, h, mpi_.is_root(), s_, rings_.get());
+            cluster::diagnose(*cluster_, sc_.cell_off, active_cells(), fn_, h, mpi_.is_root(), s_, rings_.get(), cur_);
         } else if (rings_) {
             axis::sample(cur_, state_->cur, sc_.cell_off, rings_->cells, cfg_.gas,
                          rings_->buf.instant, false, s_);
@@ -1303,7 +1315,7 @@ private:
                           MPI_COMM_WORLD);
             bal_I = mx / (sm / mpi_.size());
         }
-        const Real m = cfg_.gas.mass_avg, fn = fn_;
+        const Real m = cluster_ ? cfg_.cluster.m1 : cfg_.gas.mass_avg, fn = fn_;
         const Real KE = gsum[4] * m * fn;
         const Real ER = gsum[5] * fn, EV = gsum[6] * fn;
         if (mpi_.is_root()) {
@@ -1375,7 +1387,7 @@ private:
     }
 
     void sample_clusters() {
-        cluster_->measure(sc_.cell_off, active_cells(), true, s_, rings_ ? rings_->dimers : nullptr);
+        cluster_->measure(sc_.cell_off, active_cells(), true, s_, rings_ ? rings_->dimers : nullptr, cur_);
         if (cluster_->csd)
             cluster_->sample_csd(cfg_.csd_stations, cur_, n_, g_, cfg_.axisymmetric,
                                  cfg_.radial_weight, s_);

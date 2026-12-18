@@ -15,7 +15,7 @@ struct Regularization {
     // At each node expand (1 + z T / T_reg)^chi about the panel centre:
     // (1+q)^chi * (1 + d q/(1+q))^chi, q=z T0/T_reg, d=(T-T0)/T0.
     // |d| <= 1/17, so terms of order 16 and up are below roundoff for Ar.
-    explicit Regularization(const Model& m) {
+    explicit Regularization(const BaseModel& m) {
         const long double a = 2.5L - m.omega, chi = m.kr_b + m.omega - 1;
         const long double treg = m.ereg_factor * m.D2_K;
         constexpr long double h = .125L;
@@ -53,7 +53,7 @@ struct Regularization {
         for (int k = terms - 2; k >= 0; --k) v = c[k] + d * v;
         return v;
     }
-    DSMC_HD double rate(const Model& m, double t) const {
+    DSMC_HD double rate(const BaseModel& m, double t) const {
         return 2 * m.kr(t) / (m.mean11(t) * mean(t));
     }
 };

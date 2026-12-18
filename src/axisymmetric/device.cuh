@@ -39,7 +39,7 @@ struct Buffers {
 };
 
 void inject(Particle*, Arrays, int tail, int count, Grid, SpeciesTable, Options, const Buffers&,
-            std::uint64_t seed, int step, cudaStream_t);
+            std::uint64_t seed, int step, cudaStream_t, bool mixture = false);
 
 // Consumes the per-rank particle array, writing only to its idle twin.
 // send_idx is idle until migration, so it doubles as 64-bit scan space.

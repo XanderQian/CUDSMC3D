@@ -108,6 +108,7 @@ __device__ bool inside_any_body(const SurfTable& surf, const Grid& g,
 
 // ------------------------------------------------------------ init kernel --
 
+template<bool mixture>
 __global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
                        SpeciesTable gas, float T0,
                        float tx, float ty, float tz, float tgv_u0,
@@ -161,12 +162,16 @@ __global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
     q.v[0] = gauss(rng) * sigma + dv[0];
     q.v[1] = gauss(rng) * sigma + dv[1];
     q.v[2] = gauss(rng) * sigma + dv[2];
-    q.e_rot = (sp.zeta_rot > 0)
-              ? static_cast<VReal>(-kT * logf(fmaxf(rng.uniform(), 1e-30f)))
-              : VReal(0);
-    q.e_vib = (sp.zeta_vib > 0)
-              ? static_cast<VReal>(-kT * logf(fmaxf(rng.uniform(), 1e-30f)))
-              : VReal(0);
+    if constexpr (mixture) {
+        cluster::thermal_modes(q, sp, rng, Tl);
+    } else {
+        q.e_rot = (sp.zeta_rot > 0)
+                  ? static_cast<VReal>(-kT * logf(fmaxf(rng.uniform(), 1e-30f)))
+                  : VReal(0);
+        q.e_vib = (sp.zeta_vib > 0)
+                  ? static_cast<VReal>(-kT * logf(fmaxf(rng.uniform(), 1e-30f)))
+                  : VReal(0);
+    }
     const float xf[3] = {static_cast<float>(q.x[0]),
                          static_cast<float>(q.x[1]),
                          static_cast<float>(q.x[2])};
@@ -176,11 +181,12 @@ __global__ void k_init(Particle* p, Index n, Index ppc, Grid g,
 
 // ------------------------------------------------------------ emit kernel --
 
+template<class Composition>
 __global__ void k_emit(Particle* p, Index tail, Index n_emit,
                        const Index* emit_cnt, const Index* emit_off,
                        Grid g, BCParams bc, SpeciesTable gas,
                        float dt,
-                       std::uint64_t seed, Index step) {
+                       std::uint64_t seed, Index step, const __grid_constant__ Composition flux) {
     const SurfTable& surf = g_surf;
     const Index i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_emit) return;
@@ -196,7 +202,11 @@ __global__ void k_emit(Particle* p, Index tail, Index n_emit,
     const int sgn = face_side(f);            // +1 hi face, -1 lo face
 
     Particle q{};
-    q.species  = gas.draw(rng.uniform());
+    constexpr bool mixture = std::is_same_v<Composition, InletCdf>;
+    if constexpr (mixture) {
+        const double pick = (rng.next() + .5) * 0x1p-32;
+        while (q.species + 1 < gas.n && pick >= flux.values[f][q.species]) ++q.species;
+    } else q.species = gas.draw(rng.uniform());
     const SpeciesParams& sp = gas.sp[q.species];
     const float T   = static_cast<float>(bc.T[f]);
     const float sig = sqrtf(static_cast<float>(kBoltzmann) * T /
@@ -226,14 +236,18 @@ __global__ void k_emit(Particle* p, Index tail, Index n_emit,
     q.x[ax] = static_cast<VReal>(static_cast<float>(q.x[ax]) -
                                  static_cast<float>(q.v[ax]) * dt *
                                  rng.uniform());
-    q.e_rot = (sp.zeta_rot > 0)
-              ? static_cast<VReal>(-kBoltzmann * T *
-                                   logf(fmaxf(rng.uniform(), 1e-30f)))
-              : VReal(0);
-    q.e_vib = (sp.zeta_vib > 0)
-              ? static_cast<VReal>(-kBoltzmann * T *
-                                   logf(fmaxf(rng.uniform(), 1e-30f)))
-              : VReal(0);
+    if constexpr (mixture) {
+        cluster::thermal_modes(q, sp, rng, T);
+    } else {
+        q.e_rot = (sp.zeta_rot > 0)
+                  ? static_cast<VReal>(-kBoltzmann * T *
+                                       logf(fmaxf(rng.uniform(), 1e-30f)))
+                  : VReal(0);
+        q.e_vib = (sp.zeta_vib > 0)
+                  ? static_cast<VReal>(-kBoltzmann * T *
+                                       logf(fmaxf(rng.uniform(), 1e-30f)))
+                  : VReal(0);
+    }
     const float xf[3] = {static_cast<float>(q.x[0]),
                          static_cast<float>(q.x[1]),
                          static_cast<float>(q.x[2])};
@@ -359,7 +373,7 @@ __device__ void tally_impulse(double* body_ft, int b, float pm,
               lever[0]*dp[1] - lever[1]*dp[0]);
 }
 
-template<bool clusters>
+template<bool clusters, bool mixture = false>
 __global__ void k_move(Particle* p, Index n, float dt, Grid g,
                        BCParams bc, std::array<BCKind,6> kinds,
                        SpeciesTable gas,
@@ -381,6 +395,13 @@ __global__ void k_move(Particle* p, Index n, float dt, Grid g,
     auto accommodate = [&](bool diffuse, float T) {
         if constexpr (clusters) {
             for (int d = 0; d < 3; ++d) cl.v[i][d] = q.v[d];
+            if constexpr (mixture) {
+                if (diffuse && size == 1) {
+                    double old = cl.ceint[i];
+                    cl.ceint[i] = cluster::thermal_modes(q, gas.sp[q.species], rng, T);
+                    return (old - cl.ceint[i]) * weight;
+                }
+            }
             if (diffuse && size > 1) {
                 double old = cl.ceint[i];
                 cl.ceint[i] = cluster::wall_internal(rng, size, old, T, alpha_int);
@@ -1824,11 +1845,14 @@ void DeviceOps<Coll>::init(Particle* p, Index n, Index ppc,
                            const Grid& g, const SpeciesTable& gas,
                            Real T0, const Vec<VReal,3>& vd, Real tgv_u0,
                            const SurfTable& surf,
-                           std::uint64_t seed, cudaStream_t s) {
+                           std::uint64_t seed, cudaStream_t s, bool mixture) {
     upload_surf_table(surf, s);
-    k_init<<<blocks(n), 256, 0, s>>>(p, n, ppc, g, gas,
-        static_cast<float>(T0),
-        vd[0], vd[1], vd[2], static_cast<float>(tgv_u0), seed);
+    auto launch = [&]<bool mix>() {
+        k_init<mix><<<blocks(n), 256, 0, s>>>(p, n, ppc, g, gas,
+            static_cast<float>(T0), vd[0], vd[1], vd[2], static_cast<float>(tgv_u0), seed);
+    };
+    if (mixture) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 template <class Coll>
@@ -1837,12 +1861,15 @@ void DeviceOps<Coll>::emit(Particle* p, Index tail, Index n_emit,
                            const Grid& g, const BCParams& bc,
                            const SpeciesTable& gas, const SurfTable& surf,
                            Real dt, std::uint64_t seed, Index step,
-                           cudaStream_t s) {
+                           cudaStream_t s, const InletCdf* inlet) {
     if (n_emit > 0) {
         upload_surf_table(surf, s);
-        k_emit<<<blocks(n_emit), 256, 0, s>>>(p, tail, n_emit,
-            emit_cnt, emit_off, g, bc, gas,
-            static_cast<float>(dt), seed, step);
+        auto launch = [&](auto flux) {
+            k_emit<<<blocks(n_emit), 256, 0, s>>>(p, tail, n_emit,
+                emit_cnt, emit_off, g, bc, gas, static_cast<float>(dt), seed, step, flux);
+        };
+        if (inlet) launch(*inlet);
+        else launch(nullptr);
     }
 }
 
@@ -1859,6 +1886,10 @@ void DeviceOps<Coll>::move(Particle* p, Index n, Real dt,
     if (!clusters)
         k_move<false><<<blocks(n), 256, 0, s>>>(
             p, n, dt, g, bc, kinds, gas, fn, body_ft, seed, step, {}, 0.);
+    else if (surf.n && clusters->carriers)
+        k_move<true, true><<<blocks(n, 128), 128, 0, s>>>(
+            p, n, dt, g, bc, kinds, gas, fn, body_ft, seed, step,
+            clusters->cur, clusters->model.alpha_int);
     else if (surf.n)
         k_move<true><<<blocks(n, 128), 128, 0, s>>>(
             p, n, dt, g, bc, kinds, gas, fn, body_ft, seed, step,

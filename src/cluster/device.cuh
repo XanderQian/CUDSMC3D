@@ -43,6 +43,11 @@ struct Moments {
     double hist[bins - 1];
     double energy;
 };
+// Allocated only for gas mixtures. Mass is in condensable monomer units.
+struct CarrierMoments {
+    double count, mass, count_sum, mass_sum, rot, vib, zr, zv;
+};
+struct Chemistry;
 struct Sample {
     Moments sums;
     double nuc, stick, evap, coal, collisions, clu_m2;
@@ -70,16 +75,19 @@ struct Workspace {
     Sample* samples = nullptr;
     double* csd = nullptr;
     Moments* moments = nullptr;
+    Chemistry* chemistry = nullptr;
+    CarrierMoments* carriers = nullptr;
     Model model{};
     Rates rates{};
     void* temp = nullptr;
     std::size_t bytes = 0;
 
     static std::size_t per_slot();
-    static std::size_t per_cell();
-    static std::size_t fixed(int cap, int nc, const Model& m = {});
+    static std::size_t per_cell(bool mixture = false);
+    static std::size_t fixed(int cap, int nc, const Model& m = {}, bool mixture = false);
     void allocate_transport(Arena&, int cap);
-    void allocate(Arena&, const Model&, int cap, int nc, cudaStream_t, int csd_values = 0);
+    void allocate(Arena&, const Model&, int cap, int nc, cudaStream_t, int csd_values = 0,
+                  const SpeciesTable& gas = {});
     void reset(int nc, cudaStream_t);
     void init(const Particle*, int start, int n, cudaStream_t);
     void move_box(Particle*, int, const Grid&, const BCParams&, const std::array<BCKind, 6>&,
@@ -94,10 +102,11 @@ struct Workspace {
               double fn_over_vol, double dt, std::uint64_t seed, int step, cudaStream_t,
               const double* cell_density = nullptr);
     int size(const int* off, int nc, cudaStream_t) const;
-    void measure(const int* off, int nc, bool sample, cudaStream_t, double* dimers = nullptr);
+    void measure(const int* off, int nc, bool sample, cudaStream_t, double* dimers = nullptr,
+                 const Particle* p = nullptr);
     void sample_csd(const std::vector<CsdStation>&, const Particle*, int n, const Grid&,
                     bool axial, bool weighted, cudaStream_t) const;
-    void bath_state(int n, double* acc, cudaStream_t) const;
+    void bath_state(int n, double* acc, cudaStream_t, const Particle* p = nullptr) const;
     void bath_scale(Particle*, int n, Velocity u, double factor, cudaStream_t) const;
     void accelerate(Particle*, int n, Velocity dv, cudaStream_t);
 };

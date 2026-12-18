@@ -101,7 +101,7 @@ __device__ void fill_interior(Particle& q, const Grid& g, const Options& opts, S
     store_position(q, g, opts, x, radius(lo, hi, rng.open()), 0);
 }
 
-template <class Geometry>
+template <bool mixture, class Geometry>
 __global__ void fill(Particle* p, Arrays a, int tail, int n, Grid g,
                      const __grid_constant__ SpeciesTable gas, Geometry geom,
                      const __grid_constant__ Buffers buf, std::uint64_t seed, int step) {
@@ -156,10 +156,12 @@ __global__ void fill(Particle* p, Arrays a, int tail, int n, Grid g,
         double sign = -face_side(f);
         v[0] = sign * sigma * flux_speed(rng, sign * res.drift[0] / sigma);
     }
-    thermalize(q, sp, rng, res.T);
+    double eint = 0;
+    if constexpr (mixture) eint = cluster::thermal_modes(q, sp, rng, res.T);
+    else thermalize(q, sp, rng, res.T);
     mirror(q, v);
     p[tail + i] = q;
-    a.put(tail + i, {v, 0, 1, 1, 0});
+    a.put(tail + i, {v, eint, 1, 1, 0});
 }
 
 // Bird 11.4. Rotate only after the straight 3-D leg, including at
@@ -218,7 +220,7 @@ __device__ void interior_hit(const Nozzle& n, double x, double r, Velocity v, do
     }
 }
 
-template <bool interior>
+template <bool interior, bool mixture>
 __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options opts, BCParams bc,
                        const __grid_constant__ std::array<BCKind, 6> kinds,
                        const __grid_constant__ SpeciesTable gas, bool weighted, double dt,
@@ -346,7 +348,9 @@ __global__ void flight(Particle* p, Arrays a, int n, int fresh, Grid g, Options 
             double sn, cs;
             sincospi(2 * rng.open(), &sn, &cs);
             v = drift + normal_in * vn + Velocity{-normal_in[1] * cs, normal_in[0] * cs, sn} * vt;
-            thermalize(q, sp, rng, T);
+            if constexpr (mixture) {
+                if (state.csize == 1) state.ceint = cluster::thermal_modes(q, sp, rng, T);
+            } else thermalize(q, sp, rng, T);
             if (state.csize > 1)
                 state.ceint = cluster::wall_internal(rng, state.csize, state.ceint, T, alpha);
         } else {
@@ -546,12 +550,16 @@ void Buffers::allocate(Arena& arena, int cap, int nc, int ny, bool side) {
     scratch = arena.carve_bytes(bytes);
 }
 void inject(Particle* p, Arrays a, int tail, int n, Grid g, SpeciesTable gas, Options opts,
-            const Buffers& buf, std::uint64_t seed, int step, cudaStream_t stream) {
+            const Buffers& buf, std::uint64_t seed, int step, cudaStream_t stream, bool mixture) {
     if (!n) return;
-    if (opts.interior(g.glo[0]))
-        fill<<<blocks(n), block, 0, stream>>>(p, a, tail, n, g, gas, opts, buf, seed, step);
-    else
-        fill<<<blocks(n), block, 0, stream>>>(p, a, tail, n, g, gas, opts.nozzle, buf, seed, step);
+    auto launch = [&](auto geom) {
+        if (mixture)
+            fill<true><<<blocks(n), block, 0, stream>>>(p, a, tail, n, g, gas, geom, buf, seed, step);
+        else
+            fill<false><<<blocks(n), block, 0, stream>>>(p, a, tail, n, g, gas, geom, buf, seed, step);
+    };
+    if (opts.interior(g.glo[0])) launch(opts);
+    else launch(opts.nozzle);
 }
 int move(Particle*& p, Particle*& out, cluster::Workspace& state, int n, int fresh, Grid g,
          Options opts, BCParams bc, std::array<BCKind, 6> kinds, SpeciesTable gas, bool weighted,
@@ -562,15 +570,18 @@ int move(Particle*& p, Particle*& out, cluster::Workspace& state, int n, int fre
     auto pos = copies + n;
     auto error = send_idx + 4 * size_t(n);
     check(cudaMemsetAsync(error, 0, sizeof(int), stream));
-    auto launch = [&]<bool interior>() {
-        flight<interior><<<blocks(n), block, 0, stream>>>(
+    auto launch = [&]<bool interior, bool mixture>() {
+        flight<interior, mixture><<<blocks(n), block, 0, stream>>>(
             p, state.cur, n, fresh, g, opts, bc, kinds, gas, weighted, dt, state.model.alpha_int,
             seed, step, copies, error);
     };
-    if (opts.interior(g.glo[0]))
-        launch.operator()<true>();
-    else
-        launch.operator()<false>();
+    if (opts.interior(g.glo[0])) {
+        if (state.carriers) launch.operator()<true, true>();
+        else launch.operator()<true, false>();
+    } else {
+        if (state.carriers) launch.operator()<false, true>();
+        else launch.operator()<false, false>();
+    }
     auto bytes = buf.bytes;
     check(cub::DeviceScan::ExclusiveSum(buf.scratch, bytes, copies, pos, n, stream));
     scatter<<<blocks(n), block, 0, stream>>>(p, out, state.cur, state.alt, n, copies, pos,

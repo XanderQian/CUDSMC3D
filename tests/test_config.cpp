@@ -455,3 +455,47 @@ TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]")
                              "csd_stations: [&st {name: z, x: .5, dx: 1, r_max: 1}, *st]"})
         CHECK_FALSE(Config::load(write_tmp(domain + "cluster:\n  " + line + "\n")));
 }
+
+TEST_CASE("Stage2 cluster species selection and material overrides", "[cluster][stage2][cluster-smoke]") {
+    const std::string gas =
+        "domain: {hi: [1,1,1]}\ngas:\n  species: [{name: He}, {name: Xe, t_ref: 315}, {name: N2}]\n";
+    auto load = [&](std::string opts) {
+        return Config::load(write_tmp(gas + "cluster: {" + opts + "}\n"));
+    };
+    auto first = load("");
+    REQUIRE(first);
+    CHECK(first->cluster.m1 == preset::He.mass);
+    CHECK(first->cluster.carrier_efficiency == 1.);
+    CHECK_FALSE(first->cluster.extended());
+    for (std::string selector : {"Xe", "1"}) {
+        auto c = load("condensable_species: " + selector + ", carrier_efficiency: 0.25");
+        REQUIRE(c);
+        CHECK(c->cluster.condensable_species == 1);
+        CHECK(c->cluster.m1 == preset::Xe.mass);
+        CHECK(c->cluster.T_ref == 315.);
+        CHECK(c->cluster.d_ref == preset::Xe.d_ref);
+        CHECK(c->cluster.omega == preset::Xe.omega);
+        CHECK(c->gas.sp[0].mass == preset::He.mass);
+        CHECK(c->gas.sp[2].zeta_vib == 2.);
+        CHECK(c->cluster.carrier_efficiency == .25);
+    }
+    auto c = load("condensable_species: Xe, m1: 2.19e-25, d_ref: 5.e-10, T_ref: 310, omega: .84, "
+                  "three_body_max_size: 8, phase_state: true, sticking_model: zhong_table, "
+                  "binding_model: bykov_table, r_offset: 3.76e-10");
+    REQUIRE(c);
+    CHECK(c->gas.sp[1].mass == 2.19e-25);
+    CHECK(c->gas.sp[1].d_ref == 5.e-10);
+    CHECK(c->gas.sp[1].t_ref == 310.);
+    CHECK(c->gas.sp[1].omega == .84);
+    CHECK(c->cluster.r_offset == 3.76e-10);
+    CHECK(c->cluster.three_body_max_size == 8);
+    CHECK(c->cluster.phase_state);
+    CHECK(c->cluster.stick(10,0) == .80);
+    CHECK_THAT(c->cluster.removal(13)/1.22e-20, WithinRel(1.,1.e-14));
+    for (const char* option : {"condensable_species: 3", "condensable_species: -1",
+                               "condensable_species: Ar", "condensable_species: N2",
+                               "binding_model: bad", "sticking_model: bad",
+                               "carrier_efficiency: -1", "carrier_efficiency: .inf",
+                               "r_offset: -1", "three_body_max_size: 1"})
+        CHECK_FALSE(load(option));
+}

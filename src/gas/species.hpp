@@ -91,6 +91,11 @@ inline constexpr SpeciesParams Ar{
     .alpha = 1.0, .zeta_rot = 0.0, .z_rot = 5.0,
     .zeta_vib = 0.0, .z_vib = 10.0, .t_vib = 0.0};
 
+inline constexpr SpeciesParams Xe{
+    .mass = 2.180e-25, .d_ref = 5.74e-10, .t_ref = 273.0, .omega = 0.85,
+    .alpha = 1.0, .zeta_rot = 0.0, .z_rot = 5.0,
+    .zeta_vib = 0.0, .z_vib = 10.0, .t_vib = 0.0};
+
 inline constexpr SpeciesParams He{
     .mass = 6.646e-27, .d_ref = 2.33e-10, .t_ref = 273.0, .omega = 0.66,
     .alpha = 1.0, .zeta_rot = 0.0, .z_rot = 5.0,

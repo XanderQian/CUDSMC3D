@@ -88,6 +88,12 @@ struct DeviceScratch {
     std::size_t cub_temp_bytes = 0;
 };
 
+// Conditional species probabilities for each emitting face in a
+// condensable/carrier run. The total emission count already uses flux.
+struct InletCdf {
+    double values[6][kMaxSpecies];
+};
+
 template <class Coll>
 struct DeviceOps {
     /// Fill particles 0..n-1: uniform position inside the local block,
@@ -102,7 +108,7 @@ struct DeviceOps {
                      const Grid& g, const SpeciesTable& gas,
                      Real T0, const Vec<VReal,3>& vdrift, Real tgv_u0,
                      const SurfTable& surf,
-                     std::uint64_t seed, cudaStream_t s);
+                     std::uint64_t seed, cudaStream_t s, bool mixture = false);
 
     /// Emit `n_emit` inlet particles at tail position.  emit_cnt[f] /
     /// emit_off[f] are device arrays partitioning [0, n_emit) by face.
@@ -114,7 +120,7 @@ struct DeviceOps {
                      const Grid& g, const BCParams& bc,
                      const SpeciesTable& gas, const SurfTable& surf,
                      Real dt, std::uint64_t seed, Index step,
-                     cudaStream_t s);
+                     cudaStream_t s, const InletCdf* inlet = nullptr);
 
     /// Free-flight move as a bounded multi-bounce walk: at each segment the
     /// earliest hit among analytic bodies (all periodic images) and physical

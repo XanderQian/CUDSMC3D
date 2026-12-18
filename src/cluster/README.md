@@ -3,13 +3,22 @@
 Run `./build/dsmc examples/cluster_ar.yaml` for a closed argon box. Omitting
 `cluster` or setting `cluster: {enabled: false}` selects the original solver.
 An empty map enables uniform-weight argon with all five processes active.
-Use a single monatomic species. Supplied gas properties also drive the inlet
-and initial Maxwellians. Explicit cluster values take priority.
+For a periodic Ar–He box with the reversible small-cluster reactions, run
+`./build/dsmc examples/cluster_ar_he.yaml`. The gas can contain up to eight
+species. Exactly one monatomic species condenses. Every other species is a
+carrier, always with `csize = 1` and `cwfac = 1`.
 
 ## Input
 
 | YAML keys under `cluster` | Meaning |
 | --- | --- |
+| `condensable_species` | Unique species name or zero-based index, default 0 |
+| `carrier_efficiency` | Relative third-body activity of each carrier, default 1. Zero disables chemical participation and retains scattering and heat exchange |
+| `three_body_max_size` | Largest **product** formed by a third body, default 2 (Model 2). Set e.g. 8 or 15 for Model 1 |
+| `binding_model` | `drop` (default) or `bykov_table` (argon) |
+| `phase_state` | Select the kinetic parameters from instantaneous internal temperature, default false |
+| `sticking_model` | `exp` (default) or `zhong_table` |
+| `r_offset` | Additive cluster radius in m, default 0. Eq. B2 uses 3.76e-10 |
 | `m1`, `d_ref`, `T_ref`, `omega`, `r0` | Monomer mass, VHS parameters and condensed radius in SI units |
 | `D2_K`, `Einf_K` | Binding energies divided by Boltzmann's constant, in K |
 | `kr_a`, `kr_b` | Recombination law `kr_a T^kr_b` in m⁶/s |
@@ -33,12 +42,60 @@ clones with stochastic rounding. A demotion uses roulette below the
 hysteresis threshold. The default band is 25%. Monomers always return to
 unit weight. Allow capacity for clones and evaporation products.
 
+## Mixture setup
+
+```yaml
+gas:
+  species:
+    - {name: He, frac: 0.5}
+    - {name: Ar, frac: 0.5}
+  n0: 2.e25
+  t0: 60
+cluster:
+  condensable_species: Ar
+  carrier_efficiency: 1
+  three_body_max_size: 8
+  nucleation_kernel: cutoff
+  binding_model: bykov_table
+  phase_state: true
+  sticking_model: zhong_table
+  r_offset: 3.76e-10
+```
+
+`gas.n0` and inlet `n_in` are **total** number densities. At fixed inlet
+temperature and Ar partial pressure, double the pure-Ar density for a
+50% Ar mixture. The initial population uses mole fractions. Inlets sample
+each species in proportion to its incoming number flux.
+
+The chosen species supplies `mass`, `d_ref`, `t_ref` and `omega` unless
+overridden by `cluster.m1`, `d_ref`, `T_ref` and `omega`, respectively.
+The solver uses the resulting values consistently for emission, walls,
+collisions and moments. For compatibility, unselected pure Ar with no
+mass override keeps the original cluster mass of 6.6335e-26 kg.
+For Xe–He the Xe preset is available with clustering enabled. Ordinary
+gas inputs continue to require explicit Xe properties. Supply the cluster material and
+rate constants separately. The default binding and rate constants are
+for argon. The Xe VHS data follow [Bird's gas parameters, Table A-1](https://www.research-collection.ethz.ch/server/api/core/bitstreams/ca2e8128-bec1-4ee6-948b-a9b5f3664367/content#page=99).
+
+N₂ is available as `N2`. For a custom carrier such as CH₄ or D₂, specify
+`name`, `mass`, `d_ref`, `t_ref`, `omega`, and the continuous internal
+modes `zeta_rot`, `z_rot`, `zeta_vib`, `z_vib`. Set an absent mode's
+degrees of freedom to zero. Serial Larsen–Borgnakke exchange uses the
+pair's VHS shape 5/2 − ω_ab for monomers and the hard-sphere shape 2 for
+cluster heat transfer. Monomer pairs use the exact reduced mass, arithmetic
+mean diameter and viscosity index, and geometric mean reference temperature.
+For an N-mer and a carrier of mass m and diameter d the reduced mass is
+`N m1 m / (N m1 + m)` and the cross section is `π (r(N) + d/2)²`.
+Migration carries the species and both mode mirrors with the particle,
+together with FP64 velocity, total internal energy, size, tier and weight.
+
 ## Formation kernels
 
 The default `tce` uses the original energy power law for `kr_b > -1.5`
 and the original tabulated cutoff otherwise. Both explicit alternatives
-use the cell EMA temperature and total tier-weighted entity density.
-Before any tier boost their equilibrium mean probability is
+use the cell EMA temperature. For the original single-species Model 2,
+the density is the total tier-weighted entity density. Before any tier
+boost their equilibrium mean probability is
 `2 kr(T) n_tot / mean11(T)`.
 
 * `cutoff` accepts only `Er < Ecut_factor D₂`. The GPU divides the mean
@@ -52,7 +109,8 @@ Before any tier boost their equilibrium mean probability is
   the panel containing the EMA temperature. Only this kernel needs the
   32 KiB coefficient table.
 
-The third body is a distinct monomer. For the two new kernels, a
+The third body is a distinct monomer. In the original single-species
+Model 2 with `cutoff` or `regularized`, a
 uniform spectator can leave newly formed dimers too energetic. After a
 pair passes its probability test, the solver draws eight candidate
 monomers with replacement and selects one by importance sampling the
@@ -68,6 +126,73 @@ peak below 0.2 in that tiered throat test, use `ereg_factor: 4` or the
 default cutoff. Always inspect both saturation diagnostics as density
 and temperature vary.
 
+## Reversible growth and carrier collisions
+
+Mixtures and opt-in size, binding, phase, sticking or radius choices
+use the operators in [kinetics.cuh](kinetics.cuh). The default single-gas
+path keeps the original kernels and needs no mixture tables or extra
+cell moments. See [Bykov, Fyodorov and Gorbachev (2024)](https://doi.org/10.1063/5.0222569)
+for the reaction models and the argon tables.
+
+* For 2 ≤ g ≤ `three_body_max_size`, `nucleation` enables
+  A_(g−1) + A + M → A_g + M. The eligible density counts distinct live
+  monomers, excluding the reactants. Carrier counts and selection weights
+  include `carrier_efficiency`. The dimer kernel uses `kr_a T^kr_b`.
+  To use Eq. 13 explicitly set `kr_a: 3.863e-43` and `kr_b: -0.504`.
+  For g > 2 the multiplier is
+  `[(r(1)+r(g−1))/(2 r(2))]² [2(g−1)/g]^(−kr_b)` (Eq. 14).
+  The factor of two for identical reactants applies only to dimerization.
+* `dimer_dissoc` enables the reverse collision throughout that same range.
+  The concentration convention is **K_C,g = n_A n_(g−1) / n_g** in m⁻³.
+  In particular, **K_eq = 1/K_C,2** in m³. For each spectator the forward
+  and reverse thermal coefficients are K_t,g and K_t,g K_C,g times the
+  same efficiency. Thus the spectator density cancels at equilibrium.
+  The reverse sampler divides the forward energy density by the bound
+  collision energy density and uses that same energy split for the
+  products. The speed ratio `sqrt(π E_rel / (4 k_B T))` has unit Maxwell
+  mean for any reduced mass. The chemical rates are independent of the
+  geometric scattering cross section and of `Zc`.
+* The NTC sampler adds reactive and scattering rates, then raises its
+  majorant before testing a proposal. No raw formation ratio is clipped.
+  A low-energy TCE encounter can generate a large subsequent trial budget.
+  Use `cutoff` or `regularized` for bounded formation profiles with the
+  default exponent. Check convergence with particle count and time step.
+* For g above the threshold, pair sticking and RRK loss take over.
+  Coalescence also requires the product to exceed the threshold.
+  `max_size` independently caps growth. Carrier monomers can scatter,
+  exchange energy or act as spectators. They never enter a bound product.
+
+### Binding and phase
+
+`bykov_table` uses the solid removal energies in Appendix A, Table II
+through g = 15, including 1.22e-20 J for Ar₁₃. Eq. A3 with exponent 0.6
+continues the sequence. The Ar₁₉ term equals the solid bulk value.
+Above 20 the smooth tail preserves all earlier contributions to
+`B(N) = sum(e_g, g=2..N)`. Association of sizes a and b releases
+`B(a+b) − B(a) − B(b)`. Every reverse event pays the corresponding
+difference. At uniform weight, reactions conserve each species' atom
+count, momentum and `sum W (m v²/2 + E_int − B(N))`.
+
+The phase is evaluated at the event from `2 E_int / (ζ(N) k_B)`.
+For N ≥ 3 a cluster is liquid above 20 K below size 13, above 35 K
+at 13 and above `35 + 0.069 (N−13)` K through 100. Beyond the table the
+threshold stays at 41.003 K. The dimer retains its separate equilibrium
+law. Model 1 and tabulated binding use Eq. 8 for the dimer. The default
+drop Model 2 retains the bound oscillator law.
+
+For g ≥ 3 the solver evaluates `K_C,g = (p0/k_B) T^(w−1) exp(−e_g/(k_B T))`.
+The solid and liquid values of `(ln p0, w, e_bulk in J)` are
+`(18.16779, 0.94225, 12.79e-21)` and `(19.985021, 0.11884, 10.83e-21)`.
+The liquid barriers use Table II and a smooth A3 tail without magic peaks.
+With `drop`, the liquid barrier is 0.85 times the solid one. Phase affects
+the kinetic barrier for dissociation and RRK loss. The binding ledger is
+common to both phases, so a phase change cannot inject energy. RRK loss
+requires sufficient energy to pay the full binding difference.
+
+`zhong_table` looks up the incoming cluster size in Table IV and holds
+the probability at 0.90 above size 15. For N ≥ 2 the collision radius is
+`r0 cbrt(N) + r_offset`. Monomers retain their own VHS diameter.
+
 ## Numerical conventions
 
 * The pair rate uses VHS for two monomers and geometric hard spheres
@@ -75,7 +200,8 @@ and temperature vary.
   bin pair. A step freezes membership, rejects deleted entries and admits
   new products to the next step. Clusters advance their RRK clocks before
   selected encounters and again for the remaining step time.
-* Dissociation competes before sticking. The energy-dependent shape is
+* In the original single-species path, dissociation competes before
+  sticking. The `diss_gamma` energy-dependent shape is
   normalized against the collision-weighted bound oscillator distribution
   to give `kr/Keq`. The GPU interpolates this factor on a log-temperature
   table. If the reactive rate exceeds the geometric rate, the excess
@@ -90,14 +216,24 @@ and temperature vary.
 
 HDF5 cell densities and rates use m⁻³ and m⁻³ s⁻¹. Rates integrate all steps
 in the output window. Other fields use `sample_every` and ratios of summed
-moments. `n_atom` counts all atoms, `n_clu` counts clusters, and `g` is the
-fraction of atoms bound in clusters. `N_ave` excludes monomers and
-`R30 = r0 cbrt(N_ave)` is in m. `T_gas` uses monomer peculiar velocities
-with a mixture fallback. `T_clu` uses internal degrees of freedom.
-`energy_density` is generalized energy in J/m³ including negative binding.
+moments. The following identities refer to the same sampling window.
+
+| HDF5 fields | Population and meaning |
+| --- | --- |
+| `n_carrier` | Sum over carrier monomers. Present only for two or more gas species |
+| `n_mon`, `n_atom`, `n_clu` | Free condensable monomers, all condensable atoms and condensable clusters, respectively |
+| `g`, `N_ave` | `(n_atom − n_mon) / n_atom` and `(n_atom − n_mon) / n_clu`, zero for empty denominators |
+| `R30` | `r0 cbrt(N_ave)` in m, excluding the collision radius offset |
+| `number_density` | All entities, equal to `n_mon + n_clu + n_carrier` with absent carrier counts taken as zero |
+| `velocity`, `temperature_tr` | Mass-weighted bulk velocity and translational temperature of all entities |
+| `T_gas`, `T_clu` | Peculiar temperature of all monomers (falls back to the mixture temperature) and cluster internal temperature |
+| `temperature_rot`, `temperature_vib` | Carrier mode energies divided by their sampled heat capacities |
+| `energy_density` | Total kinetic and internal energy of every species less condensable binding energy, in J/m³ |
 
 HDF5 root attributes and XDMF Information entries give the global running
-`max_rpdim` and `n_rpdim_clip`. Saturation is counted after multiplying by
+`max_rpdim` and `n_rpdim_clip`. The extended path reports the maximum
+formation rate divided by the NTC majorant and zero clipping. In the
+original path saturation is counted after multiplying by
 the tier boost and before capping probability at one. The Ar power law
 can saturate at low relative energies even at unit weight. The example
 keeps the first two weights at one and splits from N=4, so tiering adds
@@ -106,7 +242,8 @@ changing the table. The tiered scheme conserves in expectation.
 
 ## Optical output and observation stations
 
-Every cluster output includes `rayleigh_clu_m2`, the sampled sum of
+Optical fields and station histograms include only the condensable
+species. Every cluster output includes `rayleigh_clu_m2`, the sampled sum of
 `W N²` over clusters of size N ≥ 2 divided by flow volume, and
 `rayleigh_m2 = rayleigh_clu_m2 + n_mon`. W includes the base particle
 weight, tier and any radial weight. These fields use particle sizes
@@ -133,7 +270,7 @@ These 3D station volumes include any immersed solids.
 `/csd/<name>` has attributes `x`, `dx`, `sample_count` and datasets
 `radial_edges` (m), `volume` (m³ per annulus), `size_edges` and
 `f[radial_bin, size_bin]`. Each f is a number density in m⁻³ integrated
-over the size bin. Sum across sizes to get the total entity density.
+over the size bin. Sum across sizes to get `n_mon + n_clu` for that annulus.
 Bins are left-closed, with unit bins for 1–32, eight logarithmic
 intervals per doubling above that and an open last bin for N ≥ 65536.
 
@@ -159,6 +296,11 @@ monomers per box for 12,000 steps. Allow about 6 GiB of free GPU memory.
 It compares the example's weight table against uniform weighting at each
 microsecond and over the preceding 100 ns. The smaller `[cluster-smoke]`
 selection is intended for Compute Sanitizer.
+
+Run `./build/dsmc_tests '[stage2]'` for the carrier, Model 1, table and
+jet tests. The comparison after a quench is a homogeneous kinetic test
+of the trend in Fig. 12(b). The separate axisymmetric case measures the
+effect of He at matched Ar partial pressure, inlet drift and temperature.
 
 Run the known polydisperse mixture on two ranks with
 `mpirun -n 2 --mca opal_cuda_support 1 ./build/dsmc_tests '[cluster-optics]' --order decl --rng-seed 1234`.
