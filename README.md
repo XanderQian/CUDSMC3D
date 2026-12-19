@@ -23,8 +23,8 @@
 - **Immersed Bodies & Internal Conduction**: Analytic quadrics (`sphere`, `ellipsoid`, `circle`, `ellipse`) with prescribed/two-way free rigid motion and contacts, watertight STL meshes (exact triangle hits + SDF), cut-cell flow fractions, and body-fitted Gmsh P1 FEM thermal conduction (`cond_mesh:`).
 - **Two-Phase Coupling (`pp:`)**: Unresolved point-particle coupling (Singh drag, GSS heat transfer, LSD soft-sphere DEM, device-resident fast path) and resolved finite-size moving grains (`surfaces:`).
 - **Driven Turbulence**: Physical-space constant-energetics mode-sum forcing (`forcing:`) with tripping windows/streaks and global peculiar-velocity thermostats (`thermostat: rescale | berendsen`).
-- **Microscopic Cluster Nucleation (`cluster:`)**: Pure kinetic condensation/evaporation (no CNT), 8-bin logarithmic NTC, conservative tiered weighting with hysteresis, `cutoff`/`regularized`/`tce` nucleation kernels, multi-species non-condensable carrier gas (e.g., `Ar + He`), Bykov (2024) Model 1 & magic-number binding tables, phase states, and exact optical diagnostics (`rayleigh_m2`, `/csd` stations, forward Abel projection). See [src/cluster/README.md](src/cluster/README.md).
-- **2-D Axisymmetric DSMC (`axisymmetric:`)**: Bird meridian-plane rotation, exact annular volumes & area-uniform radial sampling, optional radial cell weighting (`radial_weight:`), compact stagnation reservoirs (`reservoir:`), and arbitrary `[x_start, x_end]` solid plates/conical nozzles (`nozzle:`). See [src/axisymmetric/README.md](src/axisymmetric/README.md).
+- **Microscopic Cluster Nucleation (`cluster:`)**: Pure kinetic condensation/evaporation (no CNT), 8-bin logarithmic NTC, conservative tiered weighting with hysteresis, `cutoff`/`regularized`/`tce` nucleation kernels, multi-species non-condensable carrier gas (e.g., `Ar + He`), Bykov (2024) Model 1 & magic-number binding tables, phase states, and exact optical diagnostics (`rayleigh_m2`, `/csd` stations, forward Abel projection). See [src/condensation/README.md](src/condensation/README.md).
+- **2-D Axisymmetric DSMC (`axisymmetric:`)**: Bird meridian-plane rotation, exact annular volumes & area-uniform radial sampling, optional radial cell weighting (`radial_weight:`), compact stagnation reservoirs (`reservoir:`), and arbitrary `[x_start, x_end]` solid plates/conical nozzles (`nozzle:`). See [src/axisymmetry/README.md](src/axisymmetry/README.md).
 
 ---
 
@@ -175,7 +175,7 @@ cmake --build build_a100 --target dsmc -j
 cmake -S . -B build -G Ninja -DDSMC_WITH_NCCL=OFF
 ```
 
-> **Note**: Host `.cpp` files compile as **C++23** while device `.cu` files compile as **CUDA C++20**. Shared headers remain C++20-clean for `nvcc`. On GCC 12 without `<format>`, [`src/core/format_compat.hpp`](src/core/format_compat.hpp) automatically supplies a header-only fallback.
+> **Note**: Host `.cpp` files compile as **C++23** while device `.cu` files compile as **CUDA C++20**. Shared headers remain C++20-clean for `nvcc`. On GCC 12 without `<format>`, [`src/io/TextFormatting.hpp`](src/io/TextFormatting.hpp) automatically supplies a header-only fallback.
 
 ---
 

@@ -8,7 +8,7 @@
 #include <fstream>
 #include <cmath>
 
-#include "pp/point_particle.hpp"
+#include "multiphase/PointParticleSystem.hpp"
 
 using namespace dsmc;
 using Catch::Matchers::WithinAbs;
@@ -17,8 +17,8 @@ using Catch::Matchers::WithinRel;
 namespace {
 
 /// 1 m cube, 4^3 cells, single rank owns everything.
-Grid unit_grid() {
-    Grid g{};
+CartesianBlock unit_grid() {
+    CartesianBlock g{};
     for (int d = 0; d < 3; ++d) {
         g.glo[d] = 0; g.ghi[d] = 1;
         g.lo[d]  = 0; g.hi[d]  = 1;
@@ -30,8 +30,8 @@ Grid unit_grid() {
     return g;
 }
 
-SpeciesTable n2_table() {
-    SpeciesTable g{};
+GasMixture n2_table() {
+    GasMixture g{};
     g.sp[0] = preset::N2;
     g.cdf[0] = 1.0; g.n = 1;
     g.mass_avg = preset::N2.mass;
@@ -40,8 +40,8 @@ SpeciesTable n2_table() {
 
 /// Gas moving +x at 10 m/s; rho=1 kg/m3, T=300 K.  Transport fields are
 /// only needed by the Singh model — the tests use a Cd table.
-pp::CellState cell_at(double ux) {
-    pp::CellState s{};
+pp::GasCellMoments cell_at(double ux) {
+    pp::GasCellMoments s{};
     s.n = 20; s.rho = 1.0; s.mmean = preset::N2.mass; s.temp = 300;
     s.u[0] = ux;
     s.real_mass = 0.01; s.etr = 1.0; s.erot = 0.5;
@@ -71,9 +71,9 @@ MPI_Comm make_cart() {
     return c;
 }
 
-pp::Config base_cfg(const std::string& ppfile,
+pp::PointParticleConfig base_cfg(const std::string& ppfile,
                     const std::string& tblfile) {
-    pp::Config c;
+    pp::PointParticleConfig c;
     c.on = true; c.file = ppfile; c.every = 1;
     c.drag = 0; c.drag_table = tblfile;
     c.fnum_s = 1.0; c.smooth = 1; c.sigma = 1.0;
@@ -89,12 +89,12 @@ TEST_CASE("pp::Sys loads a file and assigns owner + icell", "[pp]") {
         "1 0 0.1 0.1 0.1  0 0 0  1e-5 300 500 800\n"
         "2 0 0.9 0.9 0.9  0 0 0  1e-5 300 500 800\n");
     const Tmp tbl("dsmc_cd.tbl", "0 2.0\n100 2.0\n");  // flat Cd = 2
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc;
-    bc.fill(BCKind::Periodic);
+    std::array<BoundaryKind,6> bc;
+    bc.fill(BoundaryKind::Periodic);
     SurfTable surf{};
-    std::vector<surf::StlMesh> meshes;
+    std::vector<surf::TriangulatedSurface> meshes;
     S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
            make_cart(), surf, meshes, n2_table());
     REQUIRE(S.pts.size() == 2);
@@ -110,16 +110,16 @@ TEST_CASE("pp couple: gas drags the particle downstream", "[pp]") {
     const Tmp ppf("dsmc_pp.txt",
         "1 0 0.4 0.4 0.4  0 0 0  1e-5 300 500 800\n");
     const Tmp tbl("dsmc_cd.tbl", "0 2.0\n1e6 2.0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
            make_cart(), surf, meshes, n2_table());
 
     const int c = S.pts[0].icell;
     std::vector<int> cells{c};
-    std::vector<pp::CellState> st{cell_at(10.0)};   // gas +x, pp at rest
+    std::vector<pp::GasCellMoments> st{cell_at(10.0)};   // gas +x, pp at rest
     const auto deps = S.couple(1e-3, cells, st);
 
     // particle gained +x velocity; gas gets pushed -x
@@ -141,17 +141,17 @@ TEST_CASE("pp couple: periodic wrap and outflow kill", "[pp]") {
         "1 0 0.95 0.5 0.5  100 0 0  1e-5 300 500 800\n"
         "2 0 0.05 0.5 0.5  -100 0 0  1e-5 300 500 800\n");
     const Tmp tbl("dsmc_cd.tbl", "0 0\n1e9 0\n");       // Cd=0: no drag
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc;
-    bc.fill(BCKind::Periodic);
-    bc[0] = bc[1] = BCKind::Outlet;      // x faces are outflow
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc;
+    bc.fill(BoundaryKind::Periodic);
+    bc[0] = bc[1] = BoundaryKind::Outlet;      // x faces are outflow
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
            make_cart(), surf, meshes, n2_table());
 
     std::vector<int> cells = S.needed_cells();
-    std::vector<pp::CellState> st(cells.size(), cell_at(0.0));
+    std::vector<pp::GasCellMoments> st(cells.size(), cell_at(0.0));
     S.couple(1e-3, cells, st);           // dt_eff=1ms: |dx|=0.1 m
     // both crossed an x face -> dead
     REQUIRE(S.pts[0].active == 0);
@@ -162,14 +162,14 @@ TEST_CASE("pp couple: pure periodic wrap keeps particle alive", "[pp]") {
     const Tmp ppf("dsmc_pp.txt",
         "1 0 0.95 0.5 0.5  100 0 0  1e-5 300 500 800\n");
     const Tmp tbl("dsmc_cd.tbl", "0 0\n1e9 0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
            make_cart(), surf, meshes, n2_table());
     std::vector<int> cells = S.needed_cells();
-    std::vector<pp::CellState> st(cells.size(), cell_at(0.0));
+    std::vector<pp::GasCellMoments> st(cells.size(), cell_at(0.0));
     S.couple(1e-3, cells, st);
     REQUIRE(S.pts[0].active == 1);
     REQUIRE_THAT(S.pts[0].x[0], WithinAbs(0.05, 1e-9));  // -> 0.05
@@ -180,24 +180,24 @@ TEST_CASE("pp couple: specular bounce off an analytic body", "[pp]") {
     const Tmp ppf("dsmc_pp.txt",
         "1 0 0.4 0.5 0.5  100 0 0  1e-5 300 500 800\n");
     const Tmp tbl("dsmc_cd.tbl", "0 0\n1e9 0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
     SurfTable surf{};
     surf.n = 1;
-    surf.body[0].shape = static_cast<std::uint8_t>(SurfShape::Sphere);
+    surf.body[0].shape = static_cast<std::uint8_t>(SurfaceShape::Sphere);
     surf.body[0].center[0] = 0.6f; surf.body[0].center[1] = 0.5f;
     surf.body[0].center[2] = 0.5f;
     surf.body[0].inv_axes2[0] = surf.body[0].inv_axes2[1] =
         surf.body[0].inv_axes2[2] = 100.f;   // r=0.1
     surf.body[0].quat[0] = 1.f;
-    std::vector<surf::StlMesh> meshes;
+    std::vector<surf::TriangulatedSurface> meshes;
     auto c = base_cfg(ppf.path, tbl.path);
     c.surf = true; c.surf_e = 1.0;
     S.init(c, unit_grid(), dims, bc, make_cart(), surf, meshes,
            n2_table());
     std::vector<int> cells = S.needed_cells();
-    std::vector<pp::CellState> st(cells.size(), cell_at(0.0));
+    std::vector<pp::GasCellMoments> st(cells.size(), cell_at(0.0));
     S.couple(2e-3, cells, st);   // 0.4 + 100*2e-3 = 0.6 -> into the ball
     // hit the sphere at x=0.5 and bounced back
     REQUIRE(S.pts[0].v[0] < 0.0);
@@ -212,16 +212,16 @@ TEST_CASE("pp couple: GSS heat transfer evolves particle T and books exact dint"
     const Tmp ppf("dsmc_pp_gss.txt",
         "1 0 0.4 0.4 0.4  0 0 0  5e-5 300 2000 800\n");
     const Tmp tbl("dsmc_cd_gss.tbl", "0 0\n1e6 0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     auto c = base_cfg(ppf.path, tbl.path);
     c.temperature = true;
     c.heat = 1;                // GSS analytic model
     S.init(c, unit_grid(), dims, bc, make_cart(), surf, meshes, n2_table());
 
-    pp::CellState gs = cell_at(50.0);
+    pp::GasCellMoments gs = cell_at(50.0);
     gs.temp = 600.0;
     gs.mu = 2.9e-5;
     gs.kappa = 0.044;
@@ -237,7 +237,7 @@ TEST_CASE("pp couple: GSS heat transfer evolves particle T and books exact dint"
     const double m  = S.pts[0].mass;
     const double cp = S.pts[0].cp;
     std::vector<int> cells{S.pts[0].icell};
-    std::vector<pp::CellState> st{gs};
+    std::vector<pp::GasCellMoments> st{gs};
     const auto deps = S.couple(1e-4, cells, st);
 
     REQUIRE(deps.size() == 1);
@@ -258,10 +258,10 @@ TEST_CASE("pp DEM: head-on and oblique pair collision conserves momentum and spi
         "1 0 0.4991 0.5 0.5   1.0  1.0 0.0  2.0e-3 300 2500 800\n"
         "2 0 0.5009 0.5 0.5  -1.0 -1.0 0.0  2.0e-3 300 2500 800\n");
     const Tmp tbl("dsmc_cd_dem.tbl", "0 0\n1e6 0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     auto c = base_cfg(ppf.path, tbl.path);
     c.dem = true;
     c.kn = 5.0e3; c.kt = 2.0e3;
@@ -270,7 +270,7 @@ TEST_CASE("pp DEM: head-on and oblique pair collision conserves momentum and spi
     S.init(c, unit_grid(), dims, bc, make_cart(), surf, meshes, n2_table());
 
     std::vector<int> cells = S.needed_cells();
-    std::vector<pp::CellState> st(cells.size(), pp::CellState{});
+    std::vector<pp::GasCellMoments> st(cells.size(), pp::GasCellMoments{});
 
     // Multi-step integration through the bounce
     for (int step = 0; step < 40; ++step)
@@ -298,11 +298,11 @@ TEST_CASE("pp DEM: soft-wall contact rebounds and spins a sliding grain",
     const Tmp ppf("dsmc_pp_wall.txt",
         "1 0 0.0008 0.5 0.5  -1.0 2.0 0.0  2.0e-3 300 2500 800\n");
     const Tmp tbl("dsmc_cd_wall.tbl", "0 0\n1e6 0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
-    bc[0] = bc[1] = BCKind::WallDiffuse;
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
+    bc[0] = bc[1] = BoundaryKind::WallDiffuse;
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     auto c = base_cfg(ppf.path, tbl.path);
     c.dem = true;
     c.kn = 1.0e4; c.kt = 4.0e3;
@@ -311,7 +311,7 @@ TEST_CASE("pp DEM: soft-wall contact rebounds and spins a sliding grain",
     S.init(c, unit_grid(), dims, bc, make_cart(), surf, meshes, n2_table());
 
     std::vector<int> cells = S.needed_cells();
-    std::vector<pp::CellState> st(cells.size(), pp::CellState{});
+    std::vector<pp::GasCellMoments> st(cells.size(), pp::GasCellMoments{});
     for (int step = 0; step < 30; ++step)
         S.couple(1e-5, cells, st);
 
@@ -326,10 +326,10 @@ TEST_CASE("pp dump_h5: writes HDF5 + XDMF datasets matching particle state",
         "2 1 0.6 0.5 0.4  10 20 30  2.0e-4 350 2500 800\n"
         "1 0 0.2 0.3 0.1  -5  0  5  1.0e-4 300 1800 900\n");
     const Tmp tbl("dsmc_cd_h5.tbl", "0 0\n1e6 0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     S.init(base_cfg(ppf.path, tbl.path), unit_grid(), dims, bc,
            make_cart(), surf, meshes, n2_table());
 
@@ -384,12 +384,12 @@ TEST_CASE("pp DEM + migrate: CSR bin rebuild preserves tangential history and si
         "2 0 0.5009 0.5 0.5  -1.0 -1.0 0.0  2.0e-3 300 2500 800\n"
         "3 0 0.9990 0.2 0.2  500.0 0.0 0.0  2.0e-3 300 2500 800\n");
     const Tmp tbl("dsmc_cd_csr.tbl", "0 0\n1e6 0\n");
-    pp::Sys S;
+    pp::PointParticleSystem S;
     std::array<int,3> dims{1,1,1};
-    std::array<BCKind,6> bc; bc.fill(BCKind::Periodic);
-    bc[1] = BCKind::Outlet;               // x+ is outflow -> grain 3 exits
-    bc[0] = BCKind::WallDiffuse;
-    SurfTable surf{}; std::vector<surf::StlMesh> meshes;
+    std::array<BoundaryKind,6> bc; bc.fill(BoundaryKind::Periodic);
+    bc[1] = BoundaryKind::Outlet;               // x+ is outflow -> grain 3 exits
+    bc[0] = BoundaryKind::WallDiffuse;
+    SurfTable surf{}; std::vector<surf::TriangulatedSurface> meshes;
     auto c = base_cfg(ppf.path, tbl.path);
     c.dem = true;
     c.kn = 5.0e3; c.kt = 2.0e3;
@@ -400,7 +400,7 @@ TEST_CASE("pp DEM + migrate: CSR bin rebuild preserves tangential history and si
 
     for (int step = 0; step < 30; ++step) {
         std::vector<int> cells = S.needed_cells();
-        std::vector<pp::CellState> st(cells.size(), pp::CellState{});
+        std::vector<pp::GasCellMoments> st(cells.size(), pp::GasCellMoments{});
         S.couple(1e-5, cells, st);
         S.migrate();
     }

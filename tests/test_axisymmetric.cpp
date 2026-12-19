@@ -2,13 +2,13 @@
 #include "jet_fixture.hpp"
 #include <spawn.h>
 #include <sys/wait.h>
-#include "core/format_compat.hpp"
+#include "io/TextFormatting.hpp"
 #include <map>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
-#include "axisymmetric/context.hpp"
-#include "cluster/output.hpp"
-#include "gas/collision.hpp"
+#include "axisymmetry/AxisymmetricDomain.hpp"
+#include "condensation/ClusterDiagnostics.hpp"
+#include "kinetics/BinaryCollisions.hpp"
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -19,12 +19,12 @@
 
 using namespace dsmc;
 namespace {
-using Ops = DeviceOps<collision::VssLb>;
+using Ops = GasDynamicsGpuSolver<collision::VssLb>;
 using Catch::Matchers::WithinRel;
 using cluster::download;
 
-Grid cylinder(int nx, int ny, double h) {
-    Grid g{};
+CartesianBlock cylinder(int nx, int ny, double h) {
+    CartesianBlock g{};
     g.hi = g.ghi = {nx * h, ny * h, h};
     g.dx = {h, h, h};
     g.inv_dx = {1 / h, 1 / h, 1 / h};
@@ -39,31 +39,31 @@ template <class T> void put(T* device, const std::vector<T>& v) {
 }
 
 struct Box {
-    Grid g;
-    Config cfg;
-    Arena arena;
-    axis::Context rings;
-    cluster::Workspace ws;
-    DeviceScratch sc{};
-    BCParams bc{};
-    Particle *p, *alt;
+    CartesianBlock g;
+    SimulationConfig cfg;
+    DeviceMemoryPool arena;
+    axis::AxisymmetricDomain rings;
+    cluster::ClusterSimulationState ws;
+    SimulationDeviceBuffers sc{};
+    BoundaryParameters bc{};
+    SimulationParticle *p, *alt;
     int n = 0;
     double fn = 1;
-    Box(Grid grid, int cap, bool clusters = true, axis::Options geometry = {}, bool tiered = true)
+    Box(CartesianBlock grid, int cap, bool clusters = true, axis::AxisymmetricOptions geometry = {}, bool tiered = true)
         : g(grid), cfg{.axis = geometry, .lo = grid.glo, .cluster = {.on = clusters}},
-          arena(cluster::Workspace::fixed(cap, g.n_cells) +
-                (cluster::Workspace::per_slot() + 2 * sizeof(Particle) + 10 * sizeof(int)) * cap +
-                (cluster::Workspace::per_cell() + sizeof(CellAccum) + 2 * sizeof(int)) * g.n_cells +
-                axis::Context::storage(g.n_cells, g.n_global[1], cfg) +
-                axis::Buffers::scan_storage(cap) +
-                Ops::cub_temp_bytes(cap, g.n_cells, DeviceScratch{}, 0) + 65536) {
+          arena(cluster::ClusterSimulationState::fixed(cap, g.n_cells) +
+                (cluster::ClusterSimulationState::per_slot() + 2 * sizeof(SimulationParticle) + 10 * sizeof(int)) * cap +
+                (cluster::ClusterSimulationState::per_cell() + sizeof(CellSamplingAccumulator) + 2 * sizeof(int)) * g.n_cells +
+                axis::AxisymmetricDomain::storage(g.n_cells, g.n_global[1], cfg) +
+                axis::AxisymmetricBuffers::scan_storage(cap) +
+                Ops::cub_temp_bytes(cap, g.n_cells, SimulationDeviceBuffers{}, 0) + 65536) {
         cfg.axisymmetric = true;
         cfg.cluster.tiered = tiered;
         cfg.cluster.nucleation = false; // elastic, noncondensing equilibrium
         cfg.gas.sp[0] = preset::Ar;
         cfg.gas.sp[0].mass = cfg.gas.mass_avg = cfg.cluster.m1;
         cfg.gas.cdf[0] = 1.;
-        cfg.bc_kind.fill(BCKind::WallSpecular);
+        cfg.bc_kind.fill(BoundaryKind::WallSpecular);
         bc.T.fill(300);
         cfg.n0 = 3.e22;
         cfg.dt = .25 * g.dx[1] / sqrt(kBoltzmann * cfg.t0 / cfg.cluster.m1);
@@ -71,18 +71,18 @@ struct Box {
         if (clusters) ws.allocate(arena, cfg.cluster, cap, g.n_cells, 0);
         else ws.allocate_transport(arena, cap);
         rings.allocate(arena, cap, g.n_cells, g.n_global[1], cfg);
-        p = arena.carve<Particle>(cap);
-        alt = arena.carve<Particle>(cap);
-        sc.cell_id = arena.carve<int>(cap);
-        sc.cell_id_s = arena.carve<int>(cap);
-        sc.perm = arena.carve<int>(cap);
-        sc.perm_s = arena.carve<int>(cap);
-        sc.send_idx = arena.carve<int>(6 * cap);
-        sc.cell_cnt = arena.carve<int>(g.n_cells);
-        sc.cell_off = arena.carve<int>(g.n_cells + 1);
-        sc.accum = arena.carve<CellAccum>(g.n_cells);
+        p = arena.allocate<SimulationParticle>(cap);
+        alt = arena.allocate<SimulationParticle>(cap);
+        sc.cell_id = arena.allocate<int>(cap);
+        sc.cell_id_s = arena.allocate<int>(cap);
+        sc.perm = arena.allocate<int>(cap);
+        sc.perm_s = arena.allocate<int>(cap);
+        sc.send_idx = arena.allocate<int>(6 * cap);
+        sc.cell_cnt = arena.allocate<int>(g.n_cells);
+        sc.cell_off = arena.allocate<int>(g.n_cells + 1);
+        sc.accum = arena.allocate<CellSamplingAccumulator>(g.n_cells);
         sc.cub_temp_bytes = Ops::cub_temp_bytes(cap, g.n_cells, sc, 0);
-        sc.cub_temp = arena.carve_bytes(sc.cub_temp_bytes);
+        sc.cub_temp = arena.allocateBytes(sc.cub_temp_bytes);
     }
 
     void init(int ppc, bool weighted, unsigned seed) {
@@ -91,7 +91,7 @@ struct Box {
         fn = cfg.n0 * axis::reference_volume(g, weighted) / ppc;
         n = rings.fill(cfg, g, fn, p, ws, seed, 0);
         rings.setup(cfg, g, fn, 0);
-        REQUIRE(cudaMemset(sc.accum, 0, g.n_cells * sizeof(CellAccum)) == cudaSuccess);
+        REQUIRE(cudaMemset(sc.accum, 0, g.n_cells * sizeof(CellSamplingAccumulator)) == cudaSuccess);
         if (cfg.cluster.on) ws.reset(g.n_cells, 0);
         sort();
     }
@@ -148,7 +148,7 @@ TEST_CASE("Axisymmetric meridian rotation, annuli and full-state cloning",
     Box b(cylinder(2, 4, 1.), 32);
     b.cfg.dt = 1;
     b.cfg.radial_weight = true;
-    std::vector<Particle> p(4);
+    std::vector<SimulationParticle> p(4);
     std::vector<cluster::Velocity> v{{0, -3, 0}, {0, 0, 1}, {0, -.5, 0}, {0, 1, 0}};
     for (auto& q : p)
         q.x = {.5f, .5f, 0};
@@ -199,7 +199,7 @@ TEST_CASE("Axisymmetric equilibrium cylinder with and without radial weighting",
         Box b(cylinder(nx, ny, 1.e-5), nx * ny * ppc * 2, cluster);
         for (bool weighted : {false, true}) {
             CAPTURE(cluster, weighted);
-            std::array<axis::Moments, ny> rows{};
+            std::array<axis::AxisymmetricMoments, ny> rows{};
             double drift[2]{}, square[2]{}, worst = 0;
             for (unsigned seed = 0; seed < seeds; ++seed) {
                 b.init(ppc, weighted, 701 + seed);
@@ -259,9 +259,9 @@ TEST_CASE("Axisymmetric clipped emission and nozzle contacts",
     Box b(cylinder(2, 4, 1.), 8192);
     b.cfg.radial_weight = true;
     b.cfg.dt = 1.e-5;
-    b.cfg.bc_kind[0] = b.cfg.bc_kind[1] = BCKind::Inlet;
+    b.cfg.bc_kind[0] = b.cfg.bc_kind[1] = BoundaryKind::Inlet;
     for (int f = 0; f < 2; ++f) {
-        b.cfg.axis.port[f] = {.25, 1.5, 250, BCKind::WallSpecular};
+        b.cfg.axis.port[f] = {.25, 1.5, 250, BoundaryKind::WallSpecular};
         b.cfg.bc[f].n_in = 1.e20;
     }
     double phi = inlet_flux(1.e20, 300, b.cfg.cluster.m1, 0);
@@ -295,7 +295,7 @@ TEST_CASE("Axisymmetric clipped emission and nozzle contacts",
     // Through the aperture, on its solid complement, and through r=0.
     b.cfg.dt = 1.;
     b.cfg.radial_weight = false;
-    std::vector<Particle> p(3);
+    std::vector<SimulationParticle> p(3);
     p[0].x = {.5, 1., 0};
     p[1].x = {.5, 2., 0};
     p[2].x = {.5, .125, 0};
@@ -310,7 +310,7 @@ TEST_CASE("Axisymmetric clipped emission and nozzle contacts",
     CHECK(q[1].x[1] == .375);
     CHECK(q[1].v[1] == .5);
 
-    b.cfg.axis.nozzle = {0, 1.75, 1, .5, 300, BCKind::WallSpecular};
+    b.cfg.axis.nozzle = {0, 1.75, 1, .5, 300, BoundaryKind::WallSpecular};
     p[0].x = {.5, 1., 0};
     p[1].x = {1.875, 2.5, 0};
     put(b.p, p);
@@ -329,10 +329,10 @@ TEST_CASE("Axisymmetric clipped emission and nozzle contacts",
     // Diffuse orifice wall, mass 16 m1. Test normal flux and internal
     // accommodation independently of the translational contribution.
     b.cfg.axis.nozzle = {};
-    b.cfg.axis.port[0].wall = BCKind::WallDiffuse;
+    b.cfg.axis.port[0].wall = BoundaryKind::WallDiffuse;
     b.cfg.dt = 1.e-5;
     b.n = 4096;
-    p.assign(b.n, Particle{});
+    p.assign(b.n, SimulationParticle{});
     for (auto& a : p)
         a.x = {.0001, 2., 0};
     put(b.p, p);
@@ -487,14 +487,14 @@ TEST_CASE("Axisymmetric configuration defaults and incompatible geometry", "[axi
     auto path = (tmp.path / "config.yaml").string();
     auto load = [&](const YAML::Node& doc) {
         std::ofstream(path) << doc;
-        return Config::load(path);
+        return SimulationConfig::load(path);
     };
     auto doc = case4();
     doc.remove("radial_weight");
     auto cfg = load(doc);
     REQUIRE(cfg);
     CHECK(cfg->radial_weight);
-    CHECK(cfg->axis.port[0].wall == BCKind::WallDiffuse);
+    CHECK(cfg->axis.port[0].wall == BoundaryKind::WallDiffuse);
     CHECK_THAT(cfg->axis.port[0].hi, WithinRel(1.93e-4, 1.e-12));
     doc["domain"]["cells"][2] = 2;
     CHECK_FALSE(load(doc));
@@ -528,7 +528,7 @@ TEST_CASE("Axisymmetric radial roulette, fractional clones and NTC subcells",
     b.cfg.radial_weight = true;
     b.cfg.dt = 1.;
     b.n = 8192;
-    std::vector<Particle> p(b.n);
+    std::vector<SimulationParticle> p(b.n);
     std::vector<cluster::Velocity> v(b.n);
     for (int i = 0; i < b.n; ++i) {
         bool inward = i < 4096;
@@ -676,9 +676,9 @@ TEST_CASE("Axisymmetric sonic Ar jet against Ashkenas-Sherman", "[axisymmetric][
 }
 
 namespace {
-axis::Options plate(double start, double end, double h, double r0 = 0, double r1 = 0) {
-    axis::Options opt;
-    opt.nozzle = {start, end, r0, (r1 - r0) / (end - start), 300, BCKind::WallSpecular};
+axis::AxisymmetricOptions plate(double start, double end, double h, double r0 = 0, double r1 = 0) {
+    axis::AxisymmetricOptions opt;
+    opt.nozzle = {start, end, r0, (r1 - r0) / (end - start), 300, BoundaryKind::WallSpecular};
     opt.port[0].stagnation = h > 0;
     opt.port[0].hi = h;
     return opt;
@@ -686,7 +686,7 @@ axis::Options plate(double start, double end, double h, double r0 = 0, double r1
 
 void stagnation(Box& b) {
     b.cfg.ic = "reservoir";
-    b.cfg.bc_kind[0] = BCKind::Inlet;
+    b.cfg.bc_kind[0] = BoundaryKind::Inlet;
     b.cfg.bc[0].n_in = b.cfg.n0;
     b.cfg.bc[0].T = b.cfg.t0;
 }
@@ -704,16 +704,16 @@ TEST_CASE("Axisymmetric reservoir configuration and exact clipped frusta",
     auto file = (tmp.path / "plate.yaml").string();
     auto load = [&](YAML::Node doc) {
         std::ofstream(file) << doc;
-        return Config::load(file);
+        return SimulationConfig::load(file);
     };
     auto doc = reservoir_case();
     auto cfg = load(doc);
     REQUIRE(cfg);
     CHECK(cfg->axis.reservoir_h() == .000579);
-    CHECK(cfg->bc_kind[0] == BCKind::Inlet);
+    CHECK(cfg->bc_kind[0] == BoundaryKind::Inlet);
     CHECK(cfg->bc[0].n_in == cfg->n0);
     CHECK(cfg->bc[0].T == cfg->t0);
-    CHECK(cfg->bc[0].vel.norm2() == 0);
+    CHECK(cfg->bc[0].vel.normSquared() == 0);
     doc["nozzle"]["r_in"] = 0;
     doc["nozzle"]["r_out"] = 0;
     REQUIRE(load(doc));
@@ -779,7 +779,7 @@ TEST_CASE("Axisymmetric interior plate three-face 3D flight and cylindrical esca
     b.cfg.dt = 1;
     auto shoot = [&](std::vector<cluster::Velocity> x, std::vector<cluster::Velocity> v) {
         b.n = int(x.size());
-        std::vector<Particle> p(b.n);
+        std::vector<SimulationParticle> p(b.n);
         for (int i = 0; i < b.n; ++i)
             p[i].x = {float(x[i][0]), float(x[i][1]), 0};
         put(b.p, p);
@@ -830,10 +830,10 @@ TEST_CASE("Axisymmetric diffuse plate accommodates whole clusters on every face"
     constexpr int count = 4096;
     Box b(cylinder(6, 4, 1.), count * 3, true, plate(2, 4, 2.5, 1, 1));
     b.cfg.dt = 1.e-5;
-    b.cfg.axis.nozzle.wall = BCKind::WallDiffuse;
+    b.cfg.axis.nozzle.wall = BoundaryKind::WallDiffuse;
     b.cfg.axis.nozzle.T = 295;
     b.n = 3 * count;
-    std::vector<Particle> p(b.n);
+    std::vector<SimulationParticle> p(b.n);
     std::vector<cluster::Velocity> v(b.n);
     for (int i = 0; i < count; ++i) {
         p[i].x = {1.9999f, 2, 0};
@@ -945,7 +945,7 @@ TEST_CASE("Axisymmetric compact reservoir fill and sealed particle confinement",
         for (bool weighted : {true, false}) {
             CAPTURE(tiered, weighted);
             auto opt = plate(end, 5 * dx, h);
-            opt.nozzle.wall = BCKind::WallDiffuse;
+            opt.nozzle.wall = BoundaryKind::WallDiffuse;
             Box b(cylinder(7, 5, dx), 8192, true, opt, tiered);
             stagnation(b);
             b.cfg.v0 = {2000, 0, 0}; // stagnant IC must ignore a bulk drift

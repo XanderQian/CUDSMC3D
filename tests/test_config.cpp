@@ -5,9 +5,9 @@
 #include <fstream>
 #include <string>
 
-#include "core/types.hpp"
-#include "io/config.hpp"
-#include "gas/species.hpp"
+#include "numerics/PrecisionTypes.hpp"
+#include "io/SimulationConfig.hpp"
+#include "kinetics/GasSpecies.hpp"
 
 using namespace dsmc;
 using Catch::Matchers::WithinAbs;
@@ -49,7 +49,7 @@ run:
 
 TEST_CASE("config: multi-species sequence builds cdf + mixture means",
           "[config]") {
-    auto r = Config::load(write_tmp(kBase));
+    auto r = SimulationConfig::load(write_tmp(kBase));
     REQUIRE(r.has_value());
     const auto& g = r->gas;
     REQUIRE(g.n == 2);
@@ -59,8 +59,8 @@ TEST_CASE("config: multi-species sequence builds cdf + mixture means",
                  WithinRel(0.8 * preset::N2.mass + 0.2 * preset::O2.mass,
                            1e-12));
     REQUIRE(g.sp[1].omega == preset::O2.omega);
-    REQUIRE(r->bc_kind[0] == BCKind::Inlet);
-    REQUIRE(r->bc_kind[1] == BCKind::Outlet);
+    REQUIRE(r->bc_kind[0] == BoundaryKind::Inlet);
+    REQUIRE(r->bc_kind[1] == BoundaryKind::Outlet);
     REQUIRE(r->collision_model == "vss");
 }
 
@@ -73,7 +73,7 @@ boundaries:
   x-: {type: periodic}
   x+: {type: periodic}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE(r.has_value());
     REQUIRE(r->gas.n == 1);
     REQUIRE_THAT(r->gas.sp[0].mass, WithinAbs(5.0e-26, 1e-30));
@@ -87,7 +87,7 @@ domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
 gas:
   species: {name: Xe}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE_FALSE(r.has_value());
 }
 
@@ -97,7 +97,7 @@ domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
 boundaries:
   x-: {type: periodic}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE_FALSE(r.has_value());
 }
 
@@ -117,12 +117,12 @@ surfaces:
      vel: [10, 0, 0], omega: [0, 0, 1000]}
   - {type: ellipse,   center: [0.3, 0.7, 0.0], axes: [0.1, 0.02], angle: 45}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE(r.has_value());
     const auto& s = r->surf;
     REQUIRE(s.n == 4);
     REQUIRE(s.body[0].shape ==
-            static_cast<std::uint8_t>(SurfShape::Sphere));
+            static_cast<std::uint8_t>(SurfaceShape::Sphere));
     REQUIRE_THAT(s.body[0].inv_axes2[0], WithinAbs(100.f, 1e-3));
     REQUIRE_THAT(s.body[0].T, WithinAbs(500.f, 1e-6));
     REQUIRE_THAT(s.body[0].alpha, WithinAbs(0.7f, 1e-6));
@@ -147,7 +147,7 @@ gas:
 surfaces:
   - {type: cone, radius: 0.1}
 )yaml";
-    REQUIRE_FALSE(Config::load(write_tmp(y)).has_value());
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(y)).has_value());
     const std::string y2 = R"yaml(
 domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
 gas:
@@ -155,7 +155,7 @@ gas:
 surfaces:
   - {type: sphere, radius: -1}
 )yaml";
-    REQUIRE_FALSE(Config::load(write_tmp(y2)).has_value());
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(y2)).has_value());
 }
 
 TEST_CASE("inlet_flux: u_n=0 gives n*sigma/sqrt(2pi)", "[config]") {
@@ -181,7 +181,7 @@ surfaces:
      mass: -1.0}
 )yaml";
     // negative mass must be rejected
-    REQUIRE_FALSE(Config::load(write_tmp(y)).has_value());
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(y)).has_value());
 
     const std::string y2 = R"yaml(
 domain: {lo: [0,0,0], hi: [1,1,1], cells: [4,4,4]}
@@ -195,7 +195,7 @@ surfaces:
   - {type: circle, center: [0.8, 0.8, 0.0], radius: 0.05,
      mass: 1.0}
 )yaml";
-    auto r = Config::load(write_tmp(y2));
+    auto r = SimulationConfig::load(write_tmp(y2));
     REQUIRE(r.has_value());
     const auto& s = r->surf;
     REQUIRE(s.n == 3);
@@ -224,7 +224,7 @@ surfaces:
   - {type: sphere, center: [0.5, 0.5, 0.5], radius: 0.1,
      mass: 1.0, restitution: 0.5, friction: 0.0}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE(r.has_value());
     REQUIRE(r->surf.body[0].rest == 0.5f);
     REQUIRE(r->surf.body[0].mu == 0.f);
@@ -236,7 +236,7 @@ gas:
 surfaces:
   - {type: sphere, center: [0.5, 0.5, 0.5], radius: 0.1, restitution: 1.5}
 )yaml";
-    REQUIRE_FALSE(Config::load(write_tmp(bad)).has_value());
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(bad)).has_value());
 }
 
 TEST_CASE("config: stl surface parses and builds its SDF", "[config]") {
@@ -270,11 +270,11 @@ surfaces:
   - {type: stl, file: /tmp/dsmc_test_cube.stl, sdf_dx: 0.25,
      center: [0.5, 0.5, 0.5], T: 400, alpha: 1.0}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE(r.has_value());
     REQUIRE(r->surf.n == 1);
     const auto& b = r->surf.body[0];
-    REQUIRE(b.shape == static_cast<std::uint8_t>(SurfShape::Stl));
+    REQUIRE(b.shape == static_cast<std::uint8_t>(SurfaceShape::Stl));
     REQUIRE(b.mesh == 0);
     REQUIRE(r->stl.size() == 1);
     REQUIRE(b.ntris == 12);
@@ -304,7 +304,7 @@ amr:
   boxes:
     - {lo: [0.1, 0.2, 0.3], hi: [0.5, 0.6, 0.7], level: 2}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE(r.has_value());
     REQUIRE(r->amr.on);
     CHECK(r->amr.max_level == 3);
@@ -331,14 +331,14 @@ surfaces:
   - {type: stl, file: /tmp/dsmc_test_cube.stl, center: [0.5, 0.5, 0.5],
      mass: 1e-12}
 )yaml";
-    REQUIRE_FALSE(Config::load(write_tmp(y)).has_value());
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(y)).has_value());
 }
 
 TEST_CASE("config: balance block parses and validates", "[config]") {
     const std::string y = std::string(kBase) + R"yaml(
 balance: {every: 500, thresh: 1.3, grow: 1.5, leaf_w: 4.0}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE(r.has_value());
     REQUIRE(r->bal.on);
     CHECK(r->bal.every == 500);
@@ -347,20 +347,20 @@ balance: {every: 500, thresh: 1.3, grow: 1.5, leaf_w: 4.0}
     CHECK_THAT(r->bal.leaf_w, WithinAbs(4.0, 1e-12));
 
     // balance off by default
-    auto r0 = Config::load(write_tmp(kBase));
+    auto r0 = SimulationConfig::load(write_tmp(kBase));
     REQUIRE(r0.has_value());
     REQUIRE_FALSE(r0->bal.on);
 
     // invalid knobs rejected
-    REQUIRE_FALSE(Config::load(write_tmp(
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(
         std::string(kBase) + "balance: {every: 0}\n")).has_value());
-    REQUIRE_FALSE(Config::load(write_tmp(
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(
         std::string(kBase) + "balance: {every: 10, thresh: 0.5}\n"))
         .has_value());
-    REQUIRE_FALSE(Config::load(write_tmp(
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(
         std::string(kBase) + "balance: {every: 10, grow: 0.5}\n"))
         .has_value());
-    REQUIRE_FALSE(Config::load(write_tmp(
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(
         std::string(kBase) + "balance: {every: 10, leaf_w: -1}\n"))
         .has_value());
 }
@@ -370,7 +370,7 @@ TEST_CASE("config: forcing window/ramp/stripes parse + validate", "[config]") {
 forcing: {nmodes: 8, kmin: 1.0, kmax: 2.0, chi: 0.0, eps: 1.0e8,
           every: 1, window: [0, 30000], ramp: 1000, stripes: 4}
 )yaml";
-    auto r = Config::load(write_tmp(y));
+    auto r = SimulationConfig::load(write_tmp(y));
     REQUIRE(r.has_value());
     REQUIRE(r->fc.on);
     CHECK(r->fc.t0 == 0);
@@ -381,7 +381,7 @@ forcing: {nmodes: 8, kmin: 1.0, kmax: 2.0, chi: 0.0, eps: 1.0e8,
     // defaults: no window -> always on after t0
     const std::string y0 = std::string(kBase) +
         "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8}\n";
-    auto r0 = Config::load(write_tmp(y0));
+    auto r0 = SimulationConfig::load(write_tmp(y0));
     REQUIRE(r0.has_value());
     CHECK(r0->fc.t0 == 0);
     CHECK(r0->fc.t1 == -1);
@@ -389,23 +389,23 @@ forcing: {nmodes: 8, kmin: 1.0, kmax: 2.0, chi: 0.0, eps: 1.0e8,
     CHECK(r0->fc.stripes == 0);
 
     // t1 <= t0, malformed window, negative ramp/stripes all rejected
-    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(std::string(kBase) +
         "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
         "window: [30000, 0]}\n")).has_value());
-    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(std::string(kBase) +
         "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
         "window: [5]}\n")).has_value());
-    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(std::string(kBase) +
         "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
         "ramp: -1}\n")).has_value());
-    REQUIRE_FALSE(Config::load(write_tmp(std::string(kBase) +
+    REQUIRE_FALSE(SimulationConfig::load(write_tmp(std::string(kBase) +
         "forcing: {nmodes: 4, kmin: 1, kmax: 2, eps: 1e8, "
         "stripes: -1}\n")).has_value());
 }
 
 TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]") {
     const std::string domain = "domain: {hi: [1,1,1]}\n";
-    auto base = Config::load(write_tmp(domain + "cluster: {}\n"));
+    auto base = SimulationConfig::load(write_tmp(domain + "cluster: {}\n"));
     REQUIRE(base);
     CHECK(base->cluster.on);
     CHECK_FALSE(base->cluster.tiered);
@@ -413,11 +413,11 @@ TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]")
     CHECK(base->cluster.Ecut_factor == 2.);
     CHECK(base->cluster.ereg_factor == 1.);
     CHECK(base->csd_stations.empty());
-    auto cut = Config::load(write_tmp(domain + "cluster: {nucleation_kernel: cutoff, Ecut_factor: 3}\n"));
+    auto cut = SimulationConfig::load(write_tmp(domain + "cluster: {nucleation_kernel: cutoff, Ecut_factor: 3}\n"));
     REQUIRE(cut);
     CHECK(cut->cluster.nucleation_kernel == cluster::NucleationKernel::Cutoff);
     CHECK(cut->cluster.Ecut_factor == 3.);
-    auto reg = Config::load(write_tmp(domain +
+    auto reg = SimulationConfig::load(write_tmp(domain +
         "cluster:\n  nucleation_kernel: regularized\n  ereg_factor: .75\n"
         "  csd_stations:\n    - {name: z1D, x: 0.000726, dx: 0.00005, r_max: 0.00025, r_bins: 4}\n"));
     REQUIRE(reg);
@@ -429,18 +429,18 @@ TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]")
     CHECK(base->gas.sp[0].mass == 6.6335e-26);
     CHECK(base->gas.mass_avg == base->cluster.m1);
     CHECK(base->gas.zeta_rot_avg == 0.);
-    auto disabled = Config::load(write_tmp(domain + "cluster: {enabled: false}\n"));
+    auto disabled = SimulationConfig::load(write_tmp(domain + "cluster: {enabled: false}\n"));
     REQUIRE(disabled);
     CHECK_FALSE(disabled->cluster.on);
     CHECK(disabled->gas.sp[0].mass == preset::N2.mass);
     const std::string table = domain +
         "cluster:\n  tier_weights: [1,.5,.25,.125,.125,.125,.125,.125]\n";
-    auto custom = Config::load(write_tmp(table + "  alpha_int: 0\n  Ps0: 0.4\n"));
+    auto custom = SimulationConfig::load(write_tmp(table + "  alpha_int: 0\n  Ps0: 0.4\n"));
     REQUIRE(custom);
     CHECK(custom->cluster.weight(2) == .25);
     CHECK(custom->cluster.alpha_int == 0.);
     CHECK(custom->cluster.Ps0 == .4);
-    auto flat = Config::load(write_tmp(table + "  uniform_weight: true\n"));
+    auto flat = SimulationConfig::load(write_tmp(table + "  uniform_weight: true\n"));
     REQUIRE(flat);
     CHECK(flat->cluster.weight(3) == 1.);
     for (const char* line : {"tier_weights: [1,.1]", "tier_weights: [1,0,0,0,0,0,0,0]",
@@ -453,14 +453,14 @@ TEST_CASE("Cluster YAML defaults, uniform override and validation", "[cluster]")
                              "csd_stations: [{name: a, x: .5, dx: 0, r_max: 1}]",
                              "csd_stations: [{name: a, x: .5, dx: 1, r_max: 0}]",
                              "csd_stations: [&st {name: z, x: .5, dx: 1, r_max: 1}, *st]"})
-        CHECK_FALSE(Config::load(write_tmp(domain + "cluster:\n  " + line + "\n")));
+        CHECK_FALSE(SimulationConfig::load(write_tmp(domain + "cluster:\n  " + line + "\n")));
 }
 
 TEST_CASE("Stage2 cluster species selection and material overrides", "[cluster][stage2][cluster-smoke]") {
     const std::string gas =
         "domain: {hi: [1,1,1]}\ngas:\n  species: [{name: He}, {name: Xe, t_ref: 315}, {name: N2}]\n";
     auto load = [&](std::string opts) {
-        return Config::load(write_tmp(gas + "cluster: {" + opts + "}\n"));
+        return SimulationConfig::load(write_tmp(gas + "cluster: {" + opts + "}\n"));
     };
     auto first = load("");
     REQUIRE(first);

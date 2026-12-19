@@ -17,10 +17,10 @@
 #include <random>
 #include <vector>
 #include "jet_fixture.hpp"
-#include "cluster/output.hpp"
-#include "cluster/regularization.hpp"
-#include "device/device_ops.cuh"
-#include "gas/collision.hpp"
+#include "condensation/ClusterDiagnostics.hpp"
+#include "condensation/NucleationNormalization.hpp"
+#include "cuda/GasDynamicsKernels.cuh"
+#include "kinetics/BinaryCollisions.hpp"
 
 using namespace dsmc;
 using namespace dsmc::cluster;
@@ -42,26 +42,26 @@ struct Boxes {
     double density, dt;
     unsigned seed;
     int step = 0;
-    Arena arena;
-    Workspace ws;
-    Particle *p, *alt;
+    DeviceMemoryPool arena;
+    ClusterSimulationState ws;
+    SimulationParticle *p, *alt;
     int *off, *count;
     // Seed sizes replace the first entries in each box.
-    Boxes(Model m, int nc, int np, double rho, double t, double timestep, unsigned key,
+    Boxes(ClusterPhysicsModel m, int nc, int np, double rho, double t, double timestep, unsigned key,
           const std::vector<int>& sizes = {}, double tc = 0, int extra = 2, int csd_values = 0,
-          const SpeciesTable& gas = {}, int carriers = 0)
+          const GasMixture& gas = {}, int carriers = 0)
         : cells(nc), ppc(np), cap(nc * np * extra), density(rho), dt(timestep), seed(key),
-          arena(Workspace::fixed(cap, nc, m, gas.n > 1) + (Workspace::per_slot() + 2 * sizeof(Particle)) * cap +
-                (Workspace::per_cell(gas.n > 1) + 2 * sizeof(int)) * nc + csd_values * sizeof(double) + 8192) {
+          arena(ClusterSimulationState::fixed(cap, nc, m, gas.n > 1) + (ClusterSimulationState::per_slot() + 2 * sizeof(SimulationParticle)) * cap +
+                (ClusterSimulationState::per_cell(gas.n > 1) + 2 * sizeof(int)) * nc + csd_values * sizeof(double) + 8192) {
         ws.allocate(arena, m, cap, nc, nullptr, csd_values, gas);
-        p = arena.carve<Particle>(cap);
-        alt = arena.carve<Particle>(cap);
-        off = arena.carve<int>(nc + 1);
-        count = arena.carve<int>(nc);
+        p = arena.allocate<SimulationParticle>(cap);
+        alt = arena.allocate<SimulationParticle>(cap);
+        off = arena.allocate<int>(nc + 1);
+        count = arena.allocate<int>(nc);
         std::vector<int> offsets(nc + 1), n(nc * np), tier(nc * np);
         std::vector<double> e(nc * np), w(nc * np);
         std::vector<Velocity> v(nc * np);
-        std::vector<Particle> particles(nc * np);
+        std::vector<SimulationParticle> particles(nc * np);
         std::mt19937_64 rng(key);
         std::normal_distribution<double> normal;
         std::uniform_real_distribution<float> u;
@@ -105,7 +105,7 @@ struct Boxes {
     }
     int size() const { return ws.size(off, cells, nullptr); }
     void run(int steps, bool fly = false) {
-        Grid box{};
+        CartesianBlock box{};
         box.hi = box.ghi = {1.e-6, 1.e-6, 1.e-6};
         box.wrap_face.fill(1);
         for (int it = 0; it < steps; ++it) {
@@ -115,12 +115,12 @@ struct Boxes {
         int alive = size();
         REQUIRE(alive > 0);
     }
-    std::vector<Moments> moments() {
+    std::vector<ClusterCellMoments> moments() {
         ws.measure(off, cells, false, nullptr, nullptr, p);
         return read(ws.moments, cells);
     }
-    Counters counters() {
-        Counters x{};
+    ClusterReactionCounters counters() {
+        ClusterReactionCounters x{};
         for (auto& a : read(ws.stats, cells)) {
             x.attempts += a.attempts;
             x.collisions += a.collisions;
@@ -141,7 +141,7 @@ struct Boxes {
 };
 } // namespace
 TEST_CASE("Cluster binding, bins, cutoff and kinetic rates", "[cluster]") {
-    Model m;
+    ClusterPhysicsModel m;
     using Catch::Matchers::WithinRel;
     for (int b = 0; b < bins; ++b) {
         CHECK(bin(lower(b)) == b);
@@ -181,7 +181,7 @@ TEST_CASE("Cluster binding, bins, cutoff and kinetic rates", "[cluster]") {
     CHECK(m.target(16, 2) == 3);
     CHECK(m.target(1, 1) == 0);
     m.kr_b = -2;
-    Rates r(m);
+    ClusterReactionRates r(m);
     CHECK(r.P_dim_raw(m, m.D2(), 1e25, cutoff_rate(m, 80)) > 0);
     CHECK(r.P_dim_raw(m, 2 * m.D2(), 1e25, cutoff_rate(m, 80)) == 0);
 
@@ -196,20 +196,20 @@ TEST_CASE("Cluster binding, bins, cutoff and kinetic rates", "[cluster]") {
         const double cdf = 1 - (1 + u) * std::exp(-u);
         const double expected = 2 * m.kr(100) / m.mean11(100);
         CHECK_THAT(scale * cdf / expected, WithinRel(1., 2e-15));
-        CHECK(Rates(m).P_dim_raw(m, m.D2(), 1., scale) == scale);
-        CHECK(Rates(m).P_dim_raw(m, m.Ecut_factor * m.D2(), 1., scale) == 0.);
+        CHECK(ClusterReactionRates(m).P_dim_raw(m, m.D2(), 1., scale) == scale);
+        CHECK(ClusterReactionRates(m).P_dim_raw(m, m.Ecut_factor * m.D2(), 1., scale) == 0.);
     }
 }
 
 TEST_CASE("Cluster regularized VHS normalization over 10 to 1000 K", "[cluster][cluster-smoke]") {
     // Independent Simpson integration in z = u^8, z = E/(kT).
     // This avoids both the log-energy rule and its panel expansion.
-    Model m;
+    ClusterPhysicsModel m;
     m.nucleation_kernel = NucleationKernel::Regularized;
     for (double factor : {.5, 1., 4.}) {
         m.ereg_factor = factor;
-        Regularization table(m);
-        Rates rates(m);
+        RegularizedNucleationTable table(m);
+        ClusterReactionRates rates(m);
         double worst = 0;
         for (int j = 0; j <= 100; ++j) {
             const double t = 10 * std::pow(100., j / 100.);
@@ -237,7 +237,7 @@ TEST_CASE("Cluster GPU uses cell EMA for bounded probabilities", "[cluster][clus
     // Two equal and opposite monomers have Er=3kT. With no third body
     // the pair stays elastic, so every accepted encounter has the same Er.
     using K = NucleationKernel;
-    Model m;
+    ClusterPhysicsModel m;
     m.nucleation_kernel = GENERATE(K::Cutoff, K::Regularized);
     m.ema_alpha = .5;
     constexpr int nc = 100;
@@ -252,15 +252,15 @@ TEST_CASE("Cluster GPU uses cell EMA for bounded probabilities", "[cluster][clus
             v[2 * i + 1] = {-speed, 0., 0.};
         }
         put(b.ws.cur.v, v);
-        ck(cudaMemset(b.ws.stats, 0, nc * sizeof(Counters)));
+        ck(cudaMemset(b.ws.stats, 0, nc * sizeof(ClusterReactionCounters)));
         b.run(1);
     }
     const auto stats = read(b.ws.stats, nc);
-    const Regularization reg(m);
+    const RegularizedNucleationTable reg(m);
     for (int i = 0; i < nc; ++i) {
         const double t = temp(i), er = 1.5 * kBoltzmann * t;
         const double scale = m.nucleation_kernel == K::Cutoff ? cutoff_rate(m, t) : reg.rate(m, t);
-        const double expected = Rates(m).P_dim_raw(m, er, density, scale);
+        const double expected = ClusterReactionRates(m).P_dim_raw(m, er, density, scale);
         CAPTURE(m.nucleation_kernel, t);
         CHECK(stats[i].collisions > 0);
         if (expected) CHECK_THAT(stats[i].peak, Catch::Matchers::WithinRel(expected, 1e-13));
@@ -269,7 +269,7 @@ TEST_CASE("Cluster GPU uses cell EMA for bounded probabilities", "[cluster][clus
 }
 
 TEST_CASE("Cluster Patel high-density throat rate and saturation", "[cluster][throat]") {
-    Model m;
+    ClusterPhysicsModel m;
     constexpr double t = 112.5, density = 1.25e26;
     m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
                                    NucleationKernel::Regularized);
@@ -307,7 +307,7 @@ TEST_CASE("Cluster Patel high-density throat rate and saturation", "[cluster][th
 }
 
 TEST_CASE("Cluster 1A uniform isolated conservation", "[cluster][1a]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
                                    NucleationKernel::Regularized);
     CAPTURE(m.nucleation_kernel);
@@ -327,8 +327,8 @@ TEST_CASE("Cluster 1A uniform isolated conservation", "[cluster][1a]") {
     double dp = 0, de = 0;
     for (int i = 0; i < b.cells; ++i) {
         CHECK(initial[i].atoms == final[i].atoms);
-        dp = std::max(dp, sqrt((final[i].momentum - initial[i].momentum).norm2() /
-                               initial[i].momentum.norm2()));
+        dp = std::max(dp, sqrt((final[i].momentum - initial[i].momentum).normSquared() /
+                               initial[i].momentum.normSquared()));
         de = std::max(de, std::abs((final[i].energy - initial[i].energy) / initial[i].energy));
     }
     auto x = b.counters();
@@ -345,7 +345,7 @@ TEST_CASE("Cluster 1A uniform isolated conservation", "[cluster][1a]") {
 }
 
 TEST_CASE("Cluster 2B+ thermal and density scans", "[cluster][2b]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
                                    NucleationKernel::Regularized);
     CAPTURE(m.nucleation_kernel);
@@ -391,7 +391,7 @@ TEST_CASE("Cluster 2B+ thermal and density scans", "[cluster][2b]") {
 }
 
 TEST_CASE("Cluster 2A two temperature relaxation", "[cluster][2a]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.nucleation = m.sticking = m.evaporation = m.dimer_dissoc = m.coalescence = false;
     // Increase the frequency of the same LB operator to speed relaxation.
     m.Zc = 1.;
@@ -400,7 +400,7 @@ TEST_CASE("Cluster 2A two temperature relaxation", "[cluster][2a]") {
     Boxes b(m, 512, 256, 5e24, 50, 1e-10, 23456, sizes, 200);
     double energy = 0, dof = 0;
     for (auto& z : b.moments()) {
-        energy += .5 * m.m1 * (z.all_v2 - z.momentum.norm2() / z.atoms) + z.internal;
+        energy += .5 * m.m1 * (z.all_v2 - z.momentum.normSquared() / z.atoms) + z.internal;
         dof += 3 * (b.ppc - 1) + z.dof;
     }
     double teq = 2 * energy / (kBoltzmann * dof);
@@ -413,7 +413,7 @@ TEST_CASE("Cluster 2A two temperature relaxation", "[cluster][2a]") {
         for (int c = 0; c < b.cells; ++c)
             for (int k = 0; k < 16; ++k) t[k / 4] += e[c * b.ppc + k];
         for (auto& s : b.moments())
-            tg += m.m1 * (s.mono_v2 - s.mono_v.norm2() / s.mon) / (3 * kBoltzmann * (s.mon - 1));
+            tg += m.m1 * (s.mono_v2 - s.mono_v.normSquared() / s.mon) / (3 * kBoltzmann * (s.mon - 1));
     }
     tg /= samples * b.cells;
     std::printf("2A Teq=%.4f Tgas=%.4f\n", teq, tg);
@@ -427,7 +427,7 @@ TEST_CASE("Cluster 2A two temperature relaxation", "[cluster][2a]") {
 }
 
 TEST_CASE("Cluster 1B tiered ensemble conservation", "[cluster][1b]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.tiered = true;
     Boxes b(m, 1024, 192, 5e24, 40, 1e-10, 4012, {2, 2, 5, 5, 5, 20, 20, 20}, 100, 4);
     auto initial = b.moments();
@@ -439,7 +439,7 @@ TEST_CASE("Cluster 1B tiered ensemble conservation", "[cluster][1b]") {
     CHECK(x.killed > 0);
     CHECK(x.kept > 0);
     for (int k = 0; k < 5; ++k) {
-        auto get = [k](const Moments& z) {
+        auto get = [k](const ClusterCellMoments& z) {
             return k == 0 ? z.atoms : k == 4 ? z.energy : z.momentum[k - 1];
         };
         double sum = 0, sum2 = 0;
@@ -460,7 +460,7 @@ TEST_CASE("Cluster 2C growth from pure monomers", "[cluster][2c]") {
         double atoms = 0, bound = 0, clusters = 0;
         double fraction() const { return bound / atoms; }
         double mean() const { return bound / clusters; }
-        void add(const Moments& z) {
+        void add(const ClusterCellMoments& z) {
             atoms += z.atoms;
             bound += z.atoms - z.mon;
             clusters += z.clusters;
@@ -471,7 +471,7 @@ TEST_CASE("Cluster 2C growth from pure monomers", "[cluster][2c]") {
     };
     // Match the SPARTA growth benchmark's cell population. Use identical
     // initial Maxwell samples and run sequentially to limit device memory.
-    auto run = [](Model m) {
+    auto run = [](ClusterPhysicsModel m) {
         Boxes box(m, 256, 40000, 1e24, 25, 5e-10, 5001);
         Curve result{};
         for (int k = 0; k < 6; ++k) {
@@ -507,7 +507,7 @@ TEST_CASE("Cluster 2C growth from pure monomers", "[cluster][2c]") {
         }
         std::fflush(stdout);
     };
-    Model m;
+    ClusterPhysicsModel m;
     auto uniform = run(m);
     m.tiered = true;
     // Unit weight through trimers avoids boosting the low-energy
@@ -520,7 +520,7 @@ TEST_CASE("Cluster 2C growth from pure monomers", "[cluster][2c]") {
 }
 
 TEST_CASE("Cluster GPU mixed cell smoke", "[cluster][cluster-smoke]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.nucleation_kernel = GENERATE(NucleationKernel::Tce, NucleationKernel::Cutoff,
                                    NucleationKernel::Regularized);
     CAPTURE(m.nucleation_kernel);
@@ -537,18 +537,18 @@ TEST_CASE("Cluster GPU mixed cell smoke", "[cluster][cluster-smoke]") {
 TEST_CASE("Cluster diffuse box reaches wall temperature", "[cluster][wall-cluster]") {
     constexpr int np = 24576;
     constexpr double tw = 150.;
-    Model m;
+    ClusterPhysicsModel m;
     m.alpha_int = .8;
     std::vector<int> sizes;
     for (int n : {1, 10, 100, 1000}) sizes.insert(sizes.end(), np, n);
     Boxes b(m, 1, 4 * np, 1e24, 40, .18 / sqrt(kBoltzmann * tw / m.m1), 13642, sizes, 40);
-    Grid g{};
+    CartesianBlock g{};
     g.hi = g.ghi = {1, 1, 1};
     g.phys_face.fill(1);
-    BCParams bc;
+    BoundaryParameters bc;
     bc.T.fill(tw);
-    std::array<BCKind, 6> wall;
-    wall.fill(BCKind::WallDiffuse);
+    std::array<BoundaryKind, 6> wall;
+    wall.fill(BoundaryKind::WallDiffuse);
     double tr[4]{}, internal[4]{};
     int samples = 0;
     for (int step = 1; step <= 1800; ++step) {
@@ -558,7 +558,7 @@ TEST_CASE("Cluster diffuse box reaches wall temperature", "[cluster][wall-cluste
         auto v = read(b.ws.cur.v, 4 * np);
         auto e = read(b.ws.cur.ceint, 4 * np);
         for (int j = 0; j < 4 * np; ++j) {
-            tr[j / np] += v[j].norm2() * sizes[j] * m.m1 / (3 * kBoltzmann);
+            tr[j / np] += v[j].normSquared() * sizes[j] * m.m1 / (3 * kBoltzmann);
             if (sizes[j] > 1) internal[j / np] += 2 * e[j] / (kBoltzmann * zeta(sizes[j]));
         }
     }
@@ -575,7 +575,7 @@ TEST_CASE("Cluster diffuse box reaches wall temperature", "[cluster][wall-cluste
 }
 
 TEST_CASE("Cluster wire, permutation, compact and accommodation", "[cluster][cluster-smoke]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.tiered = true;
     m.alpha_int = 0;
     Boxes b(m, 1, 5, 1e24, 80, 1e-3, 112, {1, 10, 100, 1000, 2}, 60);
@@ -583,19 +583,19 @@ TEST_CASE("Cluster wire, permutation, compact and accommodation", "[cluster][clu
     auto v = read(ws.cur.v, 5);
     auto e = read(ws.cur.ceint, 5);
     auto a = read(b.p, 5);
-    for (auto& q : a) q.flag = flag_sent(0, 0);
+    for (auto& q : a) q.flag = sentFlag(0, 0);
     put(b.p, a);
-    Grid g{};
+    CartesianBlock g{};
     g.hi = g.ghi = {1, 1, 1};
     g.wrap_face.fill(1);
     put(ws.list, std::vector{3, 4, 2, 1, 0});
-    auto wire = reinterpret_cast<Particle*>(ws.product);
+    auto wire = reinterpret_cast<SimulationParticle*>(ws.product);
     ws.pack(b.p, ws.list, wire, 5, g, 0, 0, nullptr);
     ws.append(b.p, 0, wire, 5, nullptr);
     // One deleted entry and one subsequent sorted permutation.
     a = read(b.p, 5);
     for (const auto& q : a) REQUIRE(q.flag == 0);
-    a[1].flag = flag_dead();
+    a[1].flag = deadFlag();
     put(b.p, a);
     REQUIRE(ws.compact(b.p, b.alt, 5, ws.list, ws.list + 5, nullptr) == 4);
     put(ws.list, std::vector{1, 0, 3, 2});
@@ -609,13 +609,13 @@ TEST_CASE("Cluster wire, permutation, compact and accommodation", "[cluster][clu
     for (int k = 0; k < 4; ++k) {
         int i = k ^ 2;
         CHECK(energy[k] == e[i]);
-        CHECK((u[k] - v[i]).norm2() == 0.);
+        CHECK((u[k] - v[i]).normSquared() == 0.);
         CHECK(t[k] == bin(n[k]));
         CHECK(w[k] == m.weight(t[k]));
     }
     g.wrap_face.fill(0);
     g.phys_face.fill(1);
-    BCParams walls;
+    BoundaryParameters walls;
     walls.T.fill(300);
     for (int k = 0; k < 4; ++k) {
         a[k].flag = 0;
@@ -625,14 +625,14 @@ TEST_CASE("Cluster wire, permutation, compact and accommodation", "[cluster][clu
     put(b.p, a);
     ws.move_box(b.p, 4, g, walls, {}, 1e-4, 324, 11, nullptr);
     CHECK(read(ws.cur.ceint, 4) == energy);
-    CHECK((read(ws.cur.v, 4)[1] - u[1]).norm2() > 0);
+    CHECK((read(ws.cur.v, 4)[1] - u[1]).normSquared() > 0);
 }
 
 TEST_CASE("Cluster V100 collision throughput", "[cluster][cluster-bench]") {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, 0));
     for (int np : {64, 1024, 8192}) {
-        Model m;
+        ClusterPhysicsModel m;
         const bool throat = np == 8192;
         const int nc = throat ? 64 : 1048576 / np;
         const int steps = throat ? 120 : 300;
@@ -673,7 +673,7 @@ TEST_CASE("Cluster V100 collision throughput", "[cluster][cluster-bench]") {
 }
 
 TEST_CASE("Cluster competitive dissociation and saturation", "[cluster][cluster-smoke]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.heat_transfer = false;
     m.nucleation = false;
     m.evaporation = false;
@@ -705,7 +705,7 @@ TEST_CASE("Cluster competitive dissociation and saturation", "[cluster][cluster-
 }
 
 TEST_CASE("Cluster single-particle RRK cascade and capacity guard", "[cluster][cluster-smoke]") {
-    Model m;
+    ClusterPhysicsModel m;
     Boxes b(m, 1, 1, 1.e24, 40, 1.e-8, 73, {20}, 5000, 32);
     auto initial = b.moments().front();
     b.run(1);
@@ -720,7 +720,7 @@ TEST_CASE("Cluster single-particle RRK cascade and capacity guard", "[cluster][c
 
 TEST_CASE("Cluster thermostat preserves monomer momentum and cluster state",
           "[cluster][cluster-smoke]") {
-    Model m;
+    ClusterPhysicsModel m;
     Boxes b(m, 4, 128, 1e24, 40, 1e-10, 431, {2, 7, 50}, 80);
     auto before = read(b.ws.cur.v, b.size());
     auto acc = b.ws.time;
@@ -733,9 +733,9 @@ TEST_CASE("Cluster thermostat preserves monomer momentum and cluster state",
     b.ws.bath_state(b.size(), acc, nullptr);
     auto final = read(acc, 5);
     for (int c = 0; c < 4; ++c)
-        for (int i = c * 128; i < c * 128 + 3; ++i) CHECK((after[i] - before[i]).norm2() == 0.);
+        for (int i = c * 128; i < c * 128 + 3; ++i) CHECK((after[i] - before[i]).normSquared() == 0.);
     for (int j = 1; j < 4; ++j) CHECK(std::abs(final[j] - moments[j]) < 1e-9);
-    double bulk = u.norm2() * moments[0];
+    double bulk = u.normSquared() * moments[0];
     CHECK(std::abs((final[4] - bulk) / (moments[4] - bulk) - 2.25) < 1e-12);
 }
 
@@ -748,10 +748,10 @@ TEST_CASE("Cluster fine size edges and radial histogram tiles", "[cluster][clust
         if (k < 0 || k >= csd_bins || n < csd_edge(k) || n >= csd_edge(k + 1))
             FAIL("inconsistent edges for size " << n);
     }
-    std::vector<CsdStation> stations{{"fine", .5, 1., 1., 20}};
-    Model m;
+    std::vector<SizeDistributionStation> stations{{"fine", .5, 1., 1., 20}};
+    ClusterPhysicsModel m;
     Boxes b(m, 1, int(sizes.size()), 1e20, 80., 1e-10, 181, sizes, 0., 2, csd_size(stations));
-    Grid g{};
+    CartesianBlock g{};
     g.hi = g.ghi = {1., 1., 1.};
     g.n_global = {1, 20, 1};
     g.inv_dx = {1., 20., 1.};
@@ -789,7 +789,7 @@ TEST_CASE("Cluster HDF5 Rayleigh moments and CSD across ranks", "[cluster][clust
     MPI_Bcast(&id, 1, MPI_INT, 0, MPI_COMM_WORLD);
     const bool axial = GENERATE(false, true);
     CAPTURE(axial, rank, ranks);
-    Config cfg;
+    SimulationConfig cfg;
     cfg.axisymmetric = cfg.radial_weight = axial;
     cfg.cluster.on = cfg.cluster.tiered = true;
     for (int k = 1; k < bins; ++k)
@@ -797,7 +797,7 @@ TEST_CASE("Cluster HDF5 Rayleigh moments and CSD across ranks", "[cluster][clust
     cfg.csd_stations = {{"full", .5 * ranks, double(ranks), 2., 2}, {"half", .25, .5, 2., 2}};
     cfg.output_prefix = (std::filesystem::temp_directory_path() /
                          ("dsmc-optics-" + std::to_string(id) + (axial ? "-xr" : "-xyz"))).string();
-    Grid g{};
+    CartesianBlock g{};
     g.n_cells = 2;
     g.n_local = {1, 2, 1};
     g.n_global = {ranks, 2, 1};
@@ -817,9 +817,9 @@ TEST_CASE("Cluster HDF5 Rayleigh moments and CSD across ranks", "[cluster][clust
     const int count = csd_size(cfg.csd_stations);
     Boxes b(cfg.cluster, 2, int(mixture.size()), 1e24, 80, 1e-10, 7, mixture, 80, 2, count);
     constexpr double fn = 8;
-    axis::Context rings;
-    Arena aux(axis::Context::storage(2, 2, cfg) + axis::Buffers::scan_storage(b.cap) + 4096);
-    auto frac = aux.carve<float>(2);
+    axis::AxisymmetricDomain rings;
+    DeviceMemoryPool aux(axis::AxisymmetricDomain::storage(2, 2, cfg) + axis::AxisymmetricBuffers::scan_storage(b.cap) + 4096);
+    auto frac = aux.allocate<float>(2);
     put(frac, std::vector{1.f, 1.f});
     if (axial) {
         rings.allocate(aux, b.cap, 2, 2, cfg);
@@ -829,8 +829,8 @@ TEST_CASE("Cluster HDF5 Rayleigh moments and CSD across ranks", "[cluster][clust
     for (float x : {.25f, .75f}) {
         for (int i = 0; i < b.ppc * 2; ++i) {
             int j = i / b.ppc;
-            particles[i].x = axial ? Vec<float, 3>{rank + x, j + .5f, 0}
-                                   : Vec<float, 3>{rank + x, j ? .125f : -.125f, j + .5f};
+            particles[i].x = axial ? math::Vector<float, 3>{rank + x, j + .5f, 0}
+                                   : math::Vector<float, 3>{rank + x, j ? .125f : -.125f, j + .5f};
         }
         put(b.p, particles);
         b.ws.measure(b.off, 2, true, nullptr);
@@ -910,8 +910,8 @@ TEST_CASE("Cluster HDF5 Rayleigh moments and CSD across ranks", "[cluster][clust
 }
 
 namespace {
-SpeciesTable helium(const Model& m) {
-    SpeciesTable gas;
+GasMixture helium(const ClusterPhysicsModel& m) {
+    GasMixture gas;
     gas.n = 2;
     gas.sp[m.condensable_species] = preset::Ar;
     gas.sp[m.condensable_species].mass = m.m1;
@@ -919,10 +919,10 @@ SpeciesTable helium(const Model& m) {
     return gas;
 }
 
-Model bykov_model() {
-    Model m;
-    m.binding_model = BindingModel::BykovTable;
-    m.sticking_model = StickingModel::ZhongTable;
+ClusterPhysicsModel bykov_model() {
+    ClusterPhysicsModel m;
+    m.binding_model = BindingEnergyModel::BykovTable;
+    m.sticking_model = StickingProbabilityModel::ZhongTable;
     m.phase_state = true;
     m.three_body_max_size = 8;
     m.r_offset = 3.76e-10;
@@ -933,12 +933,12 @@ Model bykov_model() {
 // Independent per-cell sums from the raw FP64 arrays and particle species.
 // This catches a matching mistake in the GPU collision and moment routines.
 struct Inventory {
-    std::array<long long, kMaxSpecies> counts{};
+    std::array<long long, maxSpeciesCount> counts{};
     Velocity p{};
     // Binding and thermal sums can nearly cancel in a cold box.
     long double energy = 0;
 };
-std::vector<Inventory> inventory(Boxes& b, const SpeciesTable& gas) {
+std::vector<Inventory> inventory(Boxes& b, const GasMixture& gas) {
     const auto& m = b.ws.model;
     const int n = b.size();
     auto off = read(b.off, b.cells + 1);
@@ -968,7 +968,7 @@ std::vector<Inventory> inventory(Boxes& b, const SpeciesTable& gas) {
     REQUIRE(valid);
     return out;
 }
-void conservation(Boxes& b, const SpeciesTable& gas, int steps) {
+void conservation(Boxes& b, const GasMixture& gas, int steps) {
     auto before = inventory(b, gas);
     b.run(steps);
     auto after = inventory(b, gas);
@@ -979,7 +979,7 @@ void conservation(Boxes& b, const SpeciesTable& gas, int steps) {
         CHECK(z[c].atoms == after[c].counts[b.ws.model.condensable_species]);
         CAPTURE(c, before[c].energy, after[c].energy);
         CHECK_THAT(double(z[c].energy / after[c].energy), Catch::Matchers::WithinRel(1., 1.e-12));
-        dp = std::max(dp, sqrt((after[c].p - before[c].p).norm2() / before[c].p.norm2()));
+        dp = std::max(dp, sqrt((after[c].p - before[c].p).normSquared() / before[c].p.normSquared()));
         double err = double((after[c].energy - before[c].energy) / before[c].energy);
         REQUIRE(std::isfinite(err));
         de = std::max(de, std::abs(err));
@@ -1005,7 +1005,7 @@ void conservation(Boxes& b, const SpeciesTable& gas, int steps) {
 } // namespace
 
 TEST_CASE("Stage2 three-body carrier and polyatomic recoil", "[cluster][stage2][cluster-smoke]") {
-    Model m = bykov_model();
+    ClusterPhysicsModel m = bykov_model();
     m.condensable_species = 1;
     m.carrier_efficiency = 2;
     auto gas = helium(m);
@@ -1025,9 +1025,9 @@ TEST_CASE("Stage2 three-body carrier and polyatomic recoil", "[cluster][stage2][
 
 TEST_CASE("Stage2 isolated Ar-He and Bykov Model 1 conservation", "[cluster][stage2][stage2-1a]") {
     for (int setup : {0, 1, 2}) {
-        auto m = setup ? bykov_model() : Model{};
+        auto m = setup ? bykov_model() : ClusterPhysicsModel{};
         m.nucleation_kernel = NucleationKernel::Regularized;
-        auto gas = setup == 1 ? SpeciesTable{} : helium(m);
+        auto gas = setup == 1 ? GasMixture{} : helium(m);
         Boxes b(m, 32, 160, 1.e25, 65, 1.5e-11, 24680,
                 {2, 2, 2, 3, 3, 4, 5, 7, 8, 9, 10, 13, 19, 20, 23}, 95, 3, 0, gas,
                 setup == 1 ? 0 : 64);
@@ -1036,7 +1036,7 @@ TEST_CASE("Stage2 isolated Ar-He and Bykov Model 1 conservation", "[cluster][sta
 }
 
 TEST_CASE("Stage2 helium equilibrates Ar clusters", "[cluster][stage2][stage2-2a]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.nucleation = m.sticking = m.coalescence = m.dimer_dissoc = m.evaporation = false;
     m.Zc = 1;
     auto gas = helium(m);
@@ -1049,7 +1049,7 @@ TEST_CASE("Stage2 helium equilibrates Ar clusters", "[cluster][stage2][stage2-2a
     for (auto& z : b.moments()) {
         double mass = z.atoms + 116 * preset::He.mass / m.m1;
         bulk.push_back(z.momentum / mass);
-        e += z.energy - .5 * m.m1 * z.momentum.norm2() / mass;
+        e += z.energy - .5 * m.m1 * z.momentum.normSquared() / mass;
         for (int g : sizes)
             e += m.bind(g);
         dof += 3 * (b.ppc - 1) + z.dof;
@@ -1065,11 +1065,11 @@ TEST_CASE("Stage2 helium equilibrates Ar clusters", "[cluster][stage2][stage2-2a
         for (int c = 0; c < b.cells; ++c)
             for (int k = 0; k < 12; ++k) {
                 t[k / 4] += eint[c * b.ppc + k];
-                tr[k / 4] += (v[c * b.ppc + k] - bulk[c]).norm2();
+                tr[k / 4] += (v[c * b.ppc + k] - bulk[c]).normSquared();
             }
         for (auto& z : b.moments()) {
             double mass = 116 * preset::He.mass / m.m1;
-            tg += m.m1 * (z.mono_v2 - z.mono_v.norm2() / mass) / (3 * kBoltzmann * 115);
+            tg += m.m1 * (z.mono_v2 - z.mono_v.normSquared() / mass) / (3 * kBoltzmann * 115);
         }
     }
     tg /= ns * b.cells;
@@ -1090,7 +1090,7 @@ TEST_CASE("Stage2 helium equilibrates Ar clusters", "[cluster][stage2][stage2-2a
 }
 
 TEST_CASE("Stage2 He density sweep at fixed Ar density", "[cluster][stage2][stage2-2b]") {
-    Model m;
+    ClusterPhysicsModel m;
     m.max_size = 2;
     m.nucleation_kernel =
         GENERATE(NucleationKernel::Cutoff, NucleationKernel::Regularized, NucleationKernel::Tce);
@@ -1131,7 +1131,7 @@ void hold_temperature(Boxes& b, double t, double* acc) {
     b.ws.bath_state(n, acc, nullptr);
     auto v = read(acc, 5);
     Velocity cm{v[1] / v[0], v[2] / v[0], v[3] / v[0]};
-    double temp = b.ws.model.m1 * (v[4] / v[0] - cm.norm2()) / (3 * kBoltzmann);
+    double temp = b.ws.model.m1 * (v[4] / v[0] - cm.normSquared()) / (3 * kBoltzmann);
     b.ws.bath_scale(b.p, n, cm, sqrt(t / temp), nullptr);
 }
 
@@ -1144,13 +1144,13 @@ std::array<double, 5> population(Boxes& b) {
 } // namespace
 
 TEST_CASE("Stage2 Bykov equilibrium chain", "[cluster][stage2][stage2-kc]") {
-    Model m = bykov_model();
+    ClusterPhysicsModel m = bykov_model();
     m.max_size = 4;
     m.coalescence = false;
     constexpr double rho = 2.e26, t = 45;
     Boxes b(m, 1024, 256, rho, t, .02 / (rho * m.mean11(t)), 12193);
-    Arena aux(2048);
-    auto acc = aux.carve<double>(5);
+    DeviceMemoryPool aux(2048);
+    auto acc = aux.allocate<double>(5);
     std::array<double, 5> density{};
     constexpr int ns = 400;
     for (int i = -200; i < ns; ++i) {
@@ -1174,12 +1174,12 @@ TEST_CASE("Stage2 Bykov growth after a quench", "[cluster][stage2][stage2-quench
     constexpr double t = 15., rho = 5.e26;
     double fraction[2][5]{};
     for (int run = 0; run < 2; ++run) {
-        Model m = bykov_model();
+        ClusterPhysicsModel m = bykov_model();
         m.three_body_max_size = run ? 8 : 2;
         m.coalescence = false;
         Boxes b(m, 2048, 128, rho, t, .01 / (rho * m.mean11(t)), 14159);
-        Arena aux(2048);
-        auto acc = aux.carve<double>(5);
+        DeviceMemoryPool aux(2048);
+        auto acc = aux.allocate<double>(5);
         for (int i = 0; i < 250; ++i) {
             b.run(1);
             hold_temperature(b, t, acc);
@@ -1286,7 +1286,7 @@ TEST_CASE("Stage2 Bykov tables and kinetic constants", "[cluster][stage2][cluste
 
 TEST_CASE("Stage2 helium is the only possible spectator", "[cluster][stage2][cluster-smoke]") {
     for (double eff : {0., 1.}) {
-        Model m;
+        ClusterPhysicsModel m;
         m.max_size = 2;
         m.dimer_dissoc = m.heat_transfer = false;
         m.carrier_efficiency = eff;
@@ -1313,14 +1313,14 @@ TEST_CASE("Hot cell conserves atoms by species, momentum and generalized energy"
     for (int setup : {0, 1, 2, 3}) {
         CAPTURE(setup);
         if (setup == 3) sizes.erase(sizes.begin(), sizes.begin() + 128); // sparse dimer bath
-        auto m = setup ? bykov_model() : Model{};
+        auto m = setup ? bykov_model() : ClusterPhysicsModel{};
         m.three_body_max_size = setup ? 15 : 2;
         m.nucleation_kernel = setup == 1 ? NucleationKernel::Regularized
                                           : NucleationKernel::Cutoff;
         if (setup == 3) m.nucleation_kernel = NucleationKernel::Tce;
         m.Zc = 1;
         m.Ps0 = m.Pcoal = .6;
-        auto gas = setup ? helium(m) : SpeciesTable{};
+        auto gas = setup ? helium(m) : GasMixture{};
         Boxes b(m, 1, 8209, 8.e25, 75, 3.e-12, 7841, sizes, 55, 3, 0, gas, setup ? 1777 : 0);
         conservation(b, gas, 12);
         int slices = 0;
@@ -1352,7 +1352,7 @@ TEST_CASE("Hot-cell split and unsplit ensembles agree", "[cluster][hot-stat]") {
     // Sample the transient twice, and K_eq from a separate reversible
     // dimer bath after equilibration (no irreversible growth channels).
     auto run = [&](unsigned seed, bool split) {
-        Model m;
+        ClusterPhysicsModel m;
         m.nucleation_kernel = NucleationKernel::Regularized;
         m.Ps0 = m.Pcoal = .4;
         std::vector<int> sizes;
@@ -1368,7 +1368,7 @@ TEST_CASE("Hot-cell split and unsplit ensembles agree", "[cluster][hot-stat]") {
                 atoms += z.atoms;
                 mon += z.mon;
                 clu += z.clusters;
-                thermal += z.mono_v2 - z.mono_v.norm2() / z.mon;
+                thermal += z.mono_v2 - z.mono_v.normSquared() / z.mon;
                 e += z.internal;
                 dof += z.dof;
             }

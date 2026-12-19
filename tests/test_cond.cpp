@@ -8,10 +8,10 @@
 #include <numeric>
 #include <vector>
 
-#include "surf/cond_mesh.hpp"
+#include "geometry/ThermalConductionMesh.hpp"
 
 using Catch::Matchers::WithinAbs;
-using dsmc::surf::CondMesh;
+using dsmc::surf::ThermalConductionMesh;
 using dsmc::surf::assemble_cond;
 using dsmc::surf::cond_solve_step;
 using dsmc::surf::load_cond_gmsh;
@@ -41,7 +41,7 @@ std::string write_unit_tet(const char* path) {
 TEST_CASE("cond_mesh parses a v2.2 gmsh file", "[cond]") {
     const char* path = "/tmp/dsmc_cond_unit.msh";
     write_unit_tet(path);
-    CondMesh m = load_cond_gmsh(path);
+    ThermalConductionMesh m = load_cond_gmsh(path);
     REQUIRE(m.nnode() == 4);
     REQUIRE(m.nelem() == 1);
     REQUIRE(m.nface() == 4);
@@ -52,7 +52,7 @@ TEST_CASE("cond_mesh parses a v2.2 gmsh file", "[cond]") {
 TEST_CASE("cond_mesh assembly: lumped mass + stiffness", "[cond]") {
     const char* path = "/tmp/dsmc_cond_unit.msh";
     write_unit_tet(path);
-    CondMesh m = load_cond_gmsh(path);
+    ThermalConductionMesh m = load_cond_gmsh(path);
     const double kap = 10.0, rho = 2000.0, cp = 500.0;
     assemble_cond(m, kap, rho, cp, 0.0);
     // unit tet volume = 1/6
@@ -90,7 +90,7 @@ TEST_CASE("cond_mesh assembly: lumped mass + stiffness", "[cond]") {
 TEST_CASE("cond_mesh backward-Euler: energy conservation", "[cond]") {
     const char* path = "/tmp/dsmc_cond_unit.msh";
     write_unit_tet(path);
-    CondMesh m = load_cond_gmsh(path);
+    ThermalConductionMesh m = load_cond_gmsh(path);
     assemble_cond(m, 10.0, 2000.0, 500.0, 0.0);
     const int n = m.nnode();
     std::vector<double> T(n, 300.0), q(n, 0.0);
@@ -133,7 +133,7 @@ TEST_CASE("cond_mesh solves a v4 file too", "[cond]") {
              "5 1 2 3 4\n"
              "$EndElements\n";
     }
-    CondMesh m = load_cond_gmsh(path);
+    ThermalConductionMesh m = load_cond_gmsh(path);
     REQUIRE(m.nnode() == 4);
     REQUIRE(m.nelem() == 1);
     REQUIRE(m.nface() == 4);
@@ -158,7 +158,7 @@ TEST_CASE("cond_mesh 2-D: unit-square tris + boundary edges", "[cond]") {
              "6 2 0 2 3 4\n"    // tri 2
              "$EndElements\n";
     }
-    CondMesh m = load_cond_gmsh(path);
+    ThermalConductionMesh m = load_cond_gmsh(path);
     REQUIRE(m.dim == 2);
     REQUIRE(m.nnode() == 4);
     REQUIRE(m.nelem() == 2);

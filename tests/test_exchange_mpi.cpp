@@ -13,14 +13,14 @@
 #include <array>
 #include <vector>
 
-#include "core/types.hpp"
-#include "particle/particle.hpp"
-#include "cluster/device.cuh"
-#include "parallel/mpi_env.hpp"
-#include "parallel/route_table.hpp"
-#include "parallel/exchange.hpp"
+#include "numerics/PrecisionTypes.hpp"
+#include "particles/SimulationParticle.hpp"
+#include "condensation/ClusterDeviceState.cuh"
+#include "mpi/MpiRuntime.hpp"
+#include "mpi/DecompositionTopology.hpp"
+#include "mpi/ParticleExchange.hpp"
 #ifdef DSMC_WITH_NCCL
-#  include "parallel/nccl_comm.hpp"
+#  include "mpi/NcclCommunicator.hpp"
 #endif
 
 using namespace dsmc;
@@ -33,8 +33,8 @@ static int      g_rank = 0, g_size = 0;
 
 namespace {
 
-std::vector<Particle> make_tagged(Index n, float base) {
-    std::vector<Particle> h(n);
+std::vector<SimulationParticle> make_tagged(Index n, float base) {
+    std::vector<SimulationParticle> h(n);
     for (Index i = 0; i < n; ++i) {
         h[i].x      = {base + static_cast<float>(i), 0.f, 0.f};
         h[i].v      = {1.f, 2.f, 3.f};
@@ -46,23 +46,23 @@ std::vector<Particle> make_tagged(Index n, float base) {
     return h;
 }
 
-std::vector<Particle> download(const Particle* p, Index n) {
-    std::vector<Particle> h(n);
-    if (n) CK(cudaMemcpy(h.data(), p, n * sizeof(Particle),
+std::vector<SimulationParticle> download(const SimulationParticle* p, Index n) {
+    std::vector<SimulationParticle> h(n);
+    if (n) CK(cudaMemcpy(h.data(), p, n * sizeof(SimulationParticle),
                          cudaMemcpyDeviceToHost));
     return h;
 }
 
-Particle* upload(const std::vector<Particle>& h) {
-    Particle* d = nullptr;
-    CK(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(Particle)));
+SimulationParticle* upload(const std::vector<SimulationParticle>& h) {
+    SimulationParticle* d = nullptr;
+    CK(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(SimulationParticle)));
     if (!h.empty())
-        CK(cudaMemcpy(d, h.data(), h.size() * sizeof(Particle),
+        CK(cudaMemcpy(d, h.data(), h.size() * sizeof(SimulationParticle),
                       cudaMemcpyHostToDevice));
     return d;
 }
 
-void check_payload(const std::vector<Particle>& got, float peer_base,
+void check_payload(const std::vector<SimulationParticle>& got, float peer_base,
                    Index expect) {
     REQUIRE(static_cast<Index>(got.size()) == expect);
     for (Index i = 0; i < expect; ++i)
@@ -79,12 +79,12 @@ std::array<std::array<int,2>,3> ring_nb() {
 }
 
 /// Force every ring neighbour onto one backend.
-RouteTable forced_routes(Backend be) {
+RouteTable forced_routes(ExchangeBackend be) {
     const auto nb = ring_nb();
     RouteTable rt{};
     for (int s = 0; s < 2; ++s) {
         rt[0][s].rank    = nb[0][s];
-        rt[0][s].backend = (nb[0][s] == MPI_PROC_NULL) ? Backend::None : be;
+        rt[0][s].backend = (nb[0][s] == MPI_PROC_NULL) ? ExchangeBackend::None : be;
     }
     return rt;
 }
@@ -94,7 +94,7 @@ RouteTable forced_routes(Backend be) {
 TEST_CASE("HybridExchange keeps extended cluster records", "[mpi][cluster]") {
     // Use different payloads on each side, including sub-float bits of v.
     auto record = [](int rank, int side) {
-        cluster::Wire w{};
+        cluster::ClusterParticlePacket w{};
         const int tag = 2*rank + side;
         w.p.x[0] = .125f * tag;
         w.p.species = side;
@@ -109,20 +109,20 @@ TEST_CASE("HybridExchange keeps extended cluster records", "[mpi][cluster]") {
         }
         return w;
     };
-    Arena arena(4096);
-    auto send = arena.carve<cluster::Wire>(2);
-    auto recv = arena.carve<cluster::Wire>(2);
-    auto payload = [](cluster::Wire* w) { return reinterpret_cast<Particle*>(w); };
-    for (auto be : {Backend::MpiStaged, Backend::MpiCuda}) {
-        if (be == Backend::MpiCuda && !mpi_cuda_aware()) continue;
-        HybridExchange ex(g_cart, forced_routes(be), nullptr);
-        ex.attach_recv(payload(recv), payload(recv+1), 1, sizeof(cluster::Wire));
-        cluster::Wire data[2] = {record(g_rank, 0), record(g_rank, 1)};
+    DeviceMemoryPool arena(4096);
+    auto send = arena.allocate<cluster::ClusterParticlePacket>(2);
+    auto recv = arena.allocate<cluster::ClusterParticlePacket>(2);
+    auto payload = [](cluster::ClusterParticlePacket* w) { return reinterpret_cast<SimulationParticle*>(w); };
+    for (auto be : {ExchangeBackend::MpiStaged, ExchangeBackend::MpiCuda}) {
+        if (be == ExchangeBackend::MpiCuda && !mpi_cuda_aware()) continue;
+        ParticleExchange ex(g_cart, forced_routes(be), nullptr);
+        ex.attachRecv(payload(recv), payload(recv+1), 1, sizeof(cluster::ClusterParticlePacket));
+        cluster::ClusterParticlePacket data[2] = {record(g_rank, 0), record(g_rank, 1)};
         CK(cudaMemcpy(send, data, sizeof(data), cudaMemcpyHostToDevice));
-        auto r = ex.exchange_axis(0, payload(send), 1, payload(send+1), 1);
+        auto r = ex.exchangeAxis(0, payload(send), 1, payload(send+1), 1);
         ex.sync();
-        REQUIRE(r.n_lo == 1);
-        REQUIRE(r.n_hi == 1);
+        REQUIRE(r.lowCount == 1);
+        REQUIRE(r.highCount == 1);
         CK(cudaMemcpy(data, recv, sizeof(data), cudaMemcpyDeviceToHost));
         for (int side=0; side<2; ++side) {
             auto peer = record(ring_nb()[0][side], 1-side);
@@ -141,28 +141,28 @@ TEST_CASE("HybridExchange keeps extended cluster records", "[mpi][cluster]") {
 
 TEST_CASE("HybridExchange/MpiStaged swaps payloads along axis 0", "[mpi]") {
     cudaStream_t s; CK(cudaStreamCreate(&s));
-    HybridExchange ex(g_cart, forced_routes(Backend::MpiStaged), s);
-    Particle *rlo, *rhi;
-    CK(cudaMalloc(&rlo, 64 * sizeof(Particle)));
-    CK(cudaMalloc(&rhi, 64 * sizeof(Particle)));
-    ex.attach_recv(rlo, rhi, 64);
+    ParticleExchange ex(g_cart, forced_routes(ExchangeBackend::MpiStaged), s);
+    SimulationParticle *rlo, *rhi;
+    CK(cudaMalloc(&rlo, 64 * sizeof(SimulationParticle)));
+    CK(cudaMalloc(&rhi, 64 * sizeof(SimulationParticle)));
+    ex.attachRecv(rlo, rhi, 64);
 
     const Index nlo = 3 + g_rank, nhi = 5 + 2 * g_rank;
     const float base_lo = 1000.f * (g_rank + 1) + 100.f;
     const float base_hi = 1000.f * (g_rank + 1) + 200.f;
-    Particle* slo = upload(make_tagged(nlo, base_lo));
-    Particle* shi = upload(make_tagged(nhi, base_hi));
+    SimulationParticle* slo = upload(make_tagged(nlo, base_lo));
+    SimulationParticle* shi = upload(make_tagged(nhi, base_hi));
 
-    auto r = ex.exchange_axis(0, slo, nlo, shi, nhi);
+    auto r = ex.exchangeAxis(0, slo, nlo, shi, nhi);
     ex.sync();
 
     const int peer = (g_rank + 1) % g_size;
-    REQUIRE(r.n_lo == 5 + 2 * peer);
-    REQUIRE(r.n_hi == 3 + peer);
-    check_payload(download(r.lo, r.n_lo),
-                  1000.f * (peer + 1) + 200.f, r.n_lo);
-    check_payload(download(r.hi, r.n_hi),
-                  1000.f * (peer + 1) + 100.f, r.n_hi);
+    REQUIRE(r.lowCount == 5 + 2 * peer);
+    REQUIRE(r.highCount == 3 + peer);
+    check_payload(download(r.low, r.lowCount),
+                  1000.f * (peer + 1) + 200.f, r.lowCount);
+    check_payload(download(r.high, r.highCount),
+                  1000.f * (peer + 1) + 100.f, r.highCount);
 
     cudaFree(slo); cudaFree(shi); cudaFree(rlo); cudaFree(rhi);
     cudaStreamDestroy(s);
@@ -172,28 +172,28 @@ TEST_CASE("HybridExchange/MpiCuda swaps payloads device-direct", "[mpi]") {
     if (!mpi_cuda_aware())
         SKIP("MPI is not CUDA-aware (needs opal_cuda_support=1)");
     cudaStream_t s; CK(cudaStreamCreate(&s));
-    HybridExchange ex(g_cart, forced_routes(Backend::MpiCuda), s);
-    Particle *rlo, *rhi;
-    CK(cudaMalloc(&rlo, 64 * sizeof(Particle)));
-    CK(cudaMalloc(&rhi, 64 * sizeof(Particle)));
-    ex.attach_recv(rlo, rhi, 64);
+    ParticleExchange ex(g_cart, forced_routes(ExchangeBackend::MpiCuda), s);
+    SimulationParticle *rlo, *rhi;
+    CK(cudaMalloc(&rlo, 64 * sizeof(SimulationParticle)));
+    CK(cudaMalloc(&rhi, 64 * sizeof(SimulationParticle)));
+    ex.attachRecv(rlo, rhi, 64);
 
     const Index nlo = 4 + g_rank, nhi = 6 + g_rank;
     const float base_lo = 3000.f * (g_rank + 1) + 10.f;
     const float base_hi = 3000.f * (g_rank + 1) + 90.f;
-    Particle* slo = upload(make_tagged(nlo, base_lo));
-    Particle* shi = upload(make_tagged(nhi, base_hi));
+    SimulationParticle* slo = upload(make_tagged(nlo, base_lo));
+    SimulationParticle* shi = upload(make_tagged(nhi, base_hi));
 
-    auto r = ex.exchange_axis(0, slo, nlo, shi, nhi);
+    auto r = ex.exchangeAxis(0, slo, nlo, shi, nhi);
     ex.sync();
 
     const int peer = (g_rank + 1) % g_size;
-    REQUIRE(r.n_lo == 6 + peer);
-    REQUIRE(r.n_hi == 4 + peer);
-    check_payload(download(r.lo, r.n_lo),
-                  3000.f * (peer + 1) + 90.f, r.n_lo);
-    check_payload(download(r.hi, r.n_hi),
-                  3000.f * (peer + 1) + 10.f, r.n_hi);
+    REQUIRE(r.lowCount == 6 + peer);
+    REQUIRE(r.highCount == 4 + peer);
+    check_payload(download(r.low, r.lowCount),
+                  3000.f * (peer + 1) + 90.f, r.lowCount);
+    check_payload(download(r.high, r.highCount),
+                  3000.f * (peer + 1) + 10.f, r.highCount);
 
     cudaFree(slo); cudaFree(shi); cudaFree(rlo); cudaFree(rhi);
     cudaStreamDestroy(s);
@@ -225,7 +225,7 @@ TEST_CASE("HybridExchange/Nccl swaps payloads GPU-direct", "[mpi][nccl]") {
     RouteTable rt{};
     for (int s = 0; s < 2; ++s) {
         rt[0][s].rank    = nb[0][s];
-        rt[0][s].backend = Backend::Nccl;
+        rt[0][s].backend = ExchangeBackend::Nccl;
         // peer's local rank = (lr ± 1) on a single-node ring
         rt[0][s].nccl_peer = (s == 0) ? (lr + ls - 1) % ls
                                       : (lr + 1) % ls;
@@ -237,19 +237,19 @@ TEST_CASE("HybridExchange/Nccl swaps payloads GPU-direct", "[mpi][nccl]") {
     // NodeNccl-free route: emulate by posting the same grouped calls.
     // Simplest faithful test: call ncclSend/Recv directly as the exchanger
     // does.
-    Particle *rlo, *rhi;
-    CK(cudaMalloc(&rlo, 64 * sizeof(Particle)));
-    CK(cudaMalloc(&rhi, 64 * sizeof(Particle)));
+    SimulationParticle *rlo, *rhi;
+    CK(cudaMalloc(&rlo, 64 * sizeof(SimulationParticle)));
+    CK(cudaMalloc(&rhi, 64 * sizeof(SimulationParticle)));
 
     const Index nlo = 7 + g_rank, nhi = 4 + g_rank;
     const float base_lo = 2000.f * (g_rank + 1) + 10.f;
     const float base_hi = 2000.f * (g_rank + 1) + 90.f;
-    Particle* slo = upload(make_tagged(nlo, base_lo));
-    Particle* shi = upload(make_tagged(nhi, base_hi));
+    SimulationParticle* slo = upload(make_tagged(nlo, base_lo));
+    SimulationParticle* shi = upload(make_tagged(nhi, base_hi));
 
     const int peer = (g_rank + 1) % g_size;
     const Index r_n_lo = 4 + peer, r_n_hi = 7 + peer;
-    const auto PB = sizeof(Particle);
+    const auto PB = sizeof(SimulationParticle);
     const bool same = rt[0][0].nccl_peer == rt[0][1].nccl_peer;
     REQUIRE(ncclGroupStart() == ncclSuccess);
     // lo route

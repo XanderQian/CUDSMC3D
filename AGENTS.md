@@ -472,32 +472,29 @@ mismatched tags (test_exchange_mpi.cpp already does this).
 ## Layout
 
 ```
-src/core/      types.hpp (Vec/Real/VReal/DSMC_HD), concepts, arena
-src/mesh/      structured_grid.hpp (local block, phys_face/wrap_face)
-src/particle/  particle.hpp (AoS Particle POD), flags
-src/gas/       species.hpp (SpeciesTable + presets), collision.hpp
-               (VHS/VSS x Mono/LB policy product), ntc
-src/bc/        boundary.hpp (BCKind, BCParams, face_axis/side)
-src/surf/      analytic_body.hpp (quadric+stl bodies, SurfTable, surf::*)
-               stl_mesh.hpp (STL parse, SDF builder, host only)
-               cond_mesh.{hpp,cpp} (gmsh .msh parse, P1 FEM assembly,
-               backward-Euler CG solve, boundary-face voxel grid)
-src/device/    kernels.cu + device_ops.cuh (DeviceOps<Coll> facade)
-src/parallel/  mpi_env, nccl_comm, route_table, exchange (hybrid)
-src/io/        config (yaml), hdf5_writer, xdmf
-src/pp/        pp_types.hpp (PointParticle/CellState/Deposit POD),
-               point_particle.hpp (host Sys: load, EMA, drag, walk,
-               migrate, traj) — unresolved two-phase coupling
-src/fc/        forcing.hpp (Mode POD, wave-table build, OU phases,
-               constant-energetics amplitude) — velocity forcing
-src/solver.hpp src/main.cpp
-tests/         Catch2 host+GPU; MPI tests in a separate binary
-examples/      couette3d / advect3d / fourier3d / shock3d /
-               sphere3d / cylinder3d / cyl_kn001_ma5 / sphere_kn001_ma5 /
-               ellipse_kn001_ma5 / cylinder_couette / free_sphere /
-               sphere_stl_ma5 + apollo_kn001_ma5 (STL bodies)
-               + sphere.stl / apollo_cm.stl / gen_apollo_stl.py
-               + pp_drag (point-particle coupling smoke)
-               + tgv_thermostat (isothermal bath smoke)
-               + hit_forced (forced HIT + thermostat smoke)
+src/math/          Vector.hpp, SpecialFunctions.hpp, RandomNumberGenerator.hpp
+src/numerics/      PrecisionTypes.hpp, SolverConcepts.hpp
+src/memory/        DeviceMemoryPool.hpp
+src/mesh/          CartesianBlock.hpp, AdaptiveOctree.hpp
+src/particles/     SimulationParticle.hpp
+src/kinetics/      GasSpecies.hpp, BinaryCollisions.hpp
+src/boundaries/    DomainBoundaries.hpp
+src/geometry/      ImmersedBody.hpp, TriangulatedSurface.hpp,
+                   ThermalConductionMesh.{hpp,cpp}
+src/multiphase/    PointParticleState.hpp, PointParticleSystem.hpp
+src/turbulence/    SpectralForcing.hpp
+src/condensation/  ClusterThermodynamics.hpp, NucleationNormalization.hpp,
+                   ReversibleClusterKinetics.cuh, SizeDistributionStation.hpp,
+                   ClusterDeviceState.cuh, ClusterDiagnostics.hpp
+src/axisymmetry/   AxisymmetricGeometry.hpp, AxisymmetricDomain.{hpp,cpp},
+                   AxisymmetricDeviceState.cuh
+src/cuda/          GasDynamicsKernels.{cuh,cu}, ClusterKineticsKernels.cu,
+                   AxisymmetricKernels.cu
+src/mpi/           MpiRuntime.hpp, NcclCommunicator.hpp,
+                   DecompositionTopology.hpp, ParticleExchange.hpp,
+                   LoadBalancer.hpp
+src/io/            TextFormatting.hpp, SimulationConfig.{hpp,cpp},
+                   ParallelHdf5Writer.{hpp,cpp}
+src/DsmcSimulation.hpp, src/main.cpp
+tests/             Catch2 host+GPU; MPI tests in a separate binary
 ```

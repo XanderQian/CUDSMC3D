@@ -3,16 +3,16 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <array>
 
-#include "core/types.hpp"
-#include "mesh/structured_grid.hpp"
+#include "numerics/PrecisionTypes.hpp"
+#include "mesh/CartesianBlock.hpp"
 
 using namespace dsmc;
 using Catch::Matchers::WithinAbs;
 
 namespace {
 
-Grid unit_grid() {
-    Grid g{};
+CartesianBlock unit_grid() {
+    CartesianBlock g{};
     for (int d = 0; d < 3; ++d) {
         g.glo[d] = 0; g.ghi[d] = 1;
         g.lo[d]  = 0; g.hi[d]  = 1;

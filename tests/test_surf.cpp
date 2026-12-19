@@ -7,18 +7,18 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <cmath>
 
-#include "core/types.hpp"
-#include "surf/analytic_body.hpp"
-#include "surf/stl_mesh.hpp"
+#include "numerics/PrecisionTypes.hpp"
+#include "geometry/ImmersedBody.hpp"
+#include "geometry/TriangulatedSurface.hpp"
 
 using namespace dsmc;
 using Catch::Matchers::WithinAbs;
 
 namespace {
 
-AnalyticBody make_body(SurfShape sh, const float c[3],
+ImmersedBody make_body(SurfaceShape sh, const float c[3],
                        const float axes[3], const float quat[4] = nullptr) {
-    AnalyticBody b{};
+    ImmersedBody b{};
     b.shape = static_cast<std::uint8_t>(sh);
     for (int i = 0; i < 3; ++i) {
         b.center[i] = c[i];
@@ -38,7 +38,7 @@ AnalyticBody make_body(SurfShape sh, const float c[3],
 
 TEST_CASE("level_set: sphere sign conventions", "[surf]") {
     const float c[3] = {1.f, 2.f, 3.f}, a[3] = {2.f, 2.f, 2.f};
-    const auto b = make_body(SurfShape::Sphere, c, a);
+    const auto b = make_body(SurfaceShape::Sphere, c, a);
 
     REQUIRE_THAT(surf::level_set(b, c), WithinAbs(-1.f, 1e-7));   // centre
     const float on[3] = {3.f, 2.f, 3.f};                          // +x pole
@@ -51,7 +51,7 @@ TEST_CASE("level_set: sphere sign conventions", "[surf]") {
 
 TEST_CASE("level_set: circle ignores z (extruded)", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {1.f, 1.f, 0.f};
-    const auto b = make_body(SurfShape::Circle, c, a);
+    const auto b = make_body(SurfaceShape::Circle, c, a);
     const float p1[3] = {0.5f, 0.f, 0.f};
     const float p2[3] = {0.5f, 0.f, 99.f};    // same x,y — same phi
     REQUIRE_THAT(surf::level_set(b, p2),
@@ -60,7 +60,7 @@ TEST_CASE("level_set: circle ignores z (extruded)", "[surf]") {
 
 TEST_CASE("normal: sphere is radial", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {1.f, 1.f, 1.f};
-    const auto b = make_body(SurfShape::Sphere, c, a);
+    const auto b = make_body(SurfaceShape::Sphere, c, a);
     const float x[3] = {0.f, 0.f, 1.f};
     float n[3]; surf::normal(b, x, n);
     REQUIRE_THAT(n[0], WithinAbs(0.f, 1e-6));
@@ -70,7 +70,7 @@ TEST_CASE("normal: sphere is radial", "[surf]") {
 
 TEST_CASE("normal: ellipsoid gradient direction", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {1.f, 2.f, 3.f};
-    const auto b = make_body(SurfShape::Ellipsoid, c, a);
+    const auto b = make_body(SurfaceShape::Ellipsoid, c, a);
     // point on the +y pole -> normal +y
     const float pole[3] = {0.f, 2.f, 0.f};
     float n[3]; surf::normal(b, pole, n);
@@ -85,7 +85,7 @@ TEST_CASE("normal: ellipsoid gradient direction", "[surf]") {
 
 TEST_CASE("project_to_surface maps interior points outward", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {3.f, 3.f, 3.f};
-    const auto b = make_body(SurfShape::Sphere, c, a);
+    const auto b = make_body(SurfaceShape::Sphere, c, a);
     const float in[3] = {1.f, 0.f, 0.f};
     float out[3]; surf::project_to_surface(b, in, out);
     REQUIRE_THAT(out[0], WithinAbs(3.f, 1e-5));
@@ -96,7 +96,7 @@ TEST_CASE("project_to_surface maps interior points outward", "[surf]") {
 
 TEST_CASE("ray_entry: sphere hit / miss / tangent / outgoing", "[surf]") {
     const float c[3] = {1.f, 2.f, 3.f}, a[3] = {2.f, 2.f, 2.f};
-    const auto b = make_body(SurfShape::Sphere, c, a);
+    const auto b = make_body(SurfaceShape::Sphere, c, a);
     const float tol = 1e-9f;
 
     const float x0[3] = {-2.f, 2.f, 3.f}, d[3] = {4.f, 0.f, 0.f};
@@ -117,7 +117,7 @@ TEST_CASE("ray_entry: sphere hit / miss / tangent / outgoing", "[surf]") {
 
 TEST_CASE("ray_entry: ellipsoid and rotated axes", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {1.f, 4.f, 1.f};
-    const auto b = make_body(SurfShape::Ellipsoid, c, a);
+    const auto b = make_body(SurfaceShape::Ellipsoid, c, a);
     const float tol = 1e-9f;
 
     // approaching +x along the short axis: entry at x = -1
@@ -132,7 +132,7 @@ TEST_CASE("ray_entry: ellipsoid and rotated axes", "[surf]") {
     // rotate 90 deg about z -> the long axis now lies along x
     const float s45 = std::sqrt(0.5f);
     const float q[4] = {s45, 0.f, 0.f, s45};
-    const auto br = make_body(SurfShape::Ellipsoid, c, a, q);
+    const auto br = make_body(SurfaceShape::Ellipsoid, c, a, q);
     // x0 = (-4,0,0) sits ON the rotated surface; inward t=0 is rejected
     REQUIRE(surf::ray_entry(br, x0, d, tol) > 1.f);
     const float x1[3] = {-8.f, 0.f, 0.f}, d1[3] = {8.f, 0.f, 0.f};
@@ -142,7 +142,7 @@ TEST_CASE("ray_entry: ellipsoid and rotated axes", "[surf]") {
 
 TEST_CASE("ray_entry: ellipse is z-extruded", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {2.f, 1.f, 0.f};
-    const auto b = make_body(SurfShape::Ellipse, c, a);
+    const auto b = make_body(SurfaceShape::Ellipse, c, a);
     // approach from any z — z does not enter the quadric
     const float x0[3] = {0.f, -4.f, 7.f}, d[3] = {0.f, 4.f, 0.f};
     REQUIRE_THAT(surf::ray_entry(b, x0, d, 1e-9f),
@@ -151,7 +151,7 @@ TEST_CASE("ray_entry: ellipse is z-extruded", "[surf]") {
 
 TEST_CASE("surf::at translates the centre by vel*tau", "[surf]") {
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    auto b = make_body(SurfShape::Sphere, c, a);
+    auto b = make_body(SurfaceShape::Sphere, c, a);
     b.vel[0] = 100.f; b.vel[1] = -50.f;
     const auto bb = surf::at(b, 2e-3f);
     REQUIRE_THAT(bb.center[0], WithinAbs(0.7f, 1e-7));
@@ -163,7 +163,7 @@ TEST_CASE("surf::at translates the centre by vel*tau", "[surf]") {
 
 TEST_CASE("advance_quat: 90 deg about z maps body x to world y", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {2.f, 1.f, 1.f};
-    auto b = make_body(SurfShape::Ellipsoid, c, a);
+    auto b = make_body(SurfaceShape::Ellipsoid, c, a);
     b.omega[2] = 1.f;
     surf::advance_quat(b, 1.5707963267948966f);      // pi/2 rad about z
     // body x-axis now points along world +y: (0,2,0) is on the surface
@@ -175,7 +175,7 @@ TEST_CASE("advance_quat: 90 deg about z maps body x to world y", "[surf]") {
 
 TEST_CASE("wall_velocity: vcm + omega x lever", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {0.2f, 0.2f, 0.f};
-    auto b = make_body(SurfShape::Circle, c, a);
+    auto b = make_body(SurfaceShape::Circle, c, a);
     b.vel[0] = 10.f;
     b.omega[2] = 1000.f;                             // spin about z
     const float lever[3] = {0.2f, 0.f, 0.f};
@@ -190,7 +190,7 @@ TEST_CASE("moving entry: sphere sweeps a stationary particle", "[surf]") {
     // kernel path: entry of the RELATIVE segment drel = seg - vel*t_rem
     // against the body at its segment-start centre.
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    auto b = make_body(SurfShape::Sphere, c, a);
+    auto b = make_body(SurfaceShape::Sphere, c, a);
     b.vel[1] = -500.f;                               // descending at 500 m/s
     const float t_rem = 1e-3f;
     const float x0[3]  = {0.5f, 0.2f, 0.5f};         // particle at rest
@@ -215,7 +215,7 @@ TEST_CASE("moving entry: sphere sweeps a stationary particle", "[surf]") {
 
 TEST_CASE("kick_body: linear impulse, DOF masks, inertia", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {0.1f, 0.1f, 0.1f};
-    auto b = make_body(SurfShape::Sphere, c, a);
+    auto b = make_body(SurfaceShape::Sphere, c, a);
     b.mass = 2.f;
     b.inertia[0] = b.inertia[1] = b.inertia[2] = 4.f;
     b.free_t[0] = b.free_t[1] = b.free_t[2] = 1.f;
@@ -237,7 +237,7 @@ TEST_CASE("kick_body: linear impulse, DOF masks, inertia", "[surf]") {
     REQUIRE_THAT(b.omega[2], WithinAbs(2.f, 1e-6));  // unchanged (locked)
 
     // mass <= 0 -> prescribed body, kick is a no-op
-    auto fixed = make_body(SurfShape::Sphere, c, a);
+    auto fixed = make_body(SurfaceShape::Sphere, c, a);
     surf::kick_body(fixed, imp, ang);
     REQUIRE(fixed.vel[0] == 0.f);
     REQUIRE(fixed.omega[0] == 0.f);
@@ -245,7 +245,7 @@ TEST_CASE("kick_body: linear impulse, DOF masks, inertia", "[surf]") {
 
 TEST_CASE("kick_body: anisotropic inertia rotates into world frame", "[surf]") {
     const float c[3] = {0.f, 0.f, 0.f}, a[3] = {0.3f, 0.1f, 0.1f};
-    auto b = make_body(SurfShape::Ellipsoid, c, a);
+    auto b = make_body(SurfaceShape::Ellipsoid, c, a);
     b.mass = 1.f;
     b.inertia[0] = 1.f; b.inertia[1] = 10.f; b.inertia[2] = 10.f;
     b.free_r[0] = b.free_r[1] = b.free_r[2] = 1.f;
@@ -267,12 +267,12 @@ TEST_CASE("kick_body: anisotropic inertia rotates into world frame", "[surf]") {
 namespace {
 
 /// Free solid sphere/circle with unit DOF masks and contact params.
-AnalyticBody free_round(SurfShape sh, const float c[3], float r,
+ImmersedBody free_round(SurfaceShape sh, const float c[3], float r,
                         float m, float e, float mu) {
     const float ax[3] = {r, r, r};
     auto b = make_body(sh, c, ax);
     b.mass = m;
-    const float I = sh == SurfShape::Circle ? 0.5f * m * r * r
+    const float I = sh == SurfaceShape::Circle ? 0.5f * m * r * r
                                             : 0.4f * m * r * r;
     b.inertia[0] = b.inertia[1] = b.inertia[2] = I;
     for (int i = 0; i < 3; ++i) { b.free_t[i] = 1.f; b.free_r[i] = 1.f; }
@@ -284,8 +284,8 @@ AnalyticBody free_round(SurfShape sh, const float c[3], float r,
 
 TEST_CASE("contacts: head-on elastic sphere-sphere swaps velocities", "[surf]") {
     const float cA[3] = {0, 0, 0}, cB[3] = {0.99f, 0, 0};
-    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
-    auto B = free_round(SurfShape::Sphere, cB, 0.5f, 1.f, 1.f, 0.f);
+    auto A = free_round(SurfaceShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
+    auto B = free_round(SurfaceShape::Sphere, cB, 0.5f, 1.f, 1.f, 0.f);
     A.vel[0] = 2.f;
     float n[3], depth, xc[3];
     REQUIRE(surf::contact_pair(A, B, n, depth, xc));
@@ -300,8 +300,8 @@ TEST_CASE("contacts: head-on elastic sphere-sphere swaps velocities", "[surf]") 
 
 TEST_CASE("contacts: perfectly inelastic halves the approach speed", "[surf]") {
     const float cA[3] = {0, 0, 0}, cB[3] = {0.98f, 0, 0};
-    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 0.f, 0.f);
-    auto B = free_round(SurfShape::Sphere, cB, 0.5f, 1.f, 0.f, 0.f);
+    auto A = free_round(SurfaceShape::Sphere, cA, 0.5f, 1.f, 0.f, 0.f);
+    auto B = free_round(SurfaceShape::Sphere, cB, 0.5f, 1.f, 0.f, 0.f);
     A.vel[0] = 2.f;
     float n[3], depth, xc[3];
     REQUIRE(surf::contact_pair(A, B, n, depth, xc));
@@ -312,8 +312,8 @@ TEST_CASE("contacts: perfectly inelastic halves the approach speed", "[surf]") {
 
 TEST_CASE("contacts: separating pair only de-penetrates", "[surf]") {
     const float cA[3] = {0, 0, 0}, cB[3] = {0.99f, 0, 0};
-    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
-    auto B = free_round(SurfShape::Sphere, cB, 0.5f, 1.f, 1.f, 0.f);
+    auto A = free_round(SurfaceShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
+    auto B = free_round(SurfaceShape::Sphere, cB, 0.5f, 1.f, 1.f, 0.f);
     A.vel[0] = -1.f;                               // moving apart
     float n[3], depth, xc[3];
     REQUIRE(surf::contact_pair(A, B, n, depth, xc));
@@ -325,9 +325,9 @@ TEST_CASE("contacts: separating pair only de-penetrates", "[surf]") {
 
 TEST_CASE("contacts: static body is an immovable constraint", "[surf]") {
     const float cA[3] = {0, 0, 0}, cB[3] = {0.99f, 0, 0};
-    auto A = free_round(SurfShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
+    auto A = free_round(SurfaceShape::Sphere, cA, 0.5f, 1.f, 1.f, 0.f);
     const float ax[3] = {0.5f, 0.5f, 0.5f};
-    auto B = make_body(SurfShape::Sphere, cB, ax);
+    auto B = make_body(SurfaceShape::Sphere, cB, ax);
     B.rest = 1.f;                                  // prescribed wall
     A.vel[0] = 2.f;
     float n[3], depth, xc[3];
@@ -340,8 +340,8 @@ TEST_CASE("contacts: static body is an immovable constraint", "[surf]") {
 
 TEST_CASE("contacts: circle pair measured in the xy plane", "[surf]") {
     const float cA[3] = {0, 0, 0}, cB[3] = {0.9f, 0, 5.f};
-    auto A = free_round(SurfShape::Circle, cA, 0.5f, 1.f, 1.f, 0.f);
-    auto B = free_round(SurfShape::Circle, cB, 0.5f, 1.f, 1.f, 0.f);
+    auto A = free_round(SurfaceShape::Circle, cA, 0.5f, 1.f, 1.f, 0.f);
+    auto B = free_round(SurfaceShape::Circle, cB, 0.5f, 1.f, 1.f, 0.f);
     float n[3], depth, xc[3];
     REQUIRE(surf::contact_pair(A, B, n, depth, xc));  // z offset ignored
     CHECK_THAT(depth, WithinAbs(0.1f, 1e-6));
@@ -351,7 +351,7 @@ TEST_CASE("contacts: circle pair measured in the xy plane", "[surf]") {
 
 TEST_CASE("contacts: friction on a wall slide drives rolling", "[surf]") {
     const float c[3] = {0, 0.4f, 0};
-    auto b = free_round(SurfShape::Sphere, c, 0.5f, 1.f, 0.9f, 1.f);
+    auto b = free_round(SurfaceShape::Sphere, c, 0.5f, 1.f, 0.9f, 1.f);
     b.vel[0] = 1.f;                                // sliding +x
     b.vel[1] = -1.f;                               // into the y=0 wall
     float n[3], depth, xc[3];
@@ -368,7 +368,7 @@ TEST_CASE("contacts: friction on a wall slide drives rolling", "[surf]") {
 
 TEST_CASE("contacts: circle ignores z walls (extruded)", "[surf]") {
     const float c[3] = {0, 0, 0.1f};
-    auto b = free_round(SurfShape::Circle, c, 0.5f, 1.f, 1.f, 0.f);
+    auto b = free_round(SurfaceShape::Circle, c, 0.5f, 1.f, 1.f, 0.f);
     float n[3], depth, xc[3];
     CHECK_FALSE(surf::contact_wall(b, 4, 0.f, 1.f, n, depth, xc)); // z-lo
     CHECK(surf::contact_wall(b, 0, 0.f, 1.f, n, depth, xc));       // x-lo
@@ -380,8 +380,8 @@ TEST_CASE("contacts: periodic minimum-image pair collides across box seam",
     // both r = 0.10 -> minimum-image separation B - A = -0.10, depth = 0.10.
     const float cA[3] = {0.05f, 0.5f, 0.5f};
     const float cB[3] = {0.95f, 0.5f, 0.5f};
-    auto A = free_round(SurfShape::Sphere, cA, 0.10f, 1.f, 1.f, 0.5f);
-    auto B = free_round(SurfShape::Sphere, cB, 0.10f, 1.f, 1.f, 0.5f);
+    auto A = free_round(SurfaceShape::Sphere, cA, 0.10f, 1.f, 1.f, 0.5f);
+    auto B = free_round(SurfaceShape::Sphere, cB, 0.10f, 1.f, 1.f, 0.5f);
     A.vel[0] = -2.f; A.vel[1] =  1.f;
     B.vel[0] =  2.f; B.vel[1] = -1.f;
 
@@ -429,9 +429,9 @@ std::vector<float> cube_tris() {
 
 /// Wire an AnalyticBody to host-side StlMesh arrays (DSMC_HD functions run
 /// identically on host; the solver patches device pointers instead).
-AnalyticBody stl_body(const surf::StlMesh& m, const float c[3]) {
-    AnalyticBody b{};
-    b.shape = static_cast<std::uint8_t>(SurfShape::Stl);
+ImmersedBody stl_body(const surf::TriangulatedSurface& m, const float c[3]) {
+    ImmersedBody b{};
+    b.shape = static_cast<std::uint8_t>(SurfaceShape::Stl);
     for (int i = 0; i < 3; ++i) {
         b.center[i] = c[i];
         b.sdf_n[i]  = m.n[i];

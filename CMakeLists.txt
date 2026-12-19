@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
     set(CMAKE_CUDA_ARCHITECTURES "70;75")
 endif()
-project(MordenDsmc3D LANGUAGES C CXX CUDA)
+project(CUDSMC3D LANGUAGES C CXX CUDA)
 
 # ---------------------------------------------------------------- standards
 set(CMAKE_CXX_STANDARD 23)
@@ -48,14 +48,20 @@ else()
 endif()
 
 # ---------------------------------------------------------------- targets
-add_library(dsmc_kernels STATIC src/device/kernels.cu src/device/cluster.cu src/device/axisymmetric.cu)
+add_library(dsmc_kernels STATIC
+    src/cuda/GasDynamicsKernels.cu
+    src/cuda/ClusterKineticsKernels.cu
+    src/cuda/AxisymmetricKernels.cu)
 target_include_directories(dsmc_kernels PUBLIC src)
 target_link_libraries(dsmc_kernels PUBLIC CUDA::cudart)
 target_compile_options(dsmc_kernels PRIVATE
     $<$<CONFIG:Release>:-O3> -lineinfo --expt-relaxed-constexpr)
 
-add_library(dsmc_io STATIC src/axisymmetric/context.cpp src/io/config.cpp src/io/hdf5_writer.cpp
-    src/surf/cond_mesh.cpp)
+add_library(dsmc_io STATIC
+    src/axisymmetry/AxisymmetricDomain.cpp
+    src/io/SimulationConfig.cpp
+    src/io/ParallelHdf5Writer.cpp
+    src/geometry/ThermalConductionMesh.cpp)
 target_include_directories(dsmc_io PUBLIC src)
 target_link_libraries(dsmc_io PUBLIC
     dsmc_kernels yaml-cpp MPI::MPI_CXX ${HDF5_C_LIBRARIES})

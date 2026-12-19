@@ -4,8 +4,8 @@
 #include <algorithm>
 #include <vector>
 
-#include "core/types.hpp"
-#include "parallel/balance.hpp"
+#include "numerics/PrecisionTypes.hpp"
+#include "mpi/LoadBalancer.hpp"
 
 using namespace dsmc;
 

@@ -11,17 +11,17 @@
 #include <cstring>
 #include <string>
 
-#include "core/types.hpp"
-#include "gas/species.hpp"
-#include "gas/collision.hpp"
-#include "io/config.hpp"
-#include "parallel/mpi_env.hpp"
-#include "parallel/route_table.hpp"
-#include "parallel/exchange.hpp"
+#include "numerics/PrecisionTypes.hpp"
+#include "kinetics/GasSpecies.hpp"
+#include "kinetics/BinaryCollisions.hpp"
+#include "io/SimulationConfig.hpp"
+#include "mpi/MpiRuntime.hpp"
+#include "mpi/DecompositionTopology.hpp"
+#include "mpi/ParticleExchange.hpp"
 #ifdef DSMC_WITH_NCCL
-#  include "parallel/nccl_comm.hpp"
+#  include "mpi/NcclCommunicator.hpp"
 #endif
-#include "solver.hpp"
+#include "DsmcSimulation.hpp"
 
 using namespace dsmc;
 
@@ -34,12 +34,12 @@ int pick_device(int local_rank) {
     return local_rank % ndev;
 }
 
-template <class Coll, AxisExchanger Ex>
-int launch(const Config& cfg, MpiEnv& mpi, MPI_Comm cart,
+template <class Coll, AxisExchangeBackend Ex>
+int launch(const SimulationConfig& cfg, MpiRuntime& mpi, MPI_Comm cart,
            const std::array<int,3>& dims,
            const std::array<int,3>& coords,
            Ex& ex, cudaStream_t s) {
-    Solver<Coll, Ex> solver(cfg, mpi, cart, dims, coords, ex, s);
+    DsmcSimulation<Coll, Ex> solver(cfg, mpi, cart, dims, coords, ex, s);
     solver.run();
     return 0;
 }
@@ -48,7 +48,7 @@ int launch(const Config& cfg, MpiEnv& mpi, MPI_Comm cart,
 
 int main(int argc, char** argv) {
     try {
-        MpiEnv mpi(argc, argv);
+        MpiRuntime mpi(argc, argv);
         if (argc < 2) {
             if (mpi.is_root())
                 std::fprintf(stderr,
@@ -57,14 +57,14 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        auto cres = Config::load(argv[1]);
+        auto cres = SimulationConfig::load(argv[1]);
         if (!cres) {
             if (mpi.is_root())
                 std::fprintf(stderr, "config error: %s\n",
                              cres.error().c_str());
             return 2;
         }
-        const Config cfg = *cres;
+        const SimulationConfig cfg = *cres;
 
         // CLI override for the exchange backend
         std::string exch_name = cfg.exchange;
@@ -81,8 +81,8 @@ int main(int argc, char** argv) {
         // Cartesian topology; an axis is periodic iff both its faces are.
         std::array<int,3> per{0,0,0};
         for (int d = 0; d < 3; ++d)
-            per[d] = (cfg.bc_kind[2*d] == BCKind::Periodic &&
-                      cfg.bc_kind[2*d+1] == BCKind::Periodic) ? 1 : 0;
+            per[d] = (cfg.bc_kind[2*d] == BoundaryKind::Periodic &&
+                      cfg.bc_kind[2*d+1] == BoundaryKind::Periodic) ? 1 : 0;
         std::array<int,3> dims{}, coords{};
         if (cfg.axisymmetric && mpi.size() > cfg.cells[0])
             throw std::runtime_error("axisymmetric requires at least one axial cell per rank");
@@ -97,10 +97,10 @@ int main(int argc, char** argv) {
 
 #ifdef DSMC_WITH_NCCL
         const bool want_nccl = exch_name != "mpi";
-        NodeNccl* nccl_ptr = nullptr;
-        std::unique_ptr<NodeNccl> nccl;
+        NcclCommunicator* nccl_ptr = nullptr;
+        std::unique_ptr<NcclCommunicator> nccl;
         if (want_nccl && mpi.local_size() > 1) {
-            nccl = std::make_unique<NodeNccl>(mpi);
+            nccl = std::make_unique<NcclCommunicator>(mpi);
             nccl_ptr = nccl.get();
         }
         if (exch_name == "nccl" && mpi.local_size() <= 1 && mpi.is_root())
@@ -117,9 +117,9 @@ int main(int argc, char** argv) {
         const RouteTable rt = build_routes(mpi, nb, allow_nccl,
                                            mpi_cuda_aware());
 #ifdef DSMC_WITH_NCCL
-        HybridExchange ex(cart, rt, stream, nccl_ptr);
+        ParticleExchange ex(cart, rt, stream, nccl_ptr);
 #else
-        HybridExchange ex(cart, rt, stream);
+        ParticleExchange ex(cart, rt, stream);
 #endif
         const int rc = (cfg.collision_model == "vhs")
             ? launch<collision::VhsLb>(cfg, mpi, cart, dims, coords, ex, stream)

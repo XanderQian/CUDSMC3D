@@ -8,28 +8,28 @@
 #include <numeric>
 #include <vector>
 
-#include "core/types.hpp"
-#include "gas/species.hpp"
-#include "gas/collision.hpp"
-#include "mesh/structured_grid.hpp"
-#include "particle/particle.hpp"
-#include "bc/boundary.hpp"
-#include "surf/stl_mesh.hpp"
-#include "device/device_ops.cuh"
+#include "numerics/PrecisionTypes.hpp"
+#include "kinetics/GasSpecies.hpp"
+#include "kinetics/BinaryCollisions.hpp"
+#include "mesh/CartesianBlock.hpp"
+#include "particles/SimulationParticle.hpp"
+#include "boundaries/DomainBoundaries.hpp"
+#include "geometry/TriangulatedSurface.hpp"
+#include "cuda/GasDynamicsKernels.cuh"
 
 using namespace dsmc;
 using Catch::Matchers::WithinAbs;
 using Catch::Matchers::WithinRel;
 
-using Ops = DeviceOps<collision::VssLb>;
+using Ops = GasDynamicsGpuSolver<collision::VssLb>;
 
 namespace {
 
 #define CK(x) REQUIRE((x) == cudaSuccess)
 
 /// 4x4x4 unit-cube grid, single rank covering the whole domain.
-Grid unit_grid() {
-    Grid g{};
+CartesianBlock unit_grid() {
+    CartesianBlock g{};
     for (int d = 0; d < 3; ++d) {
         g.glo[d] = 0; g.ghi[d] = 1;
         g.lo[d]  = 0; g.hi[d]  = 1;
@@ -41,8 +41,8 @@ Grid unit_grid() {
     return g;
 }
 
-SpeciesTable n2_table() {
-    SpeciesTable g{};
+GasMixture n2_table() {
+    GasMixture g{};
     g.sp[0] = preset::N2;
     g.cdf[0] = 1.0; g.n = 1;
     g.mass_avg = preset::N2.mass;
@@ -52,28 +52,28 @@ SpeciesTable n2_table() {
 }
 
 struct DevParticles {
-    Particle* p = nullptr; Index cap = 0;
+    SimulationParticle* p = nullptr; Index cap = 0;
     explicit DevParticles(Index c) : cap(c) {
-        CK(cudaMalloc(&p, cap * sizeof(Particle)));
+        CK(cudaMalloc(&p, cap * sizeof(SimulationParticle)));
     }
     ~DevParticles() { cudaFree(p); }
     DevParticles(const DevParticles&) = delete;
     DevParticles& operator=(const DevParticles&) = delete;
-    std::vector<Particle> get(Index n) const {
-        std::vector<Particle> h(n);
-        CK(cudaMemcpy(h.data(), p, n * sizeof(Particle),
+    std::vector<SimulationParticle> get(Index n) const {
+        std::vector<SimulationParticle> h(n);
+        CK(cudaMemcpy(h.data(), p, n * sizeof(SimulationParticle),
                       cudaMemcpyDeviceToHost));
         return h;
     }
-    void put(const std::vector<Particle>& h) {
-        CK(cudaMemcpy(p, h.data(), h.size() * sizeof(Particle),
+    void put(const std::vector<SimulationParticle>& h) {
+        CK(cudaMemcpy(p, h.data(), h.size() * sizeof(SimulationParticle),
                       cudaMemcpyHostToDevice));
     }
 };
 
 /// Fully-allocated DeviceScratch (incl. queried cub temp) for tests.
 struct DevScratch {
-    DeviceScratch sc{};
+    SimulationDeviceBuffers sc{};
     std::vector<void*> mem;
     ~DevScratch() { for (void* p : mem) cudaFree(p); }
     DevScratch(const DevScratch&) = delete;
@@ -94,16 +94,16 @@ struct DevScratch {
         sc.cell_cnt  = alloc<Index>(n_cells);
         sc.send_idx  = alloc<Index>(6 * cap);
         sc.send_cnt  = alloc<Index>(8);
-        sc.sbuf_lo   = alloc<Particle>(cap);
-        sc.sbuf_hi   = alloc<Particle>(cap);
-        sc.accum     = alloc<CellAccum>(n_cells);
+        sc.sbuf_lo   = alloc<SimulationParticle>(cap);
+        sc.sbuf_hi   = alloc<SimulationParticle>(cap);
+        sc.accum     = alloc<CellSamplingAccumulator>(n_cells);
         sc.d_diag    = alloc<double>(8);
         sc.flow_frac = alloc<float>(n_cells);
-        sc.pp_cell     = alloc<pp::CellState>(n_cells);
-        sc.pp_ema      = alloc<pp::CellState>(n_cells);
-        sc.pp_gather   = alloc<pp::CellState>(256);
+        sc.pp_cell     = alloc<pp::GasCellMoments>(n_cells);
+        sc.pp_ema      = alloc<pp::GasCellMoments>(n_cells);
+        sc.pp_gather   = alloc<pp::GasCellMoments>(256);
         sc.pp_idx      = alloc<Index>(256);
-        sc.pp_dep      = alloc<pp::Deposit>(256);
+        sc.pp_dep      = alloc<pp::InterphaseDeposit>(256);
         sc.pp_pts      = alloc<pp::PointParticle>(256);
         sc.pp_cell_buf = alloc<double>(5 * n_cells);
         sc.pp_diag     = alloc<double>(4);
@@ -116,14 +116,14 @@ struct DevScratch {
             CK(cudaMemcpy(sc.flow_frac, ones.data(),
                           n_cells * sizeof(float), cudaMemcpyHostToDevice));
         }
-        CK(cudaMemset(sc.accum, 0, n_cells * sizeof(CellAccum)));
+        CK(cudaMemset(sc.accum, 0, n_cells * sizeof(CellSamplingAccumulator)));
         sc.cub_temp_bytes = Ops::cub_temp_bytes(cap, n_cells, sc, 0);
         sc.cub_temp = alloc<std::byte>(sc.cub_temp_bytes + 256);
     }
 };
 
-BCParams bc_300() {
-    BCParams b{};
+BoundaryParameters bc_300() {
+    BoundaryParameters b{};
     for (int f = 0; f < 6; ++f) { b.T[f] = 300.0; b.alpha[f] = 1.0; }
     return b;
 }
@@ -134,7 +134,7 @@ TEST_CASE("init: positions inside box, Maxwellian stats", "[gpu]") {
     const auto g = unit_grid();
     const Index n = g.n_cells * 20;
     DevParticles P(n);
-    Vec<VReal,3> drift{10.f, 0.f, 0.f};
+    math::Vector<VReal,3> drift{10.f, 0.f, 0.f};
     const auto gas = n2_table();
     Ops::init(P.p, n, 20, g, gas, 300.0, drift, 0.0, SurfTable{}, 42, 0);
     CK(cudaDeviceSynchronize());
@@ -161,12 +161,12 @@ TEST_CASE("init: positions inside box, Maxwellian stats", "[gpu]") {
 TEST_CASE("move: specular wall reflects position and velocity", "[gpu]") {
     auto g = unit_grid();
     g.phys_face[2] = 1;                                  // y- physical wall
-    std::array<BCKind,6> kinds{};
-    kinds[2] = BCKind::WallSpecular;
+    std::array<BoundaryKind,6> kinds{};
+    kinds[2] = BoundaryKind::WallSpecular;
     auto bc = bc_300();
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.01f, 0.f};
     h[0].v = {0.f, -300.f, 0.f};
     h[0].flag = 0;
@@ -184,12 +184,12 @@ TEST_CASE("move: specular wall reflects position and velocity", "[gpu]") {
 TEST_CASE("move: outlet kills; interior stays", "[gpu]") {
     auto g = unit_grid();
     g.phys_face[1] = 1;
-    std::array<BCKind,6> kinds{};
-    kinds[1] = BCKind::Outlet;
+    std::array<BoundaryKind,6> kinds{};
+    kinds[1] = BoundaryKind::Outlet;
     auto bc = bc_300();
 
     DevParticles P(4);
-    std::vector<Particle> h(2);
+    std::vector<SimulationParticle> h(2);
     h[0].x = {0.99f, 0.5f, 0.f}; h[0].v = { 400.f, 0.f, 0.f}; h[0].flag = 0;
     h[1].x = {0.50f, 0.5f, 0.f}; h[1].v = { 100.f, 0.f, 0.f}; h[1].flag = 0;
     P.put(h);
@@ -197,7 +197,7 @@ TEST_CASE("move: outlet kills; interior stays", "[gpu]") {
     Ops::move(P.p, 2, 1e-3, g, bc, kinds, n2_table(), SurfTable{}, 1.0, nullptr, 7, 0, 0);
     CK(cudaDeviceSynchronize());
     h = P.get(2);
-    REQUIRE(h[0].flag == flag_dead());                    // escaped through x+
+    REQUIRE(h[0].flag == deadFlag());                    // escaped through x+
     REQUIRE(h[1].flag == 0);
     REQUIRE_THAT(h[1].x[0], WithinAbs(0.6, 1e-6));
 }
@@ -210,7 +210,7 @@ TEST_CASE("mark+pack: index lists, flags, periodic wrap", "[gpu]") {
     DevParticles P(8);
     DevScratch S(8, g.n_cells);
 
-    std::vector<Particle> h(4);
+    std::vector<SimulationParticle> h(4);
     h[0].x = {-0.10f, 0.5f, 0.f}; h[0].flag = 0;          // out lo-x
     h[1].x = { 1.05f, 0.5f, 0.f}; h[1].flag = 0;          // out hi-x
     h[2].x = { 0.50f, 0.5f, 0.f}; h[2].flag = 0;          // inside
@@ -227,8 +227,8 @@ TEST_CASE("mark+pack: index lists, flags, periodic wrap", "[gpu]") {
     // pack lo with wrap -> x becomes 1-0.1 = 0.9 (mod domain length)
     Ops::pack_migrants(P.p, S.sc.send_idx, S.sc.sbuf_lo, cnt[0], g, 0, 0, 0);
     CK(cudaDeviceSynchronize());
-    std::vector<Particle> sb(2);
-    CK(cudaMemcpy(sb.data(), S.sc.sbuf_lo, 2 * sizeof(Particle),
+    std::vector<SimulationParticle> sb(2);
+    CK(cudaMemcpy(sb.data(), S.sc.sbuf_lo, 2 * sizeof(SimulationParticle),
                   cudaMemcpyDeviceToHost));
     std::vector<float> xs{sb[0].x[0], sb[1].x[0]};
     std::sort(xs.begin(), xs.end());
@@ -237,7 +237,7 @@ TEST_CASE("mark+pack: index lists, flags, periodic wrap", "[gpu]") {
     REQUIRE(sb[0].flag == 0);
 
     h = P.get(4);
-    REQUIRE((h[0].flag & flag_sent(0,0)) != 0);
+    REQUIRE((h[0].flag & sentFlag(0,0)) != 0);
     REQUIRE(h[2].flag == 0);
 }
 
@@ -245,15 +245,15 @@ TEST_CASE("append + compact via cub::DeviceSelect", "[gpu]") {
     DevParticles P(8), ALT(8);
     DevScratch S(8, 64);
 
-    std::vector<Particle> h(3);
+    std::vector<SimulationParticle> h(3);
     for (int i = 0; i < 3; ++i) { h[i].x = {0.1f*i,0.f,0.f}; h[i].flag = 0; }
-    h[1].flag = flag_dead();
+    h[1].flag = deadFlag();
     P.put(h);
 
-    std::vector<Particle> add(1);
+    std::vector<SimulationParticle> add(1);
     add[0].x = {9.f,9.f,9.f}; add[0].flag = 0;
-    Particle* add_d; CK(cudaMalloc(&add_d, sizeof(Particle)));
-    CK(cudaMemcpy(add_d, add.data(), sizeof(Particle),
+    SimulationParticle* add_d; CK(cudaMalloc(&add_d, sizeof(SimulationParticle)));
+    CK(cudaMemcpy(add_d, add.data(), sizeof(SimulationParticle),
                   cudaMemcpyHostToDevice));
     Ops::append_raw(P.p, 3, add_d, 1, nullptr, 0, 0);
     CK(cudaDeviceSynchronize());
@@ -269,7 +269,7 @@ TEST_CASE("append + compact via cub::DeviceSelect", "[gpu]") {
 TEST_CASE("emit: inlet particles enter through the face", "[gpu]") {
     auto g = unit_grid();
     g.phys_face[0] = 1;
-    BCParams bc{};
+    BoundaryParameters bc{};
     bc.T[0] = 300.0; bc.vel[0] = {50.f, 0.f, 0.f}; bc.n_in[0] = 1e20;
 
     DevParticles P(64);
@@ -320,8 +320,8 @@ TEST_CASE("sort_by_cell: CSR ranges are consistent", "[gpu]") {
 }
 
 TEMPLATE_TEST_CASE("collide conserves momentum and energy", "[gpu]",
-                   collision::VhsMono, collision::VhsLb, collision::VssLb) {
-    using OpsT = DeviceOps<TestType>;
+                   collision::VhsMonatomic, collision::VhsLb, collision::VssLb) {
+    using OpsT = GasDynamicsGpuSolver<TestType>;
     const auto g = unit_grid();
     const Index n = g.n_cells * 16;
     const auto gas = n2_table();
@@ -330,14 +330,14 @@ TEMPLATE_TEST_CASE("collide conserves momentum and energy", "[gpu]",
     OpsT::init(P.p, n, 16, g, gas, 300.0, {50.f,0.f,0.f},
                0.0, SurfTable{}, 5, 0);
 
-    auto totals = [&](const Particle* src, double& mom, double& e) {
-        std::vector<Particle> h(n);
-        CK(cudaMemcpy(h.data(), src, n * sizeof(Particle),
+    auto totals = [&](const SimulationParticle* src, double& mom, double& e) {
+        std::vector<SimulationParticle> h(n);
+        CK(cudaMemcpy(h.data(), src, n * sizeof(SimulationParticle),
                       cudaMemcpyDeviceToHost));
         double m0 = 0, m1 = 0, e0 = 0;
         for (const auto& q : h) {
             m0 += q.v[0]; m1 += q.v[1];
-            e0 += 0.5 * gas.mass_avg * q.v.norm2() + q.e_rot + q.e_vib;
+            e0 += 0.5 * gas.mass_avg * q.v.normSquared() + q.e_rot + q.e_vib;
         }
         mom = m0 + m1; e = e0;
     };
@@ -352,9 +352,9 @@ TEMPLATE_TEST_CASE("collide conserves momentum and energy", "[gpu]",
     REQUIRE_THAT(p1, WithinRel(p0, 2e-4));
     REQUIRE_THAT(e1, WithinRel(e0, 2e-4));
 
-    std::vector<CellAccum> acc(g.n_cells);
+    std::vector<CellSamplingAccumulator> acc(g.n_cells);
     CK(cudaMemcpy(acc.data(), S.sc.accum,
-                  acc.size() * sizeof(CellAccum), cudaMemcpyDeviceToHost));
+                  acc.size() * sizeof(CellSamplingAccumulator), cudaMemcpyDeviceToHost));
     Index ncoll = 0;
     for (const auto& a : acc) ncoll += a.ncoll;
     REQUIRE(ncoll > 0);
@@ -372,7 +372,7 @@ TEST_CASE("sample + macro produce sane fields", "[gpu]") {
     CK(cudaDeviceSynchronize());
 
     Real* fields;
-    CK(cudaMalloc(&fields, kFieldCount * g.n_cells * sizeof(Real)));
+    CK(cudaMalloc(&fields, macroscopicFieldCount * g.n_cells * sizeof(Real)));
 
     for (int k = 0; k < 10; ++k)
         Ops::sample(ALT.p, S.sc, g.n_cells, 0);
@@ -380,23 +380,23 @@ TEST_CASE("sample + macro produce sane fields", "[gpu]") {
                gas, 10, S.sc.flow_frac, 0);
     CK(cudaDeviceSynchronize());
 
-    std::vector<Real> F(kFieldCount * g.n_cells);
+    std::vector<Real> F(macroscopicFieldCount * g.n_cells);
     CK(cudaMemcpy(F.data(), fields, F.size() * sizeof(Real),
                   cudaMemcpyDeviceToHost));
     const Real dens_expect = 40.0 * 1e10 / g.cell_vol;
     Real ux_mean = 0;
     for (Index c = 0; c < g.n_cells; ++c) {
-        REQUIRE_THAT(F[kFieldCount*c + 0], WithinRel(dens_expect, 0.30));
-        REQUIRE(F[kFieldCount*c + 1] > 200.0);            // T_tr ~ 300K
-        REQUIRE(F[kFieldCount*c + 1] < 450.0);
-        ux_mean += F[kFieldCount*c + 2];
-        REQUIRE(F[kFieldCount*c + 5] > 0.0);              // T_rot sampled
-        REQUIRE(F[kFieldCount*c + 6] > 0.0);              // T_vib sampled
+        REQUIRE_THAT(F[macroscopicFieldCount*c + 0], WithinRel(dens_expect, 0.30));
+        REQUIRE(F[macroscopicFieldCount*c + 1] > 200.0);            // T_tr ~ 300K
+        REQUIRE(F[macroscopicFieldCount*c + 1] < 450.0);
+        ux_mean += F[macroscopicFieldCount*c + 2];
+        REQUIRE(F[macroscopicFieldCount*c + 5] > 0.0);              // T_rot sampled
+        REQUIRE(F[macroscopicFieldCount*c + 6] > 0.0);              // T_vib sampled
     }
     REQUIRE_THAT(ux_mean / g.n_cells, WithinAbs(0.0, 25.0));
-    std::vector<CellAccum> acc(g.n_cells);
+    std::vector<CellSamplingAccumulator> acc(g.n_cells);
     CK(cudaMemcpy(acc.data(), S.sc.accum,
-                  acc.size() * sizeof(CellAccum), cudaMemcpyDeviceToHost));
+                  acc.size() * sizeof(CellSamplingAccumulator), cudaMemcpyDeviceToHost));
     for (const auto& a : acc) REQUIRE(a.n == 0.0);
 
     cudaFree(fields);
@@ -406,10 +406,10 @@ TEST_CASE("sample + macro produce sane fields", "[gpu]") {
 
 namespace {
 
-SurfTable one_body(SurfShape sh, const float c[3], const float axes[3],
+SurfTable one_body(SurfaceShape sh, const float c[3], const float axes[3],
                    const float quat[4] = nullptr, float alpha = 0.f) {
     SurfTable t{};
-    AnalyticBody b{};
+    ImmersedBody b{};
     b.shape = static_cast<std::uint8_t>(sh);
     for (int i = 0; i < 3; ++i) {
         b.center[i] = c[i];
@@ -426,7 +426,7 @@ SurfTable one_body(SurfShape sh, const float c[3], const float axes[3],
     return t;
 }
 
-std::array<BCKind,6> no_phys{};   // all faces internal: only bodies interact
+std::array<BoundaryKind,6> no_phys{};   // all faces internal: only bodies interact
 
 } // namespace
 
@@ -434,10 +434,10 @@ TEST_CASE("move: specular sphere reflects at the contact point", "[gpu]") {
     const auto g = unit_grid();
     // sphere r=0.2 at the cube centre; particle approaches the south pole
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    const auto surf = one_body(SurfShape::Sphere, c, a);
+    const auto surf = one_body(SurfaceShape::Sphere, c, a);
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.1f, 0.5f};                 // 0.2 below the south pole
     h[0].v = {0.f, 100.f, 0.f};
     h[0].flag = 0;
@@ -458,10 +458,10 @@ TEST_CASE("move: ellipsoid specular, hit point follows the long axis",
     const auto g = unit_grid();
     // axes (0.1, 0.2, 0.1): approaching +y hits at y = 0.5 - 0.2 = 0.3
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.1f, 0.2f, 0.1f};
-    const auto surf = one_body(SurfShape::Ellipsoid, c, a);
+    const auto surf = one_body(SurfaceShape::Ellipsoid, c, a);
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.1f, 0.5f};
     h[0].v = {0.f, 100.f, 0.f};
     P.put(h);
@@ -475,7 +475,7 @@ TEST_CASE("move: ellipsoid specular, hit point follows the long axis",
     // rotate 90 deg about z: the short axis now faces the incoming particle
     const float s45 = std::sqrt(0.5f);
     const float q[4] = {s45, 0.f, 0.f, s45};
-    const auto surfr = one_body(SurfShape::Ellipsoid, c, a, q);
+    const auto surfr = one_body(SurfaceShape::Ellipsoid, c, a, q);
     h[0].x = {0.5f, 0.1f, 0.5f}; h[0].v = {0.f, 100.f, 0.f};
     P.put(h);
     Ops::move(P.p, 1, 4e-3, g, bc_300(), no_phys, n2_table(),
@@ -490,10 +490,10 @@ TEST_CASE("move: ellipsoid specular, hit point follows the long axis",
 TEST_CASE("move: circle (extruded) reflects regardless of z", "[gpu]") {
     const auto g = unit_grid();
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.f};
-    const auto surf = one_body(SurfShape::Circle, c, a);
+    const auto surf = one_body(SurfaceShape::Circle, c, a);
 
     DevParticles P(4);
-    std::vector<Particle> h(2);
+    std::vector<SimulationParticle> h(2);
     h[0].x = {0.5f, 0.1f, 0.9f};                 // high z, still hits cylinder
     h[0].v = {0.f, 100.f, 0.f};
     h[1].x = {0.9f, 0.1f, 0.5f};                 // off-axis, misses the circle
@@ -512,10 +512,10 @@ TEST_CASE("move: circle (extruded) reflects regardless of z", "[gpu]") {
 TEST_CASE("move: particle starting inside a body is pushed out", "[gpu]") {
     const auto g = unit_grid();
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    const auto surf = one_body(SurfShape::Sphere, c, a);
+    const auto surf = one_body(SurfaceShape::Sphere, c, a);
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.55f, 0.5f};                // inside the sphere
     h[0].v = {0.f, 100.f, 0.f};                  // moving outward
     P.put(h);
@@ -532,15 +532,15 @@ TEST_CASE("move: particle starting inside a body is pushed out", "[gpu]") {
 TEST_CASE("move: multi-bounce sphere -> wall -> sphere bound", "[gpu]") {
     auto g = unit_grid();
     g.phys_face[3] = 1;                                   // y+ specular wall
-    std::array<BCKind,6> kinds{};
-    kinds[3] = BCKind::WallSpecular;
+    std::array<BoundaryKind,6> kinds{};
+    kinds[3] = BoundaryKind::WallSpecular;
     auto bc = bc_300();
 
     const float cc[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    const auto surf = one_body(SurfShape::Sphere, cc, a);
+    const auto surf = one_body(SurfaceShape::Sphere, cc, a);
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.75f, 0.5f};                // just above the north pole
     h[0].v = {0.f, -100.f, 0.f};                 // dive onto the sphere
     P.put(h);
@@ -557,11 +557,11 @@ TEST_CASE("move: multi-bounce sphere -> wall -> sphere bound", "[gpu]") {
 TEST_CASE("move: moving sphere sweeps a stationary particle", "[gpu]") {
     const auto g = unit_grid();
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    auto surf = one_body(SurfShape::Sphere, c, a);
+    auto surf = one_body(SurfaceShape::Sphere, c, a);
     surf.body[0].vel[1] = -500.f;                    // descending at 500 m/s
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.2f, 0.5f};                     // outside, at rest
     h[0].v = {0.f, 0.f, 0.f};
     h[0].flag = 0;
@@ -583,11 +583,11 @@ TEST_CASE("move: engulfed particle is pushed out, no kick when wall recedes",
           "[gpu]") {
     const auto g = unit_grid();
     const float c[3] = {0.32f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    auto surf = one_body(SurfShape::Sphere, c, a);
+    auto surf = one_body(SurfaceShape::Sphere, c, a);
     surf.body[0].vel[0] = -400.f;                    // receding in -x
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.5f, 0.5f};                     // inside (0.18 < r)
     h[0].v = {0.f, 0.f, 0.f};
     h[0].flag = 0;
@@ -607,11 +607,11 @@ TEST_CASE("move: on-surface contact with an advancing wall kicks to 2*vcm",
           "[gpu]") {
     const auto g = unit_grid();
     const float c[3] = {0.3f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    auto surf = one_body(SurfShape::Sphere, c, a);
+    auto surf = one_body(SurfaceShape::Sphere, c, a);
     surf.body[0].vel[0] = 400.f;                     // advancing in +x
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.5f, 0.5f};                     // on the +x pole at t=0
     h[0].v = {0.f, 0.f, 0.f};
     h[0].flag = 0;
@@ -630,13 +630,13 @@ TEST_CASE("move: spinning cylinder — specular keeps tangential, "
           "diffuse picks up omega x r", "[gpu]") {
     const auto g = unit_grid();
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.f};
-    auto surf = one_body(SurfShape::Circle, c, a);
+    auto surf = one_body(SurfaceShape::Circle, c, a);
     surf.body[0].omega[2] = 1000.f;                  // spin about z: |vwall|=200
 
     // specular (alpha=0): tangential relative component is preserved, so
     // the reflected particle does NOT pick up the wall's rotation.
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.75f, 0.5f, 0.5f};                    // 0.05 out from the pole
     h[0].v = {-100.f, 0.f, 0.f};
     h[0].flag = 0;
@@ -657,7 +657,7 @@ TEST_CASE("move: spinning cylinder — specular keeps tangential, "
     surf.body[0].alpha = 1.f;
     constexpr Index N = 8192;
     DevParticles Q(N);
-    std::vector<Particle> hh(N);
+    std::vector<SimulationParticle> hh(N);
     for (auto& q : hh) {
         q.x = {0.71f, 0.5f, 0.5f};
         q.v = {-100.f, 0.f, 0.f};
@@ -699,12 +699,12 @@ struct DevBodyFt {
 TEST_CASE("coupling: specular head-on bounce transfers 2*m*v impulse", "[gpu]") {
     const auto g = unit_grid();
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    const auto surf = one_body(SurfShape::Sphere, c, a);   // alpha = 0
+    const auto surf = one_body(SurfaceShape::Sphere, c, a);   // alpha = 0
     DevBodyFt ft;
     const double m = preset::N2.mass, fn = 10.0;
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.9f, 0.5f};
     h[0].v = {0.f, -100.f, 0.f};
     P.put(h);
@@ -728,12 +728,12 @@ TEST_CASE("coupling: tally is self-consistent with v_before-v_after", "[gpu]") {
     // self-consistent regardless of the response law details.
     const auto g = unit_grid();
     const float c[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.3f, 0.1f, 0.f};
-    const auto surf = one_body(SurfShape::Ellipse, c, a);  // alpha = 0
+    const auto surf = one_body(SurfaceShape::Ellipse, c, a);  // alpha = 0
     DevBodyFt ft;
     const double m = preset::N2.mass, fn = 5.0;
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.62f, 0.9f, 0.5f};                  // dive onto the ellipse
     h[0].v = {0.f, -100.f, 0.f};
     P.put(h);
@@ -763,17 +763,17 @@ TEST_CASE("coupling: tally is self-consistent with v_before-v_after", "[gpu]") {
 TEST_CASE("coupling: two bounces in one step tally twice", "[gpu]") {
     auto g = unit_grid();
     g.phys_face[3] = 1;                            // y+ specular wall
-    std::array<BCKind,6> kinds{};
-    kinds[3] = BCKind::WallSpecular;
+    std::array<BoundaryKind,6> kinds{};
+    kinds[3] = BoundaryKind::WallSpecular;
     auto bc = bc_300();
 
     const float cc[3] = {0.5f, 0.5f, 0.5f}, a[3] = {0.2f, 0.2f, 0.2f};
-    const auto surf = one_body(SurfShape::Sphere, cc, a);
+    const auto surf = one_body(SurfaceShape::Sphere, cc, a);
     DevBodyFt ft;
     const double m = preset::N2.mass, fn = 1.0;
 
     DevParticles P(4);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.5f, 0.75f, 0.5f};
     h[0].v = {0.f, -100.f, 0.f};
     P.put(h);
@@ -794,7 +794,7 @@ TEST_CASE("flow_frac: sphere cuts the containing cell only", "[gpu]") {
     // -> outside!).  So exactly 8/64 = 1/8 are inside -> ff = 7/8.
     const float c[3] = {0.125f, 0.125f, 0.125f};
     const float a[3] = {0.10f, 0.10f, 0.10f};
-    const auto surf = one_body(SurfShape::Sphere, c, a);
+    const auto surf = one_body(SurfaceShape::Sphere, c, a);
 
     float* ff;
     CK(cudaMalloc(&ff, g.n_cells * sizeof(float)));
@@ -819,7 +819,7 @@ TEST_CASE("flow_frac: periodic body image cuts cells on the opposite boundary",
     // x in [0.75, 1.0]) around y=0.125, z=0.125.
     const float c[3] = {0.02f, 0.125f, 0.125f};
     const float a[3] = {0.18f, 0.18f, 0.18f};
-    const auto surf = one_body(SurfShape::Sphere, c, a);
+    const auto surf = one_body(SurfaceShape::Sphere, c, a);
 
     float* ff;
     CK(cudaMalloc(&ff, g.n_cells * sizeof(float)));
@@ -860,8 +860,8 @@ TEST_CASE("move: STL cube edge hit reflects with exact face normal", "[gpu]") {
     CK(cudaMemcpy(d_tris, m.tris.data(), m.tris.size() * sizeof(float), cudaMemcpyHostToDevice));
 
     SurfTable surf{};
-    AnalyticBody bd{};
-    bd.shape = static_cast<std::uint8_t>(SurfShape::Stl);
+    ImmersedBody bd{};
+    bd.shape = static_cast<std::uint8_t>(SurfaceShape::Stl);
     bd.center[0] = 0.5f; bd.center[1] = 0.5f; bd.center[2] = 0.5f;
     for (int i = 0; i < 3; ++i) { bd.sdf_n[i] = m.n[i]; bd.sdf_lo[i] = m.lo[i]; }
     bd.sdf_dx = m.dx; bd.max_axis = m.max_axis; bd.ntris = m.ntris;
@@ -872,7 +872,7 @@ TEST_CASE("move: STL cube edge hit reflects with exact face normal", "[gpu]") {
     // Particle flies in -x just inside the y=+0.2 edge (y = 0.695) onto the
     // x+ = 0.7 face: specular bounce must reverse vx cleanly with vy = 0.
     DevParticles P(1);
-    std::vector<Particle> h(1);
+    std::vector<SimulationParticle> h(1);
     h[0].x = {0.8f, 0.695f, 0.5f};
     h[0].v = {-100.f, 0.f, 0.f};
     h[0].flag = 0;
@@ -918,8 +918,8 @@ TEST_CASE("flow_frac: STL cube matches analytic cut-cell total volume",
     CK(cudaMemcpy(d_tris, m.tris.data(), m.tris.size() * sizeof(float), cudaMemcpyHostToDevice));
 
     SurfTable surf{};
-    AnalyticBody bd{};
-    bd.shape = static_cast<std::uint8_t>(SurfShape::Stl);
+    ImmersedBody bd{};
+    bd.shape = static_cast<std::uint8_t>(SurfaceShape::Stl);
     bd.center[0] = 0.5f; bd.center[1] = 0.5f; bd.center[2] = 0.5f;
     for (int i = 0; i < 3; ++i) { bd.sdf_n[i] = m.n[i]; bd.sdf_lo[i] = m.lo[i]; }
     bd.sdf_dx = m.dx; bd.max_axis = m.max_axis; bd.ntris = m.ntris;
@@ -978,7 +978,7 @@ TEST_CASE("init tgv: Taylor-Green velocity field statistics", "[gpu]") {
 
 /// Sort 4 hand-built particles (all in cell 0) and return the sorted
 /// array + CSR offsets in `S`.
-static void sort4(DevParticles& P, DevParticles& Q, const Grid& g,
+static void sort4(DevParticles& P, DevParticles& Q, const CartesianBlock& g,
                   DevScratch& S) {
     Ops::sort_by_cell(P.p, Q.p, 4, g, S.sc, 0);
     CK(cudaDeviceSynchronize());
@@ -990,10 +990,10 @@ TEST_CASE("pp_cellstate: moments, reservoirs and transport", "[gpu]") {
     DevScratch S(4, g.n_cells);
     DevParticles P(4), Q(4);
     const double m = preset::N2.mass, fn = 1e4;
-    std::vector<Particle> h(4);
+    std::vector<SimulationParticle> h(4);
     const double vx[4] = {-10, 10, -5, 5};
     for (int i = 0; i < 4; ++i) {
-        h[i] = Particle{};
+        h[i] = SimulationParticle{};
         h[i].x = {0.05f + 0.01f * i, 0.1f, 0.1f};   // all in cell 0
         h[i].v = {static_cast<VReal>(vx[i]), 0.f, 0.f};
         h[i].species = 0; h[i].flag = 0; h[i].e_rot = 1e-21f;
@@ -1002,9 +1002,9 @@ TEST_CASE("pp_cellstate: moments, reservoirs and transport", "[gpu]") {
     sort4(P, Q, g, S);
     Ops::pp_cellstate(Q.p, S.sc, g, gas, fn, 0);
     CK(cudaDeviceSynchronize());
-    std::vector<pp::CellState> cs(g.n_cells);
+    std::vector<pp::GasCellMoments> cs(g.n_cells);
     CK(cudaMemcpy(cs.data(), S.sc.pp_cell,
-                  g.n_cells * sizeof(pp::CellState),
+                  g.n_cells * sizeof(pp::GasCellMoments),
                   cudaMemcpyDeviceToHost));
     const auto& s = cs[0];
     REQUIRE(s.n == 4);
@@ -1030,10 +1030,10 @@ TEST_CASE("pp_feedback: impulse + energy bookkeeping", "[gpu]") {
     DevScratch S(4, g.n_cells);
     DevParticles P(4), Q(4);
     const double m = preset::N2.mass, fn = 1e4, dt = 1e-3;
-    std::vector<Particle> h(4);
+    std::vector<SimulationParticle> h(4);
     const double vx[4] = {-10, 10, -5, 5};
     for (int i = 0; i < 4; ++i) {
-        h[i] = Particle{};
+        h[i] = SimulationParticle{};
         h[i].x = {0.05f + 0.01f * i, 0.1f, 0.1f};
         h[i].v = {static_cast<VReal>(vx[i]), 0.f, 0.f};
         h[i].species = 0; h[i].flag = 0; h[i].e_rot = 0.f;
@@ -1046,9 +1046,9 @@ TEST_CASE("pp_feedback: impulse + energy bookkeeping", "[gpu]") {
     // deposit: force +x on the gas of cell 0, no energy into the solid.
     // F small enough that |de_th| << 1e-4*etr -> Eq.(19) peculiar rescale.
     const double F = 1e-20;                           // N
-    std::vector<pp::Deposit> deps(1);
+    std::vector<pp::InterphaseDeposit> deps(1);
     deps[0].cell = 0; deps[0].f[0] = F;
-    CK(cudaMemcpy(S.sc.pp_dep, deps.data(), sizeof(pp::Deposit),
+    CK(cudaMemcpy(S.sc.pp_dep, deps.data(), sizeof(pp::InterphaseDeposit),
                   cudaMemcpyHostToDevice));
     Ops::pp_feedback(Q.p, S.sc, S.sc.pp_dep, 1, 1.0, dt, 0);
     CK(cudaDeviceSynchronize());
@@ -1081,19 +1081,19 @@ TEST_CASE("pp_feedback: impulse + energy bookkeeping", "[gpu]") {
     // must not produce a NaN/absurd kick
     DevParticles P1(1), Q1(1);
     DevScratch S1(1, g.n_cells);
-    std::vector<Particle> h1(1);
-    h1[0] = Particle{};
+    std::vector<SimulationParticle> h1(1);
+    h1[0] = SimulationParticle{};
     h1[0].x = {0.4f, 0.4f, 0.4f}; h1[0].v = {3.f, 0.f, 0.f};
     h1[0].species = 0; h1[0].flag = 0;
     P1.put(h1);
     Ops::sort_by_cell(P1.p, Q1.p, 1, g, S1.sc, 0);
     CK(cudaDeviceSynchronize());
     Ops::pp_cellstate(Q1.p, S1.sc, g, gas, fn, 0);
-    std::vector<pp::Deposit> d1(1);
+    std::vector<pp::InterphaseDeposit> d1(1);
     // locate the real cell for x=0.4: (1,1,1) -> 1+4+16=21;
     // nonzero dke routes the degenerate cell through scale-from-zero
     d1[0].cell = 21; d1[0].f[0] = F; d1[0].dke = 1e-25;
-    CK(cudaMemcpy(S1.sc.pp_dep, d1.data(), sizeof(pp::Deposit),
+    CK(cudaMemcpy(S1.sc.pp_dep, d1.data(), sizeof(pp::InterphaseDeposit),
                   cudaMemcpyHostToDevice));
     Ops::pp_feedback(Q1.p, S1.sc, S1.sc.pp_dep, 1, 1.0, dt, 0);
     CK(cudaDeviceSynchronize());
@@ -1109,11 +1109,11 @@ TEST_CASE("pp_step_device: GPU-resident Singh drag + GSS heat + feedback conserv
     DevScratch S(4, g.n_cells);
     DevParticles P(4), Q(4);
     const double m = preset::N2.mass, fn = 1e16, dt_eff = 1e-6;
-    std::vector<Particle> h(4);
+    std::vector<SimulationParticle> h(4);
     const double vx[4] = {150.0, 250.0, 180.0, 220.0};
     const double vy[4] = {-600.0, 600.0, 600.0, -600.0};
     for (int i = 0; i < 4; ++i) {
-        h[i] = Particle{};
+        h[i] = SimulationParticle{};
         h[i].x = {0.05f + 0.01f * i, 0.1f, 0.1f};
         h[i].v = {static_cast<VReal>(vx[i]), static_cast<VReal>(vy[i]), 0.f};
         h[i].species = 0; h[i].flag = 0; h[i].e_rot = 5e-21f;
@@ -1137,13 +1137,13 @@ TEST_CASE("pp_step_device: GPU-resident Singh drag + GSS heat + feedback conserv
     double gas_px0 = 0.0, gas_E0 = 0.0;
     for (const auto& q : h) {
         gas_px0 += m * fn * q.v[0];
-        gas_E0  += (0.5 * m * q.v.norm2() + q.e_rot) * fn;
+        gas_E0  += (0.5 * m * q.v.normSquared() + q.e_rot) * fn;
     }
     const double pp_E0 = pp0.mass * pp0.cp * pp0.temp;
 
-    std::array<BCKind,6> kinds{};
-    kinds.fill(BCKind::Periodic);
-    pp::DevParams prm{};
+    std::array<BoundaryKind,6> kinds{};
+    kinds.fill(BoundaryKind::Periodic);
+    pp::PointParticleDeviceParameters prm{};
     prm.dt_eff = dt_eff; prm.fnum_s = 10.0;
     prm.sigma = 1.0; prm.surf_e = 1.0;
     prm.drag = 1; prm.heat = 1;
@@ -1164,7 +1164,7 @@ TEST_CASE("pp_step_device: GPU-resident Singh drag + GSS heat + feedback conserv
     double gas_px1 = 0.0, gas_E1 = 0.0;
     for (const auto& q : out) {
         gas_px1 += m * fn * q.v[0];
-        gas_E1  += (0.5 * m * q.v.norm2() + q.e_rot) * fn;
+        gas_E1  += (0.5 * m * q.v.normSquared() + q.e_rot) * fn;
     }
     const double pp_px1 = prm.fnum_s * pp1.mass * pp1.v[0];
     const double pp_E1  = prm.fnum_s * (0.5 * pp1.mass * (pp1.v[0]*pp1.v[0] +
@@ -1277,10 +1277,10 @@ TEST_CASE("thermostat: per-cell momentum + internal factor", "[gpu]") {
     S.sc.th_acc = S.alloc<double>(5);
     DevParticles P(8), Q(8);
     const double m = preset::N2.mass;
-    std::vector<Particle> h(8);
+    std::vector<SimulationParticle> h(8);
     const double pec[4] = {-10, 10, -5, 5};      // sums to 0 in each cell
     for (int i = 0; i < 8; ++i) {
-        h[i] = Particle{};
+        h[i] = SimulationParticle{};
         const int cell = i < 4 ? 0 : 1;
         const double ubulk = i < 4 ? 80.0 : -30.0;
         h[i].x = {0.05f + 0.01f*(i % 4) + (cell ? 0.25f : 0.f),
@@ -1386,10 +1386,10 @@ TEST_CASE("forcing kick: impulse and energy ledger", "[gpu]") {
     md.e[0] = 1.0f;
     CK(cudaMemcpy(S.sc.fc_modes, &md, sizeof(fc::Mode),
                   cudaMemcpyHostToDevice));
-    std::vector<Particle> h(4);
+    std::vector<SimulationParticle> h(4);
     const double xs[4] = {0.05, 0.30, 0.55, 0.80};  // cell x-idx 0..3
     for (int i = 0; i < 4; ++i) {
-        h[i] = Particle{};
+        h[i] = SimulationParticle{};
         h[i].x = {static_cast<VReal>(xs[i]), 0.1f, 0.1f};
         h[i].v = {0.f, 0.f, 0.f};
         h[i].species = 0; h[i].flag = 0;
@@ -1474,9 +1474,9 @@ void alloc_amr_scratch(DevScratch& S, Index max_cells) {
     S.sc.amr_nodes       = S.alloc<Index>(max_nodes);
     S.sc.amr_node_parent = S.alloc<Index>(max_nodes);
     S.sc.amr_node_slot   = S.alloc<std::uint8_t>(max_nodes);
-    S.sc.amr_leaves      = S.alloc<AmrLeaf>(max_cells);
-    S.sc.amr_leaves_alt  = S.alloc<AmrLeaf>(max_cells);
-    S.sc.accum_alt       = S.alloc<CellAccum>(max_cells);
+    S.sc.amr_leaves      = S.alloc<OctreeLeaf>(max_cells);
+    S.sc.amr_leaves_alt  = S.alloc<OctreeLeaf>(max_cells);
+    S.sc.accum_alt       = S.alloc<CellSamplingAccumulator>(max_cells);
     S.sc.amr_action      = S.alloc<std::int8_t>(max_cells);
     S.sc.amr_leaf_cnt    = S.alloc<Index>(max_cells);
     S.sc.amr_leaf_off    = S.alloc<Index>(max_cells + 1);
@@ -1502,11 +1502,11 @@ TEST_CASE("amr 3-D octree: GPU-native multi-level refine, volume conservation, s
     // Refine root cell 0 ([0, 0.25]^3) to level 2 in two GPU-native passes:
     //   pass 1: 64 -> 63 + 8 = 71 leaves
     //   pass 2: 71 -> 63 + 64 = 127 leaves
-    AmrParams prm{};
+    AdaptiveMeshParameters prm{};
     prm.max_level = 2;
     prm.is_2d     = 0;
     prm.n_boxes   = 1;
-    prm.boxes[0]  = AmrBox{{0.01f, 0.01f, 0.01f}, {0.24f, 0.24f, 0.24f}, 2};
+    prm.boxes[0]  = RefinementRegion{{0.01f, 0.01f, 0.01f}, {0.24f, 0.24f, 0.24f}, 2};
 
     REQUIRE(Ops::amr_adapt(S.sc, g, gas, SurfTable{}, prm, 1.0, 0, 0));
     REQUIRE(S.sc.amr_n_leaves == 71);
@@ -1552,7 +1552,7 @@ TEST_CASE("amr 3-D octree: GPU-native multi-level refine, volume conservation, s
 TEST_CASE("amr 2-D quadtree: GPU-native 1-to-4 surface refinement and coarsening",
           "[gpu][amr]") {
     // 4x4x1 2-D slab (16 root cells)
-    Grid g = unit_grid();
+    CartesianBlock g = unit_grid();
     g.n_local[2] = g.n_global[2] = 1;
     g.dx[2] = 1.0; g.inv_dx[2] = 1.0;
     g.n_cells = 16;
@@ -1566,13 +1566,13 @@ TEST_CASE("amr 2-D quadtree: GPU-native 1-to-4 surface refinement and coarsening
     // Extruded circle of radius 0.05 at the centre of cell (0,0,0) = (0.125, 0.125)
     const float c[3] = {0.125f, 0.125f, 0.5f};
     const float a[3] = {0.05f, 0.05f, 0.f};
-    const auto surf = one_body(SurfShape::Circle, c, a);
+    const auto surf = one_body(SurfaceShape::Circle, c, a);
 
     Ops::amr_init(S.sc, g, surf, true, 0);
     CK(cudaDeviceSynchronize());
     REQUIRE(S.sc.amr_n_leaves == 16);
 
-    AmrParams prm{};
+    AdaptiveMeshParameters prm{};
     prm.max_level  = 2;
     prm.surf_level = 2;
     prm.surf_band  = 0.4f;     // only cell (0,0,0) is within the band
@@ -1585,9 +1585,9 @@ TEST_CASE("amr 2-D quadtree: GPU-native 1-to-4 surface refinement and coarsening
     CHECK((S.sc.amr_n_leaves - 16) % 3 == 0);    // every quadtree split adds 3 leaves
 
     // Verify z dimension was NOT split on any leaf
-    std::vector<AmrLeaf> lfs(static_cast<std::size_t>(S.sc.amr_n_leaves));
+    std::vector<OctreeLeaf> lfs(static_cast<std::size_t>(S.sc.amr_n_leaves));
     CK(cudaMemcpy(lfs.data(), S.sc.amr_leaves,
-                  lfs.size() * sizeof(AmrLeaf), cudaMemcpyDeviceToHost));
+                  lfs.size() * sizeof(OctreeLeaf), cudaMemcpyDeviceToHost));
     for (const auto& lf : lfs)
         CHECK_THAT(lf.dx[2], WithinAbs(1.0f, 1e-6f));
 
