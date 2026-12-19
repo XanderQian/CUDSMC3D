@@ -458,6 +458,17 @@ mismatched tags (test_exchange_mpi.cpp already does this).
   sharing this box's 2 GPUs hang on MPI/GPU contention independent of
   balancing — validate larger rank counts on school-pc.
 
+## Visualization / plotting conventions
+
+- **Colormap (MANDATORY)**: All 2-D contour, slice, heatmap, and field
+  colorbars MUST uniformly use ParaView's **`Rainbow Desaturated`**
+  colormap (never mix `viridis`, `inferno`, `plasma`, `coolwarm`,
+  `magma`, `YlGnBu`, etc. unless the user explicitly asks otherwise).
+  In Matplotlib, construct it via `LinearSegmentedColormap.from_list`
+  using the exact ParaView `Rainbow Desaturated` 8-stop RGB control
+  points:
+  `[(0.000, (0.278431, 0.278431, 0.858824)), (0.143, (0.000000, 0.000000, 0.360784)), (0.285, (0.000000, 1.000000, 1.000000)), (0.429, (0.000000, 0.501961, 0.000000)), (0.571, (1.000000, 1.000000, 0.000000)), (0.714, (1.000000, 0.380392, 0.000000)), (0.857, (0.419608, 0.000000, 0.000000)), (1.000, (0.878431, 0.301961, 0.301961))]`.
+
 ## Layout
 
 ```
